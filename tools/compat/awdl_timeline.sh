@@ -20,7 +20,7 @@ set -u
 export LC_ALL=C
 LIVE=0
 [ "${1:-}" = "--live" ] && LIVE=1
-BOOT=$(sysctl -n kern.boottime | sed -E 's/.*sec = ([0-9]+).*/\1/')
+BOOT=$(sysctl -n kern.boottime | sed -E 's/^\{ sec = ([0-9]+),.*/\1/')
 DUMP=$(ioreg -l -w0 -d1 2>/dev/null)
 show() {   # $1 title, $2 the property's text
     echo "== $1"
@@ -38,7 +38,7 @@ if [ -z "$LIVETEXT" ]; then
 fi
 show "last seconds" "$LIVETEXT"
 [ "$LIVE" = 1 ] && exit 0
-echo "stalls saved: $(value ITLAWDLTimelineStalls)"
+s=$(value ITLAWDLTimelineStalls); echo "stalls saved: ${s:-0}"
 for i in 1 2 3; do
     text=$(value ITLAWDLTimelineStall$i)
     at=$(value ITLAWDLTimelineStall${i}At)
