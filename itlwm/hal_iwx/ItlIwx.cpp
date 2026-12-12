@@ -8337,7 +8337,7 @@ static void awdlSlotDiagPublish()
 // moments; tools/compat/awdl_timeline.sh prints them with wall-clock times. Diagnostic only.
 static ItlAWDL::StallTimeline awdlTimeline;
 static uint64_t awdlTimelineNextUS;
-static char awdlTimelineText[6144];   // 40 lines of up to ~120 characters
+static char awdlTimelineText[8192];   // 40 lines of up to ~190 characters
 static constexpr unsigned kAwdlTimelineLive = 20;
 
 static void awdlTimelineFormat(const ItlAWDL::StallTimeline::Entry *const *entries, unsigned count)
@@ -8348,11 +8348,13 @@ static void awdlTimelineFormat(const ItlAWDL::StallTimeline::Entry *const *entri
     for (unsigned i = 0; i < count && used + 1 < sizeof(awdlTimelineText); ++i) {
         const T::Entry &e = *entries[i];
         awdlAppendFmt(awdlTimelineText, sizeof(awdlTimelineText), used,
-                      "%s%u: tx %u ok %u f %u rx %u rr %u ba %u aw %u ska %u ses %u del %u | st %u q %u pl %u v %u p %u",
+                      "%s%u: tx %u ok %u f %u rx %u rr %u ba %u aw %u ska %u ses %u del %u n %u n80 %u air %u ack %u full %u"
+                      " | st %u q %u aq %u pl %u v %u p %u",
                       i ? "; " : "", e.second, e.delta[T::kTx], e.delta[T::kTxOk], e.delta[T::kTxFail],
                       e.delta[T::kRx], e.delta[T::kRxRetry], e.delta[T::kBaTx], e.delta[T::kAway],
-                      e.delta[T::kAskAway], e.delta[T::kSessions], e.delta[T::kDelba], e.state[T::kBaTxState],
-                      e.state[T::kQueued], e.state[T::kPlanSlots], e.state[T::kPlanVersion], e.state[T::kPeer]);
+                      e.delta[T::kAskAway], e.delta[T::kSessions], e.delta[T::kDelba], e.delta[T::kBaNotif],
+                      e.delta[T::kBaNotif80], e.delta[T::kAir], e.delta[T::kAcked], e.delta[T::kFullDefer],
+                      e.state[T::kBaTxState], e.state[T::kQueued], e.state[T::kAggQueued], e.state[T::kPlanSlots], e.state[T::kPlanVersion], e.state[T::kPeer]);
     }
 }
 
@@ -8368,7 +8370,8 @@ static void awdlTimelineSample(struct iwx_softc *sc)
     const uint32_t counters[T::kCounters] = {
         awdlCoexDataTx, awdlCoexUcastOK, awdlCoexUcastFailed, awdlCoexDataRxUcast, awdlCoexDataRxRetry,
         awdlCoexBaTxFrames, awdlCoexGateAwayTicks, awdlCoexBaAsksSkippedAway, awdlSchedSpStarts,
-        awdlCoexBaDelbas + awdlCoexBaTxDelbas,
+        awdlCoexBaDelbas + awdlCoexBaTxDelbas, awdlCoexBaTxNotifs, awdlCoexBaTxVht80TwoStreamNotifs,
+        awdlCoexBaTxSentAir, awdlCoexBaTxAcked, awdlCoexBaTxPausedFullDeferrals,
     };
     unsigned planSlots = 0;
     const uint32_t version = itlAWDLPlanVersion;
@@ -8387,6 +8390,7 @@ static void awdlTimelineSample(struct iwx_softc *sc)
         planSlots,
         version & 0xffff,
         awdlPeer.added ? 1U : 0U,
+        awdlPeer.txQueue >= 0 && awdlPeer.txQueue < int(nitems(sc->txq)) ? uint32_t(sc->txq[awdlPeer.txQueue].queued) : 0,
     };
     auto *root = IORegistryEntry::getRegistryRoot();
     const T::Entry *list[T::kCaptureLen];

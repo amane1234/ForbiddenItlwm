@@ -12,9 +12,12 @@
 # Columns, per second: tx data frames handed to the card, ok and f unicast completions OK and failed, rx unicast
 # data frames received, rr of those retried, ba frames sent under the block-ack agreement, aw gate ticks with
 # the peer away from the listener's channel, ska block-ack asks skipped while it was away, ses radio sessions
-# booked on the listener's channel, del DELBAs. Then states at the sample: st block-ack TX state, q frames on
-# the listener's queue, pl slots of macOS's 16-slot plan on the listener's channel, v macOS's plan version,
-# p 1 while the peer's station is added.
+# booked on the listener's channel, del DELBAs, n block-ack reports for the aggregation queue, n80 of those sent
+# at VHT 80 MHz on two streams (the rest went narrower or on one stream), air frames those reports say went on
+# air (retries included), ack of them acknowledged, full sends deferred because the aggregation queue was full.
+# Then states at the sample: st block-ack TX state, q frames on the listener's queue, aq frames on the
+# aggregation queue, pl slots of macOS's 16-slot plan on the listener's channel, v macOS's plan version, p 1 while
+# the peer's station is added.
 
 set -u
 export LC_ALL=C

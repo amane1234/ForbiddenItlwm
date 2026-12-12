@@ -23,6 +23,11 @@ struct StallTimeline {
         kAskAway,      // block-ack asks skipped while the peer was away
         kSessions,     // follower sessions started
         kDelba,        // DELBAs, both directions
+        kBaNotif,      // block-ack reports for the peer's aggregation queue
+        kBaNotif80,    // of those, sent at VHT 80 MHz on two streams
+        kAir,          // frames the reports say went on air, retries included
+        kAcked,        // frames the reports say were acknowledged
+        kFullDefer,    // sends deferred because the aggregation queue was full
         kCounters
     };
     // States, as they are at the sample.
@@ -32,6 +37,7 @@ struct StallTimeline {
         kPlanSlots,    // entries of macOS's plan on the listener's channel
         kPlanVersion,  // macOS's plan version (low 16 bits)
         kPeer,         // 1 while the peer's station is added
+        kAggQueued,    // frames on the peer's aggregation queue
         kStates
     };
     struct Entry {
