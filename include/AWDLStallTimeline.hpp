@@ -33,6 +33,8 @@ struct StallTimeline {
         kKeepalive,    // of those, keepalives sent outside a session (-itlschedkeepalive)
         kAf149,        // our frames on the listener's channel completed OK (sync and other action frames)
         kAf6,          // our channel-6 frames completed OK
+        kRx80,         // unicast data heard at 80 MHz
+        kTlcUpdates,   // firmware rate-control updates for the peer's station
         kCounters
     };
     // States, as they are at the sample.
@@ -43,6 +45,8 @@ struct StallTimeline {
         kPlanVersion,  // macOS's plan version (low 16 bits)
         kPeer,         // 1 while the peer's station is added
         kAggQueued,    // frames on the peer's aggregation queue
+        kTlcWidth,     // width in MHz of the firmware's latest rate for the peer's station, 0 before any
+        kTlcRate,      // that rate: streams * 100 + MCS (VHT/HT), 0 legacy
         kStates
     };
     struct Entry {
