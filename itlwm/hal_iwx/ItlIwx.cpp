@@ -120,6 +120,7 @@ extern bool itlAWDLDefaults();
 #include <ItlCore.h>
 #endif
 #include <AWDLFrameParser.hpp>
+#include <AWDLStallTimeline.hpp>
 #include <AWDLFrameBuilder.hpp>
 #include <ItlTlcRates.hpp>
 #include <ItlStaPower.hpp>
@@ -8331,6 +8332,87 @@ static void awdlSlotDiagPublish()
     root->setProperty("ITLAWDLSlotState", state);
 }
 
+// The per-second data-path record (AWDLStallTimeline.hpp), sampled from the coex task. ITLAWDLTimeline holds the
+// last kLive seconds, newest last; ITLAWDLTimelineStall1..3 the seconds around the last three busy-then-quiet
+// moments; tools/compat/awdl_timeline.sh prints them with wall-clock times. Diagnostic only.
+static ItlAWDL::StallTimeline awdlTimeline;
+static uint64_t awdlTimelineNextUS;
+static char awdlTimelineText[6144];   // 40 lines of up to ~120 characters
+static constexpr unsigned kAwdlTimelineLive = 20;
+
+static void awdlTimelineFormat(const ItlAWDL::StallTimeline::Entry *const *entries, unsigned count)
+{
+    using T = ItlAWDL::StallTimeline;
+    size_t used = 0;
+    awdlTimelineText[0] = 0;
+    for (unsigned i = 0; i < count && used + 1 < sizeof(awdlTimelineText); ++i) {
+        const T::Entry &e = *entries[i];
+        awdlAppendFmt(awdlTimelineText, sizeof(awdlTimelineText), used,
+                      "%s%u: tx %u ok %u f %u rx %u rr %u ba %u aw %u ska %u ses %u del %u | st %u q %u pl %u v %u p %u",
+                      i ? "; " : "", e.second, e.delta[T::kTx], e.delta[T::kTxOk], e.delta[T::kTxFail],
+                      e.delta[T::kRx], e.delta[T::kRxRetry], e.delta[T::kBaTx], e.delta[T::kAway],
+                      e.delta[T::kAskAway], e.delta[T::kSessions], e.delta[T::kDelba], e.state[T::kBaTxState],
+                      e.state[T::kQueued], e.state[T::kPlanSlots], e.state[T::kPlanVersion], e.state[T::kPeer]);
+    }
+}
+
+static void awdlTimelineSample(struct iwx_softc *sc)
+{
+    using T = ItlAWDL::StallTimeline;
+    const uint64_t now = awdlUptimeUS();
+    if (awdlTimelineNextUS && now < awdlTimelineNextUS)
+        return;
+    awdlTimelineNextUS = (awdlTimelineNextUS ? awdlTimelineNextUS : now) + 1000000ULL;
+    if (now >= awdlTimelineNextUS)   // fell behind (a long command): restart the grid
+        awdlTimelineNextUS = now + 1000000ULL;
+    const uint32_t counters[T::kCounters] = {
+        awdlCoexDataTx, awdlCoexUcastOK, awdlCoexUcastFailed, awdlCoexDataRxUcast, awdlCoexDataRxRetry,
+        awdlCoexBaTxFrames, awdlCoexGateAwayTicks, awdlCoexBaAsksSkippedAway, awdlSchedSpStarts,
+        awdlCoexBaDelbas + awdlCoexBaTxDelbas,
+    };
+    unsigned planSlots = 0;
+    const uint32_t version = itlAWDLPlanVersion;
+    if (version && !(version & 1)) {
+        uint8_t plan[16];
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        memcpy(plan, itlAWDLPlanChannels, sizeof(plan));
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (version == itlAWDLPlanVersion)
+            for (unsigned i = 0; i < 16; ++i)
+                planSlots += awdlCoexChannel && plan[i] == awdlCoexChannel ? 1 : 0;
+    }
+    const uint32_t states[T::kStates] = {
+        uint32_t(awdlPeer.txState),
+        awdlCoexQueue >= 0 ? uint32_t(sc->txq[awdlCoexQueue].queued) : 0,
+        planSlots,
+        version & 0xffff,
+        awdlPeer.added ? 1U : 0U,
+    };
+    auto *root = IORegistryEntry::getRegistryRoot();
+    const T::Entry *list[T::kCaptureLen];
+    if (awdlTimeline.tick(uint32_t(now / 1000000ULL), counters, states)) {
+        const unsigned slot = (awdlTimeline.nextCapture + T::kCaptures - 1) % T::kCaptures;
+        const T::Capture &c = awdlTimeline.captures[slot];
+        for (unsigned i = 0; i < c.count; ++i)
+            list[i] = &c.entries[i];
+        awdlTimelineFormat(list, c.count);
+        char name[32];
+        snprintf(name, sizeof(name), "ITLAWDLTimelineStall%u", slot + 1);
+        root->setProperty(name, awdlTimelineText);
+        char key[40];
+        snprintf(key, sizeof(key), "ITLAWDLTimelineStall%uAt", slot + 1);
+        root->setProperty(key, c.stalledAt, 32);
+        root->setProperty("ITLAWDLTimelineStalls", awdlTimeline.stalls, 32);
+    }
+    if (awdlTimeline.filled && awdlTimeline.newest(0).second % 2 == 0) {
+        const unsigned n = awdlTimeline.filled < kAwdlTimelineLive ? awdlTimeline.filled : kAwdlTimelineLive;
+        for (unsigned i = 0; i < n; ++i)
+            list[i] = &awdlTimeline.newest(n - 1 - i);
+        awdlTimelineFormat(list, n);
+        root->setProperty("ITLAWDLTimeline", awdlTimelineText);
+    }
+}
+
 static void awdlCoexPublish()
 {
     auto *root = IORegistryEntry::getRegistryRoot();
@@ -10209,6 +10291,8 @@ awdlCoexTxTask(void *arg)
     if (awdlSchedSp && !awdlSchedSpOff && running && !awdlStopping && awdlCoexAdded &&
         awdlCoexGeneration == sc->sc_generation)
         that->awdlSchedSpTick(sc);
+    if (running && awdlCoexAdded && awdlCoexGeneration == sc->sc_generation)
+        awdlTimelineSample(sc);
     if (itlFwCrashRec)
         itlFwDiagPublish();
     if (running && awdlCoexAdded && awdlCoexGeneration == sc->sc_generation) {

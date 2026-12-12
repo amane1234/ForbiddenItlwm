@@ -8,6 +8,7 @@ These scripts are for testers. None of them changes your system's settings or fi
 | `collect_hw_macos.sh` | macOS | Writes a hardware report for adding or debugging support |
 | `collect_hw_linux.sh` | Linux | Writes a richer hardware report, from a Linux live USB on the same laptop, for cards the driver doesn't support yet |
 | `airdrop_measure.sh` | macOS | Measures AirDrop transfer speed and connect times in both directions, from macOS's own AirDrop log |
+| `awdl_timeline.sh` | macOS | Prints the AirDrop build's per-second data-path record (frames sent and received, retries, block-ack, radio sessions, macOS's plan) with wall-clock times, and the seconds around the last three stalls |
 | `awdl_frame_dump.py` | macOS | Decodes `ITLAWDLFrameDumpTx`/`Rx` (collected with `-itlawdlframedump`), printing sync and election fields with shortened addresses and no device names |
 | `awdl_frame_capture.py` | macOS | Saves every AirDrop sync frame the Mac builds, for minutes, to a JSON-lines file (needs `-itlawdlframedump`). The file holds the Mac's AirDrop address and name, so keep it local |
 
