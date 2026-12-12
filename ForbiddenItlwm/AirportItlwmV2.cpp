@@ -1334,9 +1334,37 @@ IOReturn ItlAWDLInterface::receiveManagementFrame(IO80211Controller *controller,
         // Count submissions only. Native peer acceptance needs separate evidence.
         if (managementSubmissions == 1 || !(managementSubmissions % 100))
             setProperty("ItlwmAWDLManagementSubmissions", managementSubmissions, 32);
+#if defined(ITL_VENTURA)
+        afRssi.note(frame + 10, rssi);
+        if (managementSubmissions <= 8 || !(managementSubmissions % 50))
+            publishAFRssi();
+#endif
     }
     return result;
 }
+
+#if defined(ITL_VENTURA)
+// One line per sender: frames, last/mean/min/max RSSI in dBm, and how many frames reached -75
+// (the -78 edge macOS sets, + 3) and -62 (the -65 default, + 3), isPeerRoutable's bars (22H730).
+void ItlAWDLInterface::publishAFRssi()
+{
+    char text[512] = {};
+    size_t at = 0;
+    for (unsigned i = 0; i < afRssi.used && at < sizeof(text); ++i) {
+        const auto &s = afRssi.slots[i];
+        const int n = snprintf(text + at, sizeof(text) - at,
+            "%s%02x:%02x:%02x:%02x:%02x:%02x n %u last %d mean %d min %d max %d >=-75 %u >=-62 %u",
+            i ? "; " : "", s.addr[0], s.addr[1], s.addr[2], s.addr[3], s.addr[4], s.addr[5],
+            s.frames, s.last, afRssi.mean(s), s.min, s.max, s.atEdge, s.atDefault);
+        if (n <= 0)
+            break;
+        at += size_t(n);
+    }
+    if (afRssi.overflow && at < sizeof(text))
+        snprintf(text + at, sizeof(text) - at, "; other %u", afRssi.overflow);
+    setProperty("ItlwmAWDLVenturaAFRssi", text);
+}
+#endif
 
 // Both flags enqueuePackets requires, per queue: IOEventSource's enabled state and
 // the native flag at +0xcc, which only IOSkywalkPacketQueue::initialize sets (25G241).

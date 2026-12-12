@@ -568,6 +568,33 @@ SInt32 AirportItlwm::itlVenturaVirtualRequest(UInt request, int cmd, IO80211Virt
                 return awdl->getPEER_CACHE_MAXIMUM_SIZE(reinterpret_cast<apple80211_peer_cache_maximum_size *>(data));
             case 341:   // APPLE80211_IOC_AWDL_AF_SECONDARY_PAYLOAD_CAPABILITIES; Sonoma-identical caller buffer
                 return awdl->getAWDL_AF_SECONDARY_PAYLOAD_CAPABILITIES(reinterpret_cast<apple80211_awdl_cap *>(data));
+            // The AWDL gets IO80211AWDLPeerManager forwards with 0xc03069c9 (22H730: getAwdlSyncParams,
+            // getAwdlChannelSequence and the others), each with the caller's record of the same type as the
+            // matching set. Sonoma and Tahoe answer them from the stored set requests; so does this.
+            case 116:   // APPLE80211_IOC_AWDL_SYNC_PARAMS
+                return awdl->getAWDL_SYNC_PARAMS(reinterpret_cast<apple80211_awdl_sync_params *>(data));
+            case 117:   // APPLE80211_IOC_AWDL_SYNC_ENABLED
+                return awdl->getAWDL_SYNC_ENABLED(reinterpret_cast<apple80211_awdl_sync_enabled *>(data));
+            case 118:   // APPLE80211_IOC_AWDL_EXTENSION_STATE_MACHINE_PARAMETERS
+                return awdl->getAWDL_EXTENSION_STATE_MACHINE_PARAMETERS(reinterpret_cast<apple80211_awdl_extension_state_machine_parameter *>(data));
+            case 122:   // APPLE80211_IOC_AWDL_ELECTION_ID
+                return awdl->getAWDL_ELECTION_ID(reinterpret_cast<apple80211_awdl_election_id *>(data));
+            case 126:   // APPLE80211_IOC_AWDL_ELECTION_METRIC
+                return awdl->getAWDL_ELECTION_METRIC(reinterpret_cast<apple80211_awdl_election_metric *>(data));
+            case 129:   // APPLE80211_IOC_AWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE (155 unanswered on the 2026-12-12 boot)
+                return awdl->getAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE(reinterpret_cast<apple80211_awdl_sync_channel_sequence *>(data));
+            case 132:   // APPLE80211_IOC_AWDL_MASTER_CHANNEL
+                return awdl->getAWDL_MASTER_CHANNEL(reinterpret_cast<apple80211_awdl_master_channel *>(data));
+            case 134:   // APPLE80211_IOC_AWDL_SYNC_STATE
+                return awdl->getAWDL_SYNC_STATE(reinterpret_cast<apple80211_awdl_sync_state *>(data));
+            case 135:   // APPLE80211_IOC_AWDL_ELECTION_RSSI_THRESHOLDS
+                return awdl->getAWDL_ELECTION_RSSI_THRESHOLDS(reinterpret_cast<apple80211_awdl_election_rssi_thresholds *>(data));
+            case 136:   // APPLE80211_IOC_AWDL_PRESENCE_MODE
+                return awdl->getAWDL_PRESENCE_MODE(reinterpret_cast<apple80211_awdl_presence_mode *>(data));
+            case 205:   // APPLE80211_IOC_AWDL_SECONDARY_MASTER_CHANNEL
+                return awdl->getAWDL_SECONDARY_MASTER_CHANNEL(reinterpret_cast<apple80211_awdl_secondary_master_channel *>(data));
+            case 208:   // APPLE80211_IOC_AWDL_AF_TX_MODE
+                return awdl->getAWDL_AF_TX_MODE(reinterpret_cast<apple80211_awdl_af_tx_mode *>(data));
             default:
                 return kIOReturnUnsupported;
         }

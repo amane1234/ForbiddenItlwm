@@ -7,6 +7,9 @@
 #include "AWDLInactiveProtocol.hpp"
 #include <AWDLTxPass.hpp>
 #include <AWDLPeerCache.hpp>
+#if defined(ITL_VENTURA)
+#include <AWDLPeerRssiLog.hpp>
+#endif
 #include <IOKit/IOLocks.h>
 
 class ItlLLWInterface;
@@ -308,6 +311,11 @@ private:
     bool nativeStarted = false;
     bool registrationAttempted = false;
     uint32_t managementSubmissions = 0;
+#if defined(ITL_VENTURA)
+    // Ventura: the RSSI each AWDL sender's action frames carry into IO80211 (ItlwmAWDLVenturaAFRssi).
+    ItlAWDL::PeerRssiLog afRssi{};
+    void publishAFRssi();
+#endif
     // peer-cache requests from IO80211 (sendIoctlToCachePeer), accepted only with -itlpeercache.
     bool peerCacheAccept = false;
     uint32_t peerCacheAdds = 0, peerCacheUpdates = 0, peerCacheDeletes = 0, peerCacheOther = 0, peerCacheRefused = 0;
