@@ -92,7 +92,7 @@ subprocess.run(["python3", str(root / "tests/awdl_tlc_rates.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_scan_visibility.py")], check=True)
 # The pattern set for the bluetoothd installed here (PR #1); 26.7.1's set elsewhere.
 build = subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip()
-pattern_set = {"25G241": "2671", "25G332": "2672", "25G342": "2673"}.get(build, "2671")
+pattern_set = {"25G241": "2671", "25G332": "2672", "25G342": "2673", "25G429": "2674"}.get(build, "2671")
 subprocess.run(["python3", str(root / "tests/btleadv_patterns.py"), "--set", pattern_set], check=True)
 # The advertising set count after a Bluetooth off/on (one window for every Tahoe build).
 if build.startswith("25"):
