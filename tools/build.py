@@ -34,8 +34,15 @@ def sources():
     return [R/n for n in names]
 def main():
     a=argparse.ArgumentParser();a.add_argument('--out',type=Path,default=R/'build');a.add_argument('-j',type=int,default=8)
+    a.add_argument('--no-rust',action='store_true',help='build the C++ originals of the code that is in ForbiddenCoreRust')
     a.add_argument('--target',choices=sorted(TARGETS),default='tahoe');a=a.parse_args();T=TARGETS[a.target]
     out=a.out;obj=out/'obj';obj.mkdir(parents=True,exist_ok=True)
+    # ForbiddenCoreRust: the Rust form of code that decodes bytes from other devices (include/ItlCore.h). One object, built
+    # for the kext; its undefined symbols are checked against the kernel's memory functions by build-object.sh.
+    rust=None
+    if not a.no_rust:
+        rust=obj/'itl_core.o'
+        subprocess.run([str(R/'ForbiddenCoreRust/build-object.sh')],check=True,env={**os.environ,'TARGET':'x86_64-apple-darwin','OUT':str(rust)})
     fw=R/'include/FwBinary.cpp'
     if not fw.exists():subprocess.run([sys.executable,R/'scripts/zlib_compress_fw.py',fw,str(R/'itlwm/firmware')+'/'],check=True)
     sdk=R/'MacKernelSDK'
@@ -54,7 +61,7 @@ __attribute__((visibility("hidden"))) int _kext_apple_cc=__APPLE_CC__;
 ''')
     base=['xcrun','clang','-arch','x86_64','-O1','-g0','-mmacosx-version-min=10.15','-mkernel','-nostdinc','-fno-builtin','-fno-common','-DKERNEL','-DKERNEL_PRIVATE','-DDRIVER_PRIVATE','-DAPPLE','-DNeXT',
       '-D__IO80211_TARGET='+T['io80211'],*(['-DAIRPORT_WCL','-DAIRPORT_VTD'] if T.get('wcl',True) else []),'-DAIRPORT','-D__PRIVATE_SPI__','-DIO80211FAMILY_V2','-DIEEE80211_STA_ONLY','-DITLWM_VERSION="2.4.1"','-DGIT_COMMIT="_forbidden"',
-      '-DITL_FORBIDDEN_BUILD="'+T['marker']+'"','-ftrivial-auto-var-init=zero','-fstack-protector-strong','-w','-include',str(R/'itlwm/PrivateSPI.pch'),'-I'+str(sdk/'Headers')]
+      '-DITL_FORBIDDEN_BUILD="'+T['marker']+'"','-ftrivial-auto-var-init=zero','-fstack-protector-strong','-w','-include',str(R/'itlwm/PrivateSPI.pch'),'-I'+str(sdk/'Headers')]+([] if a.no_rust else ['-DITL_RUST'])
     for d in ('itl80211/openbsd','itl80211','include'):base+=['-isystem',str(R/d)]
     for d in dirs:base+=['-iquote',str(d)]
     def compile(src):
@@ -75,7 +82,7 @@ __attribute__((visibility("hidden"))) int _kext_apple_cc=__APPLE_CC__;
     with concurrent.futures.ThreadPoolExecutor(a.j) as e:objs=list(e.map(compile,src))
     kext=out/(NAME+'.kext')/'Contents';(kext/'MacOS').mkdir(parents=True,exist_ok=True)
     exe=kext/'MacOS'/NAME
-    subprocess.run(['xcrun','clang++','-arch','x86_64','-mmacosx-version-min=10.15','-nostdlib','-Xlinker','-kext','-Xlinker','-no_fixup_chains','-lkmodc++','-lkmod','-lcc_kext','-L'+str(sdk/'Library/x86_64'),'-o',exe,*objs],check=True)
+    subprocess.run(['xcrun','clang++','-arch','x86_64','-mmacosx-version-min=10.15','-nostdlib','-Xlinker','-kext','-Xlinker','-no_fixup_chains','-lkmodc++','-lkmod','-lcc_kext','-L'+str(sdk/'Library/x86_64'),'-o',exe,*objs,*([str(rust)] if rust else [])],check=True)
     # A kext links with undefined symbols (the kernel binds them at load), so a method declared and never defined
     # in this target links too and leaves its vtable slot pointing nowhere (#114: Sonoma 0.7.0-alpha.4 panicked
     # at boot). Fail on any undefined symbol of a class this kext defines.

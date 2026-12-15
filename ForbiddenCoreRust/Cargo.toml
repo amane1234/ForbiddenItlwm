@@ -1,0 +1,19 @@
+[package]
+name = "itl_core"
+version = "0.1.0"
+edition = "2021"
+description = "ForbiddenItlwm's parsing of received AWDL frames in no_std Rust with a C ABI"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[profile.release]
+panic = "abort"
+lto = true
+opt-level = "s"
+codegen-units = 1
+overflow-checks = false
+
+[profile.dev]
+panic = "abort"

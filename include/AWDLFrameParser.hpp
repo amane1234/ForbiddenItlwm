@@ -4,6 +4,9 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h> // parseAction() and trimZeroPadding() are in ForbiddenCoreRust; the C++ stays under #else
+#endif
 
 namespace ItlAWDL {
 enum class ParseResult { NotAWDL, Malformed, Unsupported, Valid };
@@ -22,6 +25,24 @@ struct ActionFrame {
     uint8_t masterAddress[6];
 };
 
+#if defined(ITL_RUST)
+static_assert(sizeof(ActionFrame) == sizeof(itl_awdl_action_frame) &&
+              offsetof(ActionFrame, subtype) == offsetof(itl_awdl_action_frame, subtype) &&
+              offsetof(ActionFrame, phyTxTime) == offsetof(itl_awdl_action_frame, phy_tx_time) &&
+              offsetof(ActionFrame, targetTxTime) == offsetof(itl_awdl_action_frame, target_tx_time) &&
+              offsetof(ActionFrame, hasSync) == offsetof(itl_awdl_action_frame, has_sync) &&
+              offsetof(ActionFrame, nextChannel) == offsetof(itl_awdl_action_frame, next_channel) &&
+              offsetof(ActionFrame, masterChannel) == offsetof(itl_awdl_action_frame, master_channel) &&
+              offsetof(ActionFrame, txDownCounter) == offsetof(itl_awdl_action_frame, tx_down_counter) &&
+              offsetof(ActionFrame, awPeriod) == offsetof(itl_awdl_action_frame, aw_period) &&
+              offsetof(ActionFrame, afPeriod) == offsetof(itl_awdl_action_frame, af_period) &&
+              offsetof(ActionFrame, remainingAW) == offsetof(itl_awdl_action_frame, remaining_aw) &&
+              offsetof(ActionFrame, masterAddress) == offsetof(itl_awdl_action_frame, master_address) &&
+              sizeof(bool) == 1, "ActionFrame layout (itl_core ABI)");
+static_assert(int(ParseResult::NotAWDL) == 0 && int(ParseResult::Malformed) == 1 &&
+              int(ParseResult::Unsupported) == 2 && int(ParseResult::Valid) == 3, "ParseResult values (itl_core ABI)");
+#endif
+
 inline uint16_t read16(const uint8_t *p)
 {
     return uint16_t(p[0]) | (uint16_t(p[1]) << 8);
@@ -36,6 +57,9 @@ inline uint32_t read32(const uint8_t *p)
 // On any failure, the caller's output remains untouched.
 inline ParseResult parseAction(const uint8_t *frame, size_t length, ActionFrame *output)
 {
+#if defined(ITL_RUST)
+    return ParseResult(itl_awdl_parse_action(frame, length, reinterpret_cast<itl_awdl_action_frame *>(output)));
+#else
     if (!frame || !output || length < 29 || frame[0] != 0xd0)
         return ParseResult::NotAWDL;
     const uint8_t bssid[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
@@ -86,6 +110,7 @@ inline ParseResult parseAction(const uint8_t *frame, size_t length, ActionFrame 
     }
     *output = decoded;
     return ParseResult::Valid;
+#endif
 }
 
 // Some setups deliver the listener's AWDL action frames with zero padding after the last TLV: 8 bytes
@@ -97,6 +122,9 @@ inline ParseResult parseAction(const uint8_t *frame, size_t length, ActionFrame 
 // removes anything but zero bytes. Approach and diagnosis by keenerdavid18 (issue #6).
 inline size_t trimZeroPadding(const uint8_t *frame, size_t length)
 {
+#if defined(ITL_RUST)
+    return itl_awdl_trim_zero_padding(frame, length);
+#else
     ActionFrame decoded;
     if (!frame || length <= 40 || parseAction(frame, length, &decoded) != ParseResult::Malformed)
         return length;
@@ -115,6 +143,7 @@ inline size_t trimZeroPadding(const uint8_t *frame, size_t length)
         if (frame[i] != 0)
             return length;
     return parseAction(frame, end, &decoded) == ParseResult::Valid ? end : length;
+#endif
 }
 
 // Captured monitor frames can include FCS; the caller must state the actual
