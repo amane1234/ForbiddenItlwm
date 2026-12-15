@@ -57,6 +57,19 @@ struct itl_keydata {
 };
 void itl_keydata_scan(const uint8_t *data, size_t len, bool allow_rsn, bool allow_wpa, bool mfp, struct itl_keydata *out);
 
+// The element collectors of ieee80211_recv_probe_resp() (beacon = true) and ieee80211_recv_assoc_resp(): the offsets
+// of the elements in the frame body (of the first byte of the element; of the 13 bytes after the extension id for
+// he_mu_edca), or ITL_IE_NONE. `chan` is the channel to start from; the DS parameter set and HT operation elements
+// of a beacon replace it. `toosmall` is for is_rx_elem_toosmall.
+#define ITL_IE_NONE 0xffffffffu
+struct itl_ie_scan {
+    uint32_t ssid, csa, rates, xrates, rsn, rsnxe, edca, htcaps, htop, vhtcap, vhtopmode, wpa, wmm, hecap, heopmode,
+        he_mu_edca;
+    uint8_t chan, erp, dtim_count, dtim_period;
+    uint32_t toosmall;
+};
+void itl_ie_collect(const uint8_t *data, size_t len, bool beacon, uint8_t chan, struct itl_ie_scan *out);
+
 #ifdef __cplusplus
 }
 #endif

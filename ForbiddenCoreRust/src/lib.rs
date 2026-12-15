@@ -2,6 +2,7 @@
 //! include/ItlCore.h:
 //!   - awdl.rs: AWDL action frames (include/AWDLFrameParser.hpp)
 //!   - rsn.rs: the RSN/WPA element (ieee80211_parse_rsn_body() in ieee80211_input.c)
+//!   - ie.rs: the information element collectors of ieee80211_recv_probe_resp() and ieee80211_recv_assoc_resp()
 //!   - keydata.rs: the key data of EAPOL-Key frames (the element walks of ieee80211_pae_input.c)
 //!
 //! `no_std`, no allocation, no globals; the object needs nothing from the kernel except memcpy/memset.
@@ -11,6 +12,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod awdl;
+pub mod ie;
 pub mod keydata;
 pub mod rsn;
 

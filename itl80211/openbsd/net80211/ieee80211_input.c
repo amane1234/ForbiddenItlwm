@@ -1838,6 +1838,49 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
     chan = bchan;
     erp = 0;
     dtim_count = dtim_period = 0;
+#if defined(ITL_RUST)
+    {
+        struct itl_ie_scan ies;
+        itl_ie_collect(frm, efrm - frm, true, chan, &ies);
+        ic->ic_stats.is_rx_elem_toosmall += ies.toosmall;
+        if (ies.ssid != ITL_IE_NONE)
+            ssid = frm + ies.ssid;
+        if (ies.csa != ITL_IE_NONE)
+            csa = frm + ies.csa;
+        if (ies.rates != ITL_IE_NONE)
+            rates = frm + ies.rates;
+        if (ies.xrates != ITL_IE_NONE)
+            xrates = frm + ies.xrates;
+        if (ies.rsn != ITL_IE_NONE)
+            rsnie = frm + ies.rsn;
+        if (ies.rsnxe != ITL_IE_NONE)
+            rsnxeie = frm + ies.rsnxe;
+        if (ies.edca != ITL_IE_NONE)
+            edcaie = frm + ies.edca;
+        if (ies.htcaps != ITL_IE_NONE)
+            htcaps = frm + ies.htcaps;
+        if (ies.htop != ITL_IE_NONE)
+            htop = frm + ies.htop;
+        if (ies.vhtcap != ITL_IE_NONE)
+            vhtcap = frm + ies.vhtcap;
+        if (ies.vhtopmode != ITL_IE_NONE)
+            vhtopmode = frm + ies.vhtopmode;
+        if (ies.wpa != ITL_IE_NONE)
+            wpaie = frm + ies.wpa;
+        if (ies.wmm != ITL_IE_NONE)
+            wmmie = frm + ies.wmm;
+        if (ies.hecap != ITL_IE_NONE)
+            hecap = frm + ies.hecap;
+        if (ies.heopmode != ITL_IE_NONE)
+            heopmode = frm + ies.heopmode;
+        if (ies.he_mu_edca != ITL_IE_NONE)
+            he_mu_edca = frm + ies.he_mu_edca;
+        chan = ies.chan;
+        erp = ies.erp;
+        dtim_count = ies.dtim_count;
+        dtim_period = ies.dtim_period;
+    }
+#else
     while (frm + 2 <= efrm) {
         if (frm + 2 + frm[1] > efrm) {
             ic->ic_stats.is_rx_elem_toosmall++;
@@ -1944,6 +1987,7 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
         }
         frm += 2 + frm[1];
     }
+#endif
     /* supported rates element is mandatory */
     if (rates == NULL || rates[1] > IEEE80211_RATE_MAXSIZE) {
         DPRINTF(("invalid supported rates element\n"));
@@ -2909,6 +2953,35 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
     associd = LE_READ_2(frm); frm += 2;
     
     rates = xrates = edcaie = wmmie = htcaps = htop = vhtcap = vhtopmode = hecap = heopmode = NULL;
+#if defined(ITL_RUST)
+    {
+        struct itl_ie_scan ies;
+        itl_ie_collect(frm, efrm - frm, false, 0, &ies);
+        ic->ic_stats.is_rx_elem_toosmall += ies.toosmall;
+        if (ies.rates != ITL_IE_NONE)
+            rates = frm + ies.rates;
+        if (ies.xrates != ITL_IE_NONE)
+            xrates = frm + ies.xrates;
+        if (ies.edca != ITL_IE_NONE)
+            edcaie = frm + ies.edca;
+        if (ies.htcaps != ITL_IE_NONE)
+            htcaps = frm + ies.htcaps;
+        if (ies.htop != ITL_IE_NONE)
+            htop = frm + ies.htop;
+        if (ies.vhtcap != ITL_IE_NONE)
+            vhtcap = frm + ies.vhtcap;
+        if (ies.vhtopmode != ITL_IE_NONE)
+            vhtopmode = frm + ies.vhtopmode;
+        if (ies.wmm != ITL_IE_NONE)
+            wmmie = frm + ies.wmm;
+        if (ies.hecap != ITL_IE_NONE)
+            hecap = frm + ies.hecap;
+        if (ies.heopmode != ITL_IE_NONE)
+            heopmode = frm + ies.heopmode;
+        if (ies.he_mu_edca != ITL_IE_NONE)
+            he_mu_edca = frm + ies.he_mu_edca;
+    }
+#else
     while (frm + 2 <= efrm) {
         if (frm + 2 + frm[1] > efrm) {
             ic->ic_stats.is_rx_elem_toosmall++;
@@ -2974,6 +3047,7 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
         }
         frm += 2 + frm[1];
     }
+#endif
     /* supported rates element is mandatory */
     if (rates == NULL || rates[1] > IEEE80211_RATE_MAXSIZE) {
         DPRINTF(("invalid supported rates element\n"));

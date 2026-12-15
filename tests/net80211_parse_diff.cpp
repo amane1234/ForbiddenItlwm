@@ -1,7 +1,7 @@
 // Compares ForbiddenCoreRust's net80211 parsers with the C they replaced (verbatim copies: tests/RsnReference.hpp and
 // the key data loops below) on generated and damaged input, under ASan/UBSan: the RSN element parser
 // (itl_rsn_parse_body) and the key data walk of the EAPOL-Key handlers (itl_keydata_scan).
-#include "RsnReference.hpp"
+#include "IeReference.hpp"
 #include <ItlCore.h>
 #include <cassert>
 #include <cstdio>
@@ -235,13 +235,75 @@ static void testKeyData() {
     ++checks;
 }
 
+// ---------- information elements of beacons, probe and association responses ----------
+static Bytes randomIes() {
+    Bytes b;
+    for (unsigned n = below(14); n; --n) {
+        static const uint8_t ids[] = {0, 1, 3, 5, 12, 37, 42, 45, 48, 50, 61, 191, 192, 221, 221, 221, 244, 255, 255, 255, 7, 0xdd};
+        uint8_t id = below(10) ? ids[below(sizeof(ids))] : uint8_t(rnd());
+        Bytes body;
+        if (id == 221 && below(10)) {
+            static const uint8_t oui[3][3] = {{0x00, 0x50, 0xf2}, {0x00, 0x0f, 0xac}, {0x00, 0x50, 0xf3}};
+            const uint8_t *o = oui[below(10) < 7 ? 0 : (below(2) ? 1 : 2)];
+            body.assign(o, o + 3);
+            static const uint8_t types[] = {1, 2, 2, 1, 0, 4};
+            body.push_back(below(6) ? types[below(sizeof(types))] : uint8_t(rnd()));
+            body.push_back(below(2) ? 1 : uint8_t(below(3)));
+        } else if (id == 255 && below(10)) {
+            static const uint8_t exts[] = {35, 36, 38, 37, 39, 59, 34, 55, 0};
+            body.push_back(below(8) ? exts[below(sizeof(exts))] : uint8_t(rnd()));
+        }
+        unsigned fill = id == 255 && !body.empty() && body[0] == 38 ? (below(3) ? 13 : below(20)) : (id == 61 && below(2) ? 21 + below(4) : below(30));
+        for (unsigned k = fill; k; --k) body.push_back(uint8_t(rnd()));
+        b.push_back(id);
+        unsigned declared = below(14) ? unsigned(body.size()) : (below(2) ? unsigned(body.size()) + below(40) : below(256));
+        b.push_back(uint8_t(declared));
+        b.insert(b.end(), body.begin(), body.end());
+    }
+    if (below(3) == 0) b.resize(below(unsigned(b.size() + 1)));
+    if (below(8) == 0) for (unsigned i = below(6); i; --i) b.push_back(uint8_t(rnd()));
+    return b;
+}
+
+static unsigned long ieToosmall, ieChan, ieHe;
+static void testIes() {
+    Bytes b = randomIes();
+    uint8_t *data = static_cast<uint8_t *>(malloc(b.size() ? b.size() : 1));
+    memcpy(data, b.data(), b.size());
+    const u_int8_t *end = data + b.size();
+    auto off = [&](const u_int8_t *p) { return p ? uint32_t(p - data) : ITL_IE_NONE; };
+    uint8_t bchan = uint8_t(rnd());
+    for (int beacon = 0; beacon < 2; ++beacon) {
+        IeRef ref = beacon ? refProbeResp(data, end, bchan) : refAssocResp(data, end);
+        struct itl_ie_scan s;
+        itl_ie_collect(data, b.size(), beacon, beacon ? bchan : 0, &s);
+        assert(s.ssid == off(ref.ssid) && s.csa == off(ref.csa) && s.rates == off(ref.rates) && s.xrates == off(ref.xrates));
+        assert(s.rsn == off(ref.rsnie) && s.rsnxe == off(ref.rsnxeie) && s.edca == off(ref.edcaie));
+        assert(s.htcaps == off(ref.htcaps) && s.htop == off(ref.htop) && s.vhtcap == off(ref.vhtcap) && s.vhtopmode == off(ref.vhtopmode));
+        assert(s.wpa == off(ref.wpaie) && s.wmm == off(ref.wmmie) && s.hecap == off(ref.hecap) && s.heopmode == off(ref.heopmode));
+        assert(s.he_mu_edca == off(ref.he_mu_edca));
+        if (beacon) assert(s.chan == ref.chan && s.erp == ref.erp && s.dtim_count == ref.dtim_count && s.dtim_period == ref.dtim_period);
+        assert(s.toosmall == ref.toosmall);
+        ieToosmall += s.toosmall != 0;
+        ieChan += beacon && ref.chan != bchan;
+        ieHe += s.he_mu_edca != ITL_IE_NONE;
+    }
+    free(data);
+    ++checks;
+}
+
 int main(int argc, char **argv) {
     unsigned long cases = argc > 1 ? strtoul(argv[1], nullptr, 10) : 300000;
     for (unsigned long i = 0; i < cases; ++i) testRsn();
     unsigned long rsnChecks = checks, rsnOk = success;
     checks = 0;
     for (unsigned long i = 0; i < cases; ++i) testKeyData();
+    checks = 0;
+    for (unsigned long i = 0; i < cases; ++i) testIes();
+    printf("net80211 IE collectors: %lu frame bodies x 2 loops, 0 differences (too small: %lu, channel changed: %lu, HE MU EDCA: %lu)\n", checks, ieToosmall, ieChan, ieHe);
+    assert(ieToosmall > 1000 && ieChan > 1000 && ieHe > 1000);
+    checks = rsnChecks;
     printf("net80211 parsers: %lu RSN elements (%lu parsed ok; status 40: %lu, 41: %lu, 42: %lu, 44: %lu), %lu key data walks (x4 loops), 0 differences\n",
-           rsnChecks, rsnOk, failures[40], failures[41], failures[42], failures[44], checks);
+           rsnChecks, rsnOk, failures[40], failures[41], failures[42], failures[44], cases);
     assert(rsnOk > rsnChecks / 10 && failures[40] > 100 && failures[41] > 100 && failures[42] > 10 && failures[44] > 100);
 }
