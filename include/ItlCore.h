@@ -48,6 +48,21 @@ bool itl_awdl_peer_slots_from_action(const uint8_t *frame, size_t length, struct
 bool itl_awdl_peer_sync_from_action(const uint8_t *frame, size_t length, struct itl_awdl_peer_sync *out, bool *bad_sequence);
 bool itl_awdl_master_indication_well_formed(const uint8_t *source, size_t length);
 
+// A-MSDU packing for AWDL data (AWDLAmsdu.hpp). Lengths include each frame's 24-byte header. A length that would overflow
+// gives 0 (refused). struct itl_amsdu_limits is struct AmsduLimits.
+struct itl_amsdu_limits {
+    bool peer_agreed;
+    uint32_t firmware_tids;
+    uint32_t firmware_size;
+    size_t max_mpdu;
+    size_t tx_buffer;
+};
+size_t itl_amsdu_mpdu_length(const size_t *lengths, unsigned count);
+bool itl_amsdu_allowed(const struct itl_amsdu_limits *l, uint8_t tid, const size_t *lengths, unsigned count);
+size_t itl_amsdu_room_for_next(const struct itl_amsdu_limits *l, uint8_t tid, const size_t *lengths, unsigned count);
+bool itl_amsdu_well_formed(const uint8_t *f, size_t length, unsigned max_subframes);
+size_t itl_amsdu_build(const uint8_t *const *frames, const size_t *lengths, unsigned count, uint8_t tid, uint16_t sequence, uint8_t *out, size_t capacity);
+
 // The framing of the TLV firmware image read by iwx_read_firmware(): header check (0 or EINVAL; ver is the header's ver
 // field) and the walk. itl_fw_tlv_read() takes a TLV header from *data (*len bytes left), returns ITL_FW_TLV_OK, _END
 // (less than a header left) or _TOO_SHORT (the value doesn't fit), and moves *data/*len to the value. itl_fw_tlv_skip()

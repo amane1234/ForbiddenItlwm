@@ -5,6 +5,7 @@
 //!     AWDLDataPayload.hpp, AWDLDataFrame.hpp)
 //!   - fw.rs: the framing of the TLV firmware image (header check, walk from TLV to TLV) for iwx_read_firmware()
 //!   - awdl_tlv.rs: the TLV readers of AWDLObservation.hpp, AWDLPeerSchedule.hpp and AWDLPeerProbe.hpp
+//!   - amsdu.rs: AWDL A-MSDU packing and checking (AWDLAmsdu.hpp)
 //!   - rsn.rs: the RSN/WPA element (ieee80211_parse_rsn_body() in ieee80211_input.c)
 //!   - ie.rs: the information element collectors of ieee80211_recv_probe_resp() and ieee80211_recv_assoc_resp()
 //!   - keydata.rs: the key data of EAPOL-Key frames (the element walks of ieee80211_pae_input.c)
@@ -15,6 +16,7 @@
 #![cfg_attr(not(test), no_std)]
 #![allow(clippy::missing_safety_doc)]
 
+pub mod amsdu;
 pub mod awdl;
 pub mod awdl_build;
 pub mod awdl_tlv;

@@ -8,6 +8,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h>
+#endif
 
 namespace ItlAWDL {
 
@@ -36,6 +39,9 @@ inline bool amsduSameHeader(const uint8_t *first, const uint8_t *next) {
 // The MPDU length an A-MSDU of `count` frames with these lengths (each including its 24-byte header) would have,
 // FCS included. 0 if any length is too short.
 inline size_t amsduMpduLength(const size_t *lengths, unsigned count) {
+#if defined(ITL_RUST)
+    return itl_amsdu_mpdu_length(lengths, count);
+#else
     size_t total = kAmsduQosHeader;
     for (unsigned i = 0; i < count; ++i) {
         if (lengths[i] <= 24) return 0;
@@ -43,6 +49,7 @@ inline size_t amsduMpduLength(const size_t *lengths, unsigned count) {
         total += sub + (i + 1 < count ? amsduPad(sub) : 0);
     }
     return total + kAmsduFcs;
+#endif
 }
 
 // The A-MSDU's own length (its subframes and padding: what the firmware's amsdu_size bounds). 0 if invalid.
@@ -61,7 +68,19 @@ struct AmsduLimits {
     size_t maxMpdu;            // the peer's maximum MPDU length (kAmsduBaselineMpdu unless known larger)
     size_t txBuffer;           // our DMA buffer per TX slot, header included
 };
+#if defined(ITL_RUST)
+static_assert(kAmsduSubHeader == 14 && kAmsduQosHeader == 26 && kAmsduFcs == 4 && kAmsduMaxSubframes == 2, "A-MSDU constants (itl_core ABI)");
+static_assert(sizeof(AmsduLimits) == sizeof(itl_amsdu_limits) &&
+              offsetof(AmsduLimits, peerAgreed) == offsetof(itl_amsdu_limits, peer_agreed) &&
+              offsetof(AmsduLimits, firmwareTids) == offsetof(itl_amsdu_limits, firmware_tids) &&
+              offsetof(AmsduLimits, firmwareSize) == offsetof(itl_amsdu_limits, firmware_size) &&
+              offsetof(AmsduLimits, maxMpdu) == offsetof(itl_amsdu_limits, max_mpdu) &&
+              offsetof(AmsduLimits, txBuffer) == offsetof(itl_amsdu_limits, tx_buffer), "AmsduLimits layout (itl_core ABI)");
+#endif
 inline bool amsduAllowed(const AmsduLimits &l, uint8_t tid, const size_t *lengths, unsigned count) {
+#if defined(ITL_RUST)
+    return itl_amsdu_allowed(reinterpret_cast<const itl_amsdu_limits *>(&l), tid, lengths, count);
+#else
     if (count < 2 || count > kAmsduMaxSubframes || tid >= 8 || !l.peerAgreed || !(l.firmwareTids & (1U << tid)) ||
         !l.firmwareSize)
         return false;
@@ -70,11 +89,15 @@ inline bool amsduAllowed(const AmsduLimits &l, uint8_t tid, const size_t *length
         return false;
     const size_t body = mpdu - kAmsduQosHeader - kAmsduFcs;
     return body <= l.firmwareSize && mpdu <= l.maxMpdu && mpdu - kAmsduFcs <= l.txBuffer;
+#endif
 }
 
 // The longest next frame (24-byte header included) that may still join `count` frames under `l`, or 0 if none may.
 // For taking the next frame from awdl0's queue only when it will be packed (never taken just to be put back).
 inline size_t amsduRoomForNext(const AmsduLimits &l, uint8_t tid, const size_t *lengths, unsigned count) {
+#if defined(ITL_RUST)
+    return itl_amsdu_room_for_next(reinterpret_cast<const itl_amsdu_limits *>(&l), tid, lengths, count);
+#else
     if (count < 1 || count + 1 > kAmsduMaxSubframes || tid >= 8 || !l.peerAgreed || !(l.firmwareTids & (1U << tid)) ||
         !l.firmwareSize)
         return 0;
@@ -92,11 +115,15 @@ inline size_t amsduRoomForNext(const AmsduLimits &l, uint8_t tid, const size_t *
         return 0;
     const size_t body = limit - base;
     return body ? body + 24 : 0;
+#endif
 }
 
 // Whether `f` is an A-MSDU we built: QoS data with the A-MSDU bit, 2..maxSubframes subframes that exactly fill it,
 // each addressed as the MPDU (DA = addr1, SA = addr2), non-empty, padded between. For iwx_tx's last check.
 inline bool amsduWellFormed(const uint8_t *f, size_t length, unsigned maxSubframes) {
+#if defined(ITL_RUST)
+    return itl_amsdu_well_formed(f, length, maxSubframes);
+#else
     if (!f || length < kAmsduQosHeader + kAmsduSubHeader + 1 || f[0] != 0x88 || (f[1] & 0x03) || !(f[24] & 0x80) ||
         (f[4] & 1))
         return false;
@@ -118,6 +145,7 @@ inline bool amsduWellFormed(const uint8_t *f, size_t length, unsigned maxSubfram
         }
     }
     return at == length && n >= 2;
+#endif
 }
 
 // Builds one QoS data MPDU carrying `count` frames as A-MSDU subframes: the first frame's header with QoS control
@@ -126,6 +154,9 @@ inline bool amsduWellFormed(const uint8_t *f, size_t length, unsigned maxSubfram
 // isn't a candidate, the headers differ, or it doesn't fit `capacity`.
 inline size_t buildAmsdu(const uint8_t *const *frames, const size_t *lengths, unsigned count, uint8_t tid,
                          uint16_t sequence, uint8_t *out, size_t capacity) {
+#if defined(ITL_RUST)
+    return itl_amsdu_build(frames, lengths, count, tid, sequence, out, capacity);
+#else
     if (!frames || !lengths || !out || count < 1 || count > 8 || tid >= 8)
         return 0;
     for (unsigned i = 0; i < count; ++i)
@@ -157,6 +188,7 @@ inline size_t buildAmsdu(const uint8_t *const *frames, const size_t *lengths, un
         }
     }
     return at;
+#endif
 }
 
 // The A-MSDU part of a TLC update for one station (iwx_tlc_update_notif, flags bit 1). The rate part (bit 0) is

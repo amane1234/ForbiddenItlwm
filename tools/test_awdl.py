@@ -57,6 +57,11 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-rust-") as directory:
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
                     str(root / "tests" / "awdl_tlv_diff.cpp"), str(rust / "target/obj/itl_core.o"), "-o", str(output)], check=True)
     subprocess.run([str(output)], check=True)
+    # The Rust A-MSDU helpers against the C++ they replaced.
+    output = Path(directory) / "amsdu_diff"
+    subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
+                    str(root / "tests" / "amsdu_diff.cpp"), str(rust / "target/obj/itl_core.o"), "-o", str(output)], check=True)
+    subprocess.run([str(output)], check=True)
 # check-my-mac.pl: its BTLEAdvFixup pattern table must match BTLEAdvPatches.hpp, and it must parse with the system perl.
 subprocess.run(["python3", str(root / "tools/gen_check_my_mac.py"), "--check"], check=True)
 subprocess.run(["/usr/bin/perl", "-c", str(root / "tools/check-my-mac.pl")], check=True, capture_output=True)
