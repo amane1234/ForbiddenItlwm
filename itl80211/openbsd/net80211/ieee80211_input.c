@@ -67,6 +67,9 @@
 
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_priv.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h>
+#endif
 
 mbuf_t ieee80211_input_hwdecrypt(struct ieee80211com *,
                                  struct ieee80211_node *, mbuf_t,
@@ -1454,6 +1457,35 @@ ieee80211_parse_wmm_params(struct ieee80211com *ic, const u_int8_t *frm)
     return ieee80211_parse_edca_params_body(ic, frm + 8);
 }
 
+#if defined(ITL_RUST)
+/*
+ * The RSN element parser is in ForbiddenCoreRust (include/ItlCore.h): ieee80211_parse_rsn_cipher(),
+ * ieee80211_parse_rsn_akm() and ieee80211_parse_rsn_body() in one, step for step. The C is under #else.
+ */
+static_assert(sizeof(struct ieee80211_rsnparams) == sizeof(struct itl_rsn_params) &&
+              offsetof(struct ieee80211_rsnparams, rsn_nakms) == offsetof(struct itl_rsn_params, rsn_nakms) &&
+              offsetof(struct ieee80211_rsnparams, rsn_akms) == offsetof(struct itl_rsn_params, rsn_akms) &&
+              offsetof(struct ieee80211_rsnparams, rsn_nciphers) == offsetof(struct itl_rsn_params, rsn_nciphers) &&
+              offsetof(struct ieee80211_rsnparams, rsn_ciphers) == offsetof(struct itl_rsn_params, rsn_ciphers) &&
+              offsetof(struct ieee80211_rsnparams, rsn_groupcipher) == offsetof(struct itl_rsn_params, rsn_groupcipher) &&
+              offsetof(struct ieee80211_rsnparams, rsn_groupmgmtcipher) == offsetof(struct itl_rsn_params, rsn_groupmgmtcipher) &&
+              offsetof(struct ieee80211_rsnparams, rsn_caps) == offsetof(struct itl_rsn_params, rsn_caps) &&
+              offsetof(struct ieee80211_rsnparams, rsnxe_caps) == offsetof(struct itl_rsn_params, rsnxe_caps) &&
+              offsetof(struct ieee80211_rsnparams, rsn_npmkids) == offsetof(struct itl_rsn_params, rsn_npmkids) &&
+              offsetof(struct ieee80211_rsnparams, rsn_pmkids) == offsetof(struct itl_rsn_params, rsn_pmkids) &&
+              sizeof(enum ieee80211_cipher) == 4 && sizeof(enum ieee80211_akm) == 4 &&
+              IEEE80211_CIPHER_CCMP == 0x08 && IEEE80211_CIPHER_BIP == 0x20 && IEEE80211_AKM_SAE == 0x10 &&
+              IEEE80211_STATUS_IE_INVALID == 40 && IEEE80211_STATUS_BAD_GROUP_CIPHER == 41 &&
+              IEEE80211_STATUS_BAD_PAIRWISE_CIPHER == 42 && IEEE80211_STATUS_RSN_IE_VER_UNSUP == 44 &&
+              IEEE80211_PMKID_LEN == 16, "ieee80211_rsnparams layout (itl_core ABI)");
+
+int
+ieee80211_parse_rsn_body(struct ieee80211com *ic, const u_int8_t *frm,
+                         u_int len, struct ieee80211_rsnparams *rsn)
+{
+    return itl_rsn_parse_body(frm, len, reinterpret_cast<struct itl_rsn_params *>(rsn));
+}
+#else
 enum ieee80211_cipher
 ieee80211_parse_rsn_cipher(const u_int8_t selector[4])
 {
@@ -1625,6 +1657,8 @@ ieee80211_parse_rsn_body(struct ieee80211com *ic, const u_int8_t *frm,
     
     return IEEE80211_STATUS_SUCCESS;
 }
+
+#endif
 
 int
 ieee80211_parse_rsn(struct ieee80211com *ic, const u_int8_t *frm,

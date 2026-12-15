@@ -1,6 +1,8 @@
 //! The parts of ForbiddenItlwm that decode bytes received from other devices, in Rust, with the C ABI of
 //! include/ItlCore.h:
 //!   - awdl.rs: AWDL action frames (include/AWDLFrameParser.hpp)
+//!   - rsn.rs: the RSN/WPA element (ieee80211_parse_rsn_body() in ieee80211_input.c)
+//!   - keydata.rs: the key data of EAPOL-Key frames (the element walks of ieee80211_pae_input.c)
 //!
 //! `no_std`, no allocation, no globals; the object needs nothing from the kernel except memcpy/memset.
 //! `panic=abort` with a trapping panic handler. tests/awdl_parser_diff.cpp compares it with the C++ it replaced.
@@ -9,6 +11,8 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod awdl;
+pub mod keydata;
+pub mod rsn;
 
 #[cfg(not(test))]
 #[panic_handler]

@@ -54,6 +54,9 @@
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_priv.h>
 #include <EAPOLKeyLength.hpp>
+#if defined(ITL_RUST)
+#include <ItlCore.h> // the key data walks are in ForbiddenCoreRust; the C stays under #else
+#endif
 
 void	ieee80211_recv_4way_msg1(struct ieee80211com *,
                                  struct ieee80211_eapol_key *, struct ieee80211_node *);
@@ -245,6 +248,14 @@ ieee80211_recv_4way_msg1(struct ieee80211com *ic,
     efrm = frm + BE_READ_2(key->paylen);
     
     pmkid = NULL;
+#if defined(ITL_RUST)
+    {
+        struct itl_keydata kd;
+        itl_keydata_scan(frm, efrm - frm, false, false, false, &kd);
+        if (kd.pmkid != ITL_KEYDATA_NONE)
+            pmkid = frm + kd.pmkid;
+    }
+#else
     while (frm + 2 <= efrm) {
         if (frm + 2 + frm[1] > efrm)
             break;
@@ -263,6 +274,7 @@ ieee80211_recv_4way_msg1(struct ieee80211com *ic,
         }
         frm += 2 + frm[1];
     }
+#endif
     /* check that the PMKID KDE is valid (if present) */
     if (pmkid != NULL && pmkid[1] != 4 + 16)
         return;
@@ -465,6 +477,19 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
      * version of the protocol we negotiated at association time.
      */
     rsnie1 = rsnie2 = rsnxe = gtk = igtk = NULL;
+#if defined(ITL_RUST)
+    {
+        struct itl_keydata kd;
+        itl_keydata_scan(frm, efrm - frm, ni->ni_rsnprotos == IEEE80211_PROTO_RSN,
+                         ni->ni_rsnprotos == IEEE80211_PROTO_WPA,
+                         (ni->ni_flags & IEEE80211_NODE_MFP) != 0, &kd);
+        if (kd.rsnie1 != ITL_KEYDATA_NONE) rsnie1 = frm + kd.rsnie1;
+        if (kd.rsnie2 != ITL_KEYDATA_NONE) rsnie2 = frm + kd.rsnie2;
+        if (kd.rsnxe != ITL_KEYDATA_NONE) rsnxe = frm + kd.rsnxe;
+        if (kd.gtk != ITL_KEYDATA_NONE) gtk = frm + kd.gtk;
+        if (kd.igtk != ITL_KEYDATA_NONE) igtk = frm + kd.igtk;
+    }
+#else
     while (frm + 2 <= efrm) {
         if (frm + 2 + frm[1] > efrm)
             break;
@@ -508,6 +533,7 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
         }
         frm += 2 + frm[1];
     }
+#endif
     /* first WPA/RSN IE is mandatory */
     if (rsnie1 == NULL) {
         DPRINTF(("missing RSN IE\n"));
@@ -917,6 +943,14 @@ ieee80211_recv_rsn_group_msg1(struct ieee80211com *ic,
     efrm = frm + BE_READ_2(key->paylen);
     
     gtk = igtk = NULL;
+#if defined(ITL_RUST)
+    {
+        struct itl_keydata kd;
+        itl_keydata_scan(frm, efrm - frm, false, false, (ni->ni_flags & IEEE80211_NODE_MFP) != 0, &kd);
+        if (kd.gtk != ITL_KEYDATA_NONE) gtk = frm + kd.gtk;
+        if (kd.igtk != ITL_KEYDATA_NONE) igtk = frm + kd.igtk;
+    }
+#else
     while (frm + 2 <= efrm) {
         if (frm + 2 + frm[1] > efrm)
             break;
@@ -939,6 +973,7 @@ ieee80211_recv_rsn_group_msg1(struct ieee80211com *ic,
         }
         frm += 2 + frm[1];
     }
+#endif
     /* check that the GTK KDE is present */
     if (gtk == NULL) {
         DPRINTF(("GTK KDE missing\n"));
