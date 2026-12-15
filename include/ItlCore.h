@@ -31,6 +31,19 @@ uint32_t itl_awdl_parse_action(const uint8_t *frame, size_t length, struct itl_a
 // ItlAWDL::trimZeroPadding()
 size_t itl_awdl_trim_zero_padding(const uint8_t *frame, size_t length);
 
+// The framing of the TLV firmware image read by iwx_read_firmware(): header check (0 or EINVAL; ver is the header's ver
+// field) and the walk. itl_fw_tlv_read() takes a TLV header from *data (*len bytes left), returns ITL_FW_TLV_OK, _END
+// (less than a header left) or _TOO_SHORT (the value doesn't fit), and moves *data/*len to the value. itl_fw_tlv_skip()
+// moves past the value (padded to 4) and returns false when the walk is over. ITL_FW_HEADER_SIZE is
+// sizeof(struct iwx_tlv_ucode_header).
+#define ITL_FW_HEADER_SIZE 88
+#define ITL_FW_TLV_OK 0
+#define ITL_FW_TLV_END 1
+#define ITL_FW_TLV_TOO_SHORT 2
+int itl_fw_check_header(const uint8_t *raw, size_t size, uint32_t *ver);
+int itl_fw_tlv_read(const uint8_t **data, size_t *len, uint32_t *type, size_t *tlv_len);
+bool itl_fw_tlv_skip(const uint8_t **data, size_t *len, size_t tlv_len);
+
 // AWDL frame construction and the IPv6 data payload codec (AWDLFrameBuilder.hpp, AWDLSyncPrefix.hpp,
 // AWDLDataPayload.hpp, AWDLDataFrame.hpp). The structs are those of the C++ headers; they check the layout.
 // A BuildResult is 0 Invalid, 1 NoSpace, 2 Ready; a ParseResult as above. Input and output must not overlap.

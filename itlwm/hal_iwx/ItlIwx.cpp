@@ -116,6 +116,9 @@ extern bool itlAWDLDefaults();
 #include <linux/types.h>
 #include <linux/kernel.h>
 #include <FwData.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h>
+#endif
 #include <AWDLFrameParser.hpp>
 #include <AWDLFrameBuilder.hpp>
 #include <WCLScanDiag.hpp>
@@ -2530,6 +2533,27 @@ iwx_read_firmware(struct iwx_softc *sc)
     sc->sc_fw_mcc_int = 0x3030;
     
     uhdr = (struct iwx_tlv_ucode_header *)fw->fw_rawdata;
+#if defined(ITL_RUST)
+    /* The header and the walk from TLV to TLV are in ForbiddenCoreRust (fw.rs); an image shorter than the header is
+     * refused before anything is read from it. */
+    static_assert(ITL_FW_HEADER_SIZE == sizeof(struct iwx_tlv_ucode_header), "firmware header size (itl_core ABI)");
+    static_assert(offsetof(struct iwx_tlv_ucode_header, ver) == 72, "firmware header layout (itl_core ABI)");
+    {
+        uint32_t fwver;
+        if (itl_fw_check_header((const uint8_t *)fw->fw_rawdata, fw->fw_rawsize, &fwver) != 0) {
+            XYLog("%s: invalid firmware %s\n",
+                  DEVNAME(sc), sc->sc_fwname);
+            err = EINVAL;
+            goto out;
+        }
+        iwx_fw_version_str(sc->sc_fwver, sizeof(sc->sc_fwver),
+                 IWX_UCODE_MAJOR(fwver),
+                 IWX_UCODE_MINOR(fwver),
+                 IWX_UCODE_API(fwver));
+    }
+    data = uhdr->data;
+    len = fw->fw_rawsize - sizeof(*uhdr);
+#else
     if (*(uint32_t *)fw->fw_rawdata != 0
         || le32toh(uhdr->magic) != IWX_TLV_UCODE_MAGIC) {
         XYLog("%s: invalid firmware %s\n",
@@ -2544,8 +2568,28 @@ iwx_read_firmware(struct iwx_softc *sc)
              IWX_UCODE_API(le32toh(uhdr->ver)));
     data = uhdr->data;
     len = fw->fw_rawsize - sizeof(*uhdr);
+#endif
     
     XYLog("parsing firmware %s\n", sc->sc_fwname);
+#if defined(ITL_RUST)
+    for (;;) {
+        size_t tlv_len;
+        void *tlv_data;
+        const uint8_t *tlv_at = data;
+        
+        int tlv_status = itl_fw_tlv_read(&tlv_at, &len, &tlv_type, &tlv_len);
+        data = (uint8_t *)tlv_at;
+        if (tlv_status == ITL_FW_TLV_END)
+            break;
+        tlv_data = data;
+        
+        if (tlv_status == ITL_FW_TLV_TOO_SHORT) {
+            XYLog("%s: firmware too short: %zu bytes\n",
+                  DEVNAME(sc), len);
+            err = EINVAL;
+            goto parse_out;
+        }
+#else
     while (len >= sizeof(tlv)) {
         size_t tlv_len;
         void *tlv_data;
@@ -2564,6 +2608,7 @@ iwx_read_firmware(struct iwx_softc *sc)
             err = EINVAL;
             goto parse_out;
         }
+#endif
         
         switch (tlv_type) {
             case IWX_UCODE_TLV_PROBE_MAX_LEN:
@@ -2910,11 +2955,21 @@ iwx_read_firmware(struct iwx_softc *sc)
          * Check for size_t overflow and ignore missing padding at
          * end of firmware file.
          */
+#if defined(ITL_RUST)
+        {
+            const uint8_t *next = data;
+            bool more = itl_fw_tlv_skip(&next, &len, tlv_len);
+            data = (uint8_t *)next;
+            if (!more)
+                break;
+        }
+#else
         if (roundup(tlv_len, 4) > len)
             break;
         
         len -= roundup(tlv_len, 4);
         data += roundup(tlv_len, 4);
+#endif
     }
     
     KASSERT(err == 0, "err == 0");

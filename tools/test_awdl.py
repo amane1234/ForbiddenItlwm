@@ -47,6 +47,11 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-rust-") as directory:
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
                     str(root / "tests" / "awdl_build_diff.cpp"), str(rust / "target/obj/itl_core.o"), "-o", str(output)], check=True)
     subprocess.run([str(output)], check=True)
+    # The Rust firmware image framing against the loop of iwx_read_firmware() it replaced.
+    output = Path(directory) / "fw_walk_diff"
+    subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
+                    str(root / "tests" / "fw_walk_diff.cpp"), str(rust / "target/obj/itl_core.o"), "-o", str(output)], check=True)
+    subprocess.run([str(output)], check=True)
 # check-my-mac.pl: its BTLEAdvFixup pattern table must match BTLEAdvPatches.hpp, and it must parse with the system perl.
 subprocess.run(["python3", str(root / "tools/gen_check_my_mac.py"), "--check"], check=True)
 subprocess.run(["/usr/bin/perl", "-c", str(root / "tools/check-my-mac.pl")], check=True, capture_output=True)
