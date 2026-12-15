@@ -637,6 +637,10 @@ ieee80211_sae_verify_confirm(const uint8_t *frm, size_t remain,
 	u_int8_t digest[SHA256_DIGEST_LENGTH];
 	const uint8_t *verifier;
 
+	/* The send-confirm counter and the verifier are read below; callers check this too. */
+	if (remain < IEEE80211_SAE_CONFIRM_MIN_LEN)
+		return -1;
+
 	/*
 	 * confirm = CN(SAE-KCK, peer-send-confirm, peer-commit-scalar,
 	 *	peer-commit-element, commit-scalar, commit-element)
