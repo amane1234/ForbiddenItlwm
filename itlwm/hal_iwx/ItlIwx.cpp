@@ -2733,7 +2733,9 @@ iwx_read_firmware(struct iwx_softc *sc)
                 capa = (struct iwx_ucode_capa *)tlv_data;
                 idx = le32toh(capa->api_index);
                 if (idx >= howmany(IWX_NUM_UCODE_TLV_CAPA, 32)) {
-                    goto parse_out;
+                    /* A capability word this driver doesn't know: ignore it and go on with the rest of the image
+                     * (it used to end the parse here with err 0, silently dropping every later TLV). */
+                    break;
                 }
                 for (i = 0; i < 32; i++) {
                     if ((le32toh(capa->api_capa) & (1 << i)) == 0)
@@ -2790,6 +2792,11 @@ iwx_read_firmware(struct iwx_softc *sc)
             case IWX_UCODE_TLV_FW_DBG_DEST: {
                 struct iwx_fw_dbg_dest_tlv_v1 *dest_v1 = NULL;
                 
+                /* The fixed part must be there before the version byte or the register count is read. */
+                if (tlv_len < sizeof(struct iwx_fw_dbg_dest_tlv_v1)) {
+                    err = EINVAL;
+                    goto parse_out;
+                }
                 fw->dbg_dest_ver = (uint8_t *)tlv_data;
                 if (*fw->dbg_dest_ver != 0) {
                     err = EINVAL;
@@ -2812,6 +2819,9 @@ iwx_read_firmware(struct iwx_softc *sc)
             case IWX_UCODE_TLV_FW_DBG_CONF: {
                 struct iwx_fw_dbg_conf_tlv *conf = (struct iwx_fw_dbg_conf_tlv *)tlv_data;
                 
+                /* conf->id is read below: ignore a configuration too short to hold its fixed part. */
+                if (tlv_len < offsetof(struct iwx_fw_dbg_conf_tlv, hcmd))
+                    break;
                 if (!fw->dbg_dest_tlv_init ||
                     conf->id >= nitems(fw->dbg_conf_tlv) ||
                     fw->dbg_conf_tlv[conf->id] != NULL)
@@ -2902,7 +2912,7 @@ iwx_read_firmware(struct iwx_softc *sc)
                     err = EINVAL;
                     goto parse_out;
                 }
-                XYLog("TLV_FW_FSEQ_VERSION: %s\n", seq_ver->version);
+                XYLog("TLV_FW_FSEQ_VERSION: %.32s\n", seq_ver->version);
             }
                 break;
                 
