@@ -121,6 +121,7 @@ extern bool itlAWDLDefaults();
 #endif
 #include <AWDLFrameParser.hpp>
 #include <AWDLFrameBuilder.hpp>
+#include <ItlTlcRates.hpp>
 // Boot flags of the power management (read once when the driver starts, see docs/BOOT-FLAGS.md):
 //   -itlwmnopsm   without it the firmware may put the radio to sleep between packets while connected (power management,
 //                 as Linux's default). With it the firmware keeps the radio awake, as in earlier releases.
@@ -19388,7 +19389,8 @@ iwx_rs_init(struct iwx_softc *sc, struct iwx_node *in, bool update)
     } else if (ni->ni_flags & IEEE80211_NODE_HT) {
         cfg_cmd.mode = IWX_TLC_MNG_MODE_HT;
         cfg_cmd.ht_rates[IWX_TLC_NSS_1][IWX_TLC_MCS_PER_BW_80] = htole16(iwx_rs_ht_rates(sc, ni, ni->ni_chw == IEEE80211_CHAN_WIDTH_40 ? IEEE80211_HT_RATESET_CBW40_SISO : IEEE80211_HT_RATESET_SISO));
-        if (ni->ni_rx_nss > 1)
+        // Not for an access point in static SM power save (one receive chain), as iwlwifi (ItlTlcRates.hpp).
+        if (ItlTlc::htTwoStreams(ni->ni_htcaps, ni->ni_rx_nss))
             cfg_cmd.ht_rates[IWX_TLC_NSS_2][IWX_TLC_MCS_PER_BW_80] = htole16(iwx_rs_ht_rates(sc, ni, ni->ni_chw == IEEE80211_CHAN_WIDTH_40 ? IEEE80211_HT_RATESET_CBW40_MIMO2 : IEEE80211_HT_RATESET_MIMO2));
     } else
         cfg_cmd.mode = IWX_TLC_MNG_MODE_NON_HT;

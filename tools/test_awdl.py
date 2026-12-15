@@ -34,6 +34,12 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-power-") as directory:
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
                     str(root / "tests" / "power_request.cpp"), "-o", str(output)], check=True)
     subprocess.run([str(output)], check=True)
+# No two-stream HT rates for an access point in static SM power save (iwlwifi's rs_fw_set_supp_rates).
+with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tlc-") as directory:
+    output = Path(directory) / "tlc_rates"
+    subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
+                    str(root / "tests" / "tlc_rates.cpp"), "-o", str(output)], check=True)
+    subprocess.run([str(output)], check=True)
 # The Rust AWDL frame decoder against the C++ it replaced (needs cargo; ForbiddenCoreRust).
 rust = root / "ForbiddenCoreRust"
 subprocess.run([str(rust / "build-object.sh")], check=True, capture_output=True)
