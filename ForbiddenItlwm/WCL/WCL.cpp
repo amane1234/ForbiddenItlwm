@@ -919,6 +919,14 @@ IOReturn AirportItlwmSkywalkInterface::startWCLJoin(AirportWCL::JoinRequest &joi
         explicit_bzero(ic->ic_psk, sizeof(ic->ic_psk));
         return kIOReturnError;
     }
+    // A full scan was already under way before the system named its target. The access point may be known from that
+    // scan or an earlier one: then the scan has nothing more to add, and its end is what the join waits for.
+    if (ic->ic_scan_abort && ic->ic_state == IEEE80211_S_SCAN) {
+        ieee80211_node *known = ieee80211_find_node(ic, ic->ic_des_bssid);
+        if (known && known->ni_esslen == ic->ic_des_esslen &&
+            memcmp(known->ni_essid, ic->ic_des_essid, known->ni_esslen) == 0)
+            ic->ic_scan_abort(ic);
+    }
     return kIOReturnSuccess;
 }
 

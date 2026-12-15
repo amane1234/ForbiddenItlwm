@@ -160,6 +160,20 @@ static bool itlTwtWanted()
     }
     return cached == 1;
 }
+
+// The session protection the firmware grants before authentication starts: the auth request is sent only after its start
+// notification (up to 100 ms), because a frame sent before it can be lost. -itlwmnospwait sends at once as before.
+static bool itlSpWaitWanted()
+{
+    static int cached = -1;
+    if (cached < 0) {
+        uint32_t dummy = 0;
+        cached = PE_parse_boot_argn("-itlwmnospwait", &dummy, sizeof(dummy)) ? 0 : 1;
+    }
+    return cached == 1;
+}
+static bool itlSpStarted;
+static int itlSpIdent;
 // What macOS asked for with the power save level (setPOWERSAVE): true until it says "disabled".
 static bool itlPsmAllowed = true;
 #include <WCLScanDiag.hpp>
@@ -16710,6 +16724,39 @@ iwx_chanswitch(struct ieee80211com *ic, struct ieee80211_channel *chan, int coun
     timeout_add_msec(&csaTimer, delayMs ? delayMs : 1);
 }
 
+// -itlwmnodirectjoin: keep the full scan running after the system asked to join an access point that is already known.
+static bool itlDirectJoinWanted()
+{
+    static int cached = -1;
+    if (cached < 0) {
+        uint32_t dummy = 0;
+        cached = PE_parse_boot_argn("-itlwmnodirectjoin", &dummy, sizeof(dummy)) ? 0 : 1;
+    }
+    return cached == 1;
+}
+
+void ItlIwx::
+iwx_join_scan_abort(struct ieee80211com *ic)
+{
+    struct iwx_softc *sc = (struct iwx_softc *)ic->ic_softc;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (!itlDirectJoinWanted())
+        return;
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                iwx_join_scan_abort((struct ieee80211com *)arg0);
+                return kIOReturnSuccess;
+            }, ic);
+        return;
+    }
+    // Only a full scan of the join itself: not a background scan, not before the firmware is up.
+    if (ic->ic_state != IEEE80211_S_SCAN || (sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN)) != IWX_FLAG_SCANNING ||
+        (sc->sc_flags & IWX_FLAG_SHUTDOWN))
+        return;
+    (void)that->iwx_umac_scan_abort(sc);   // its completion notification ends the scan and picks the access point
+}
+
 void ItlIwx::
 csaTimeout(void *arg)
 {
@@ -19817,9 +19864,15 @@ iwx_auth(struct iwx_softc *sc)
      * will have a slightly lower priority, but more importantly, can be
      * fragmented so that it'll allow other activities to run.
      */
-    if (isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD))
+    if (isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD)) {
+        itlSpStarted = false;
         err = iwx_schedule_protect_session(sc, in, duration);
-    else
+        if (err == 0 && itlSpWaitWanted()) {
+            // The start notification may already have come in while the command was acknowledged.
+            if (!itlSpStarted)
+                tsleep_nsec(&itlSpIdent, 0, "iwxsp", 100ULL * 1000 * 1000);
+        }
+    } else
         iwx_protect_session(sc, in, duration, in->in_ni.ni_intval / 2);
     
     return err;
@@ -26060,6 +26113,10 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                     }
                     break;
                 }
+                if (le32toh(notif->start)) {
+                    itlSpStarted = true;   // also on a failure: nothing more to wait for
+                    wakeupOn(&itlSpIdent);
+                }
                 if (!notif->status) {
                     XYLog("Session protection failure\n");
                     sc->sc_flags &= ~IWX_FLAG_TE_ACTIVE;
@@ -28387,6 +28444,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     ic->ic_node_alloc = iwx_node_alloc;
     ic->ic_bgscan_start = iwx_bgscan;
     ic->ic_chanswitch = iwx_chanswitch;
+    ic->ic_scan_abort = iwx_join_scan_abort;
     ic->ic_set_key = iwx_set_key;
     ic->ic_delete_key = iwx_delete_key;
     

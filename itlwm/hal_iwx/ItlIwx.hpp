@@ -329,6 +329,7 @@ public:
     static void    iwx_reorder_timer_expired(void *);
     static void    iwx_update_chw(struct ieee80211com *);
     static void    iwx_chanswitch(struct ieee80211com *, struct ieee80211_channel *, int, int);
+    static void    iwx_join_scan_abort(struct ieee80211com *);
     static void    csaTimeout(void *);
     static void    csaPmTimeout(void *);
     void   iwx_rx_csa_start(struct iwx_softc *, struct iwx_rx_packet *);

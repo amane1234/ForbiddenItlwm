@@ -52,6 +52,11 @@
 
 #define	IEEE80211_PSCAN_WAIT	5		/* passive scan wait */
 #define	IEEE80211_TRANS_WAIT	5		/* transition wait */
+/*
+ * Wait for an authentication reply before sending the request again. An AP answers in a few milliseconds; a
+ * request that was lost right after the scan used to cost the full transition wait.
+ */
+#define	IEEE80211_AUTH_WAIT	2
 #define	IEEE80211_INACT_WAIT	5		/* inactivity timer interval */
 #define	IEEE80211_INACT_MAX	(300/IEEE80211_INACT_WAIT)
 #define	IEEE80211_CACHE_SIZE	200
