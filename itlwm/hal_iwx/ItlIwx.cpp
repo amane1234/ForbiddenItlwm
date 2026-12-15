@@ -137,8 +137,16 @@ static bool itlBfFlag = true, itlDtimSkipFlag;
 //   -itlwmcsa     when the access point announces that it is moving to another channel (Channel Switch Announcement),
 //                 the PHY context follows it instead of waiting for the missed beacons and a rescan. Off by default.
 static bool itlCsaFlag;
-static CTimeout *csaTimer;
+static CTimeout *csaTimer, *csaPmTimer;
 static struct ieee80211_channel *csaChan;
+// True from the announcement to the switch: the power management is off meanwhile (the radio has to be awake for the
+// firmware to follow the access point, as Linux does it), see itlPsmWanted().
+static bool itlCsaActive;
+#define IWX_CHANNEL_SWITCH_ERROR_NOTIF 0xF9
+#define IWX_CHANNEL_SWITCH_START_NOTIF 0xFF
+// CHANNEL_SWITCH_START_NTFY_API_S_VER_1 (id_and_color; VER_3 has link_id, same size) and CHANNEL_SWITCH_ERROR_NTFY_API_S_VER_1.
+struct iwx_csa_start_notif { uint32_t id; } __packed;
+struct iwx_csa_error_notif { uint32_t mac_id; uint32_t csa_err_mask; } __packed;
 //   -itlwmnotwt   without it, with Wi-Fi 6 (on unless itlwm_he=0), target wake time (Wi-Fi 6 power saving): the association request says the
 //                 Mac can be a TWT requester (HE capabilities and Extended Capabilities bit 77), and when the access
 //                 point says it is a responder, the firmware is told (the MAC context's data policy) and sets the
@@ -9637,6 +9645,7 @@ static void awdlStopTimers()
     timeout_free(&awdlSchedFollowTimer);
     timeout_free(&mccProbeTimer);
     timeout_free(&csaTimer);
+    timeout_free(&csaPmTimer);
     timeout_free(&rfkillPollTimer);
     task_del(systq, &awdlSchedFollowTaskEntry);
     task_del(systq, &awdlCoexTxTaskEntry);
@@ -16584,7 +16593,7 @@ iwx_update_beacon_abort(struct iwx_softc *sc, struct iwx_node *in, int enable)
 // windows), and not when macOS asked for the power saving to be off.
 static bool itlPsmWanted()
 {
-    return itlPsmFlag && itlPsmAllowed && !awdlCoexAdded;
+    return itlPsmFlag && itlPsmAllowed && !awdlCoexAdded && !itlCsaActive;
 }
 
 // Sends the power command again when what itlPsmWanted() says changed while connected.
@@ -16604,14 +16613,74 @@ iwx_power_refresh(struct iwx_softc *sc)
         XYLog("%s: power management %s\n", DEVNAME(sc), itlPsmWanted() ? "on" : "off");
 }
 
+// The power management follows itlCsaActive: asked for from the timer, which runs where a command may wait.
+static void csaPmChanged(struct iwx_softc *sc, bool active)
+{
+    if (itlCsaActive == active)
+        return;
+    itlCsaActive = active;
+    if (csaPmTimer)
+        timeout_add_msec(&csaPmTimer, 1);
+}
+
+void ItlIwx::
+csaPmTimeout(void *arg)
+{
+    struct iwx_softc *sc = (struct iwx_softc *)arg;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                csaPmTimeout(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+    that->iwx_power_refresh(sc);
+}
+
+// The firmware's own notifications of a channel switch (MAC_CONF group), for firmware that times the switch itself
+// (it lists CHANNEL_SWITCH_ERROR_NOTIF, as the ones shipped with this driver do): START at the moment of the switch,
+// ERROR when it went wrong (the count, a long delay or TX block, as iwlwifi's CS_ERR_* say).
+void ItlIwx::
+iwx_rx_csa_start(struct iwx_softc *sc, struct iwx_rx_packet *pkt)
+{
+    if (!itlCsaFlag || csaChan == NULL || csaTimer == NULL)
+        return;
+    if (!IWX_NOTIF_FITS(pkt, struct iwx_csa_start_notif))
+        return;
+    // The switch itself runs from the timer (where a command may wait), at once.
+    XYLog("%s: firmware reports the channel switch\n", DEVNAME(sc));
+    timeout_del(&csaTimer);
+    timeout_add_msec(&csaTimer, 1);
+}
+
+void ItlIwx::
+iwx_rx_csa_error(struct iwx_softc *sc, struct iwx_rx_packet *pkt)
+{
+    if (!itlCsaFlag || !IWX_NOTIF_FITS(pkt, struct iwx_csa_error_notif))
+        return;
+    const struct iwx_csa_error_notif *notif = (const struct iwx_csa_error_notif *)pkt->data;
+    XYLog("%s: firmware reports a channel switch error (mask 0x%x)\n", DEVNAME(sc), le32toh(notif->csa_err_mask));
+    if (csaTimer)
+        timeout_del(&csaTimer);
+    csaChan = NULL;
+    sc->sc_ic.ic_csa_pending = 0;
+    csaPmChanged(sc, false);
+}
+
 // Channel Switch Announcement (-itlwmcsa, see the top of the file): the access point is going to move to another
 // channel. The PHY context follows it, so that the connection goes on without the rescan and the new 4-way handshake
-// the missed beacons would bring. The switch is timed from the beacon that announced it (re-armed by every one that
-// repeats it): the new channel starts after the beacon with a count of 1, so half a beacon interval after that one.
+// the missed beacons would bring. With firmware that times the switch (CHANNEL_SWITCH_ERROR_NOTIF in its command
+// versions) the firmware's START notification triggers it, and the timer, which is the estimate below plus a beacon
+// interval, only covers a notification that doesn't come. Without, the timer is the estimate: re-armed by every beacon
+// that repeats the announcement, the new channel starts after the beacon with a count of 1, so half a beacon interval
+// after that one.
 void ItlIwx::
 iwx_chanswitch(struct ieee80211com *ic, struct ieee80211_channel *chan, int count, int mode)
 {
     struct iwx_softc *sc = (struct iwx_softc *)ic->ic_softc;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
     if (!itlCsaFlag || csaTimer == NULL)
         return;
     if (chan == NULL) {
@@ -16619,18 +16688,25 @@ iwx_chanswitch(struct ieee80211com *ic, struct ieee80211_channel *chan, int coun
         if (csaChan)
             XYLog("%s: channel switch withdrawn\n", DEVNAME(sc));
         csaChan = NULL;
+        csaPmChanged(sc, false);
         return;
     }
     if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL || awdlCoexAdded) {
         ic->ic_csa_pending = 0;
         return;
     }
+    const uint8_t errVer = that->iwx_lookup_notif_ver(sc, IWX_MAC_CONF_GROUP, IWX_CHANNEL_SWITCH_ERROR_NOTIF);
+    const bool fwTimed = errVer != IWX_FW_CMD_VER_UNKNOWN && errVer != 0;
     const unsigned bi = ic->ic_bss->ni_intval ? ic->ic_bss->ni_intval : 100;
-    const unsigned delayMs = ((unsigned)(count - 1) * bi + bi / 2) * 1024 / 1000;
+    unsigned delayMs = ((unsigned)(count - 1) * bi + bi / 2) * 1024 / 1000;
+    if (fwTimed)
+        delayMs += bi * 1024 / 1000;
     if (csaChan != chan)
-        XYLog("%s: access point announces channel %d in %d beacons (mode %d), switching in %u ms\n", DEVNAME(sc),
-              ieee80211_chan2ieee(ic, chan), count, mode, delayMs);
+        XYLog("%s: access point announces channel %d in %d beacons (mode %d), switching %s in %u ms\n", DEVNAME(sc),
+              ieee80211_chan2ieee(ic, chan), count, mode, fwTimed ? "when the firmware says, at the latest" : "",
+              delayMs);
     csaChan = chan;
+    csaPmChanged(sc, true);
     timeout_add_msec(&csaTimer, delayMs ? delayMs : 1);
 }
 
@@ -16652,6 +16728,7 @@ csaTimeout(void *arg)
     struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
     csaChan = NULL;
     ic->ic_csa_pending = 0;
+    csaPmChanged(sc, false);
     if (chan == NULL || in == NULL || (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL)) ||
         ic->ic_state != IEEE80211_S_RUN || in->in_phyctxt == NULL || awdlCoexAdded)
         return;
@@ -24915,7 +24992,10 @@ iwx_stop(struct _ifnet *ifp)
     iwx_del_task(sc, systq, &sc->chan_ctxt_task);
     if (csaTimer)
         timeout_del(&csaTimer);
+    if (csaPmTimer)
+        timeout_del(&csaPmTimer);
     csaChan = NULL;
+    itlCsaActive = false;
     ic->ic_csa_pending = 0;
     KASSERT(sc->task_refs.refs >= 1, "sc->task_refs.refs >= 1");
     //    refcnt_finalize(&sc->task_refs, "iwxstop");
@@ -25882,6 +25962,14 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                     iwx_rs_update(sc, notif);
                 break;
             }
+                
+            case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_CHANNEL_SWITCH_START_NOTIF):
+                iwx_rx_csa_start(sc, pkt);
+                break;
+                
+            case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_CHANNEL_SWITCH_ERROR_NOTIF):
+                iwx_rx_csa_error(sc, pkt);
+                break;
                 
             case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_SESSION_PROTECTION_NOTIF): {
                 struct iwx_session_prot_notif *notif;
@@ -27896,6 +27984,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         ic->ic_wpa3 = PE_parse_boot_argn("-itlwmwpa3", &dummy, sizeof(dummy));
         timeout_set(&mccProbeTimer, mccProbeTimeout, sc);
         timeout_set(&csaTimer, csaTimeout, sc);
+        timeout_set(&csaPmTimer, csaPmTimeout, sc);
         timeout_set(&rfkillPollTimer, rfkillPollTimeout, sc);
         rfkillReportPower = PE_parse_boot_argn("-itlwmrfkillpower", &dummy, sizeof(dummy));
         itlPsmFlag = !PE_parse_boot_argn("-itlwmnopsm", &dummy, sizeof(dummy));

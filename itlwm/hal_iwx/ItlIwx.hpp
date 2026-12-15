@@ -330,6 +330,9 @@ public:
     static void    iwx_update_chw(struct ieee80211com *);
     static void    iwx_chanswitch(struct ieee80211com *, struct ieee80211_channel *, int, int);
     static void    csaTimeout(void *);
+    static void    csaPmTimeout(void *);
+    void   iwx_rx_csa_start(struct iwx_softc *, struct iwx_rx_packet *);
+    void   iwx_rx_csa_error(struct iwx_softc *, struct iwx_rx_packet *);
     int     iwx_sta_rx_agg(struct iwx_softc *, struct ieee80211_node *, uint8_t,
                            uint16_t, uint16_t, int, int);
     static int    iwx_ampdu_tx_start(struct ieee80211com *, struct ieee80211_node *,
