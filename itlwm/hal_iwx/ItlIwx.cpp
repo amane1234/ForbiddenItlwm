@@ -127,6 +127,13 @@ extern bool itlAWDLDefaults();
 //   -itlwmnoaspm  without it the PCIe link's L1 power state stays as macOS configured it. With it L1 is switched off,
 //                 as in earlier releases.
 static bool itlPsmFlag = true, itlAspmFlag = true;
+//   -itlwmnobf    without it the beacon filter and beacon abort are on whenever the power management is: the firmware
+//                 passes the host a beacon only when something changed (RSSI, temperature) or after 50 beacons, and
+//                 does not receive the rest of a beacon it doesn't need. With it every beacon reaches the host.
+//   -itlwmdtimskip  the firmware may sleep through several DTIM beacons (as Linux does, up to 900 TU) instead of waking for
+//                 every one. Off by default: multicast and broadcast frames (Bonjour, ARP, IPv6 neighbour discovery)
+//                 are only sent after a DTIM beacon and the ones in the skipped periods are lost.
+static bool itlBfFlag = true, itlDtimSkipFlag;
 // What macOS asked for with the power save level (setPOWERSAVE): true until it says "disabled".
 static bool itlPsmAllowed = true;
 #include <WCLScanDiag.hpp>
@@ -16631,10 +16638,19 @@ iwx_power_build_cmd(struct iwx_softc *sc, struct iwx_node *in,
         cmd->flags = htole16(IWX_POWER_FLAGS_POWER_SAVE_ENA_MSK);
         if (itlPsmWanted()) {
             // Legacy power management as Linux uses by default: the radio goes to sleep 100 ms after the last packet
-            // sent or received, and wakes for every DTIM (no DTIM skipping, no uAPSD).
+            // sent or received. It wakes for every DTIM, or with -itlwmdtimskip for every few of them: as Linux
+            // does, for a DTIM interval under 10 and as many as fit in 900 TU. No uAPSD (Linux leaves it off for a
+            // station by default as well).
             cmd->flags |= htole16(IWX_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK);
             cmd->rx_data_timeout = htole32(100 * 1000);
             cmd->tx_data_timeout = htole32(100 * 1000);
+            if (itlDtimSkipFlag && dtim_period < 10 && ni->ni_intval > 0) {
+                int skip = MAX(1, 900 / (dtim_period * (int)ni->ni_intval));
+                if (skip > 1) {
+                    cmd->skip_dtim_periods = (uint8_t)MIN(skip, 255);
+                    cmd->flags |= htole16(IWX_POWER_FLAGS_SKIP_OVER_DTIM_MSK);
+                }
+            }
         }
     }
 }
@@ -16657,7 +16673,27 @@ iwx_power_mac_update_mode(struct iwx_softc *sc, struct iwx_node *in)
     
     ba_enable = !!(cmd.flags &
                    htole16(IWX_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK));
-    return iwx_update_beacon_abort(sc, in, ba_enable);
+    // The beacon filter goes with the power management, as in Linux: on while the radio may sleep, off otherwise.
+    // (Joining and scanning switch it off as before: iwx_disable_beacon_filter.) An ERP or HT protection change in a
+    // beacon the filter holds back reaches net80211 with the next beacon the firmware passes: within 50 beacons.
+    // A beacon filter command that fails is logged and doesn't stop the join: the power management stays as sent.
+    if (ba_enable && itlBfFlag && !sc->sc_bf.bf_enabled) {
+        err = iwx_enable_beacon_filter(sc, in);
+        if (err != 0) {
+            XYLog("%s: could not enable the beacon filter (error %d)\n", DEVNAME(sc), err);
+            return 0;
+        }
+    } else if (!(ba_enable && itlBfFlag) && sc->sc_bf.bf_enabled) {
+        err = iwx_disable_beacon_filter(sc);
+        if (err != 0) {
+            XYLog("%s: could not disable the beacon filter (error %d)\n", DEVNAME(sc), err);
+            return 0;
+        }
+    }
+    err = iwx_update_beacon_abort(sc, in, ba_enable && itlBfFlag);
+    if (err != 0)
+        XYLog("%s: could not update beacon abort (error %d)\n", DEVNAME(sc), err);
+    return 0;
 }
 
 int ItlIwx::
@@ -19753,19 +19789,11 @@ iwx_run(struct iwx_softc *sc)
               DEVNAME(sc), err);
         return err;
     }
-#ifdef notyet
     /*
-     * Disabled for now. Default beacon filter settings
-     * prevent net80211 from getting ERP and HT protection
-     * updates from beacons.
+     * The beacon filter is enabled by iwx_power_mac_update_mode() along with the power management (it used to be
+     * left off here because the filter holds beacons back, and with them ERP and HT protection updates; they now
+     * arrive with the next beacon the firmware passes). -itlwmnobf keeps it off.
      */
-    err = iwx_enable_beacon_filter(sc, in);
-    if (err) {
-        XYLog("%s: could not enable beacon filter\n",
-              DEVNAME(sc));
-        return err;
-    }
-#endif
     err = iwx_power_mac_update_mode(sc, in);
     if (err) {
         XYLog("%s: could not update MAC power (error %d)\n",
@@ -27765,6 +27793,8 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         rfkillReportPower = PE_parse_boot_argn("-itlwmrfkillpower", &dummy, sizeof(dummy));
         itlPsmFlag = !PE_parse_boot_argn("-itlwmnopsm", &dummy, sizeof(dummy));
         itlAspmFlag = !PE_parse_boot_argn("-itlwmnoaspm", &dummy, sizeof(dummy));
+        itlBfFlag = !PE_parse_boot_argn("-itlwmnobf", &dummy, sizeof(dummy));
+        itlDtimSkipFlag = PE_parse_boot_argn("-itlwmdtimskip", &dummy, sizeof(dummy));
         awdlCoexIrConcurrentOff = PE_parse_boot_argn("-itlawdlnoirconcurrent", &dummy, sizeof(dummy));
         // -itllog (#38): keep the driver's own log ring (the last 512 lines of XYLog, which otherwise only
         // reaches kprintf) on in normal use, and publish it as ITLAWDLLog, so a failed wake or firmware restart
