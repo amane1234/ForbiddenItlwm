@@ -134,9 +134,9 @@ static bool itlPsmFlag = true, itlAspmFlag = true;
 //                 every one. Off by default: multicast and broadcast frames (Bonjour, ARP, IPv6 neighbour discovery)
 //                 are only sent after a DTIM beacon and the ones in the skipped periods are lost.
 static bool itlBfFlag = true, itlDtimSkipFlag;
-//   -itlwmcsa     when the access point announces that it is moving to another channel (Channel Switch Announcement),
-//                 the PHY context follows it instead of waiting for the missed beacons and a rescan. Off by default.
-static bool itlCsaFlag;
+//   -itlwmnocsa   without it, when the access point announces that it is moving to another channel (Channel Switch
+//                 Announcement), the PHY context follows it instead of waiting for the missed beacons and a rescan.
+static bool itlCsaFlag = true;
 static CTimeout *csaTimer, *csaPmTimer;
 static struct ieee80211_channel *csaChan;
 // True from the announcement to the switch: the power management is off meanwhile (the radio has to be awake for the
@@ -16669,7 +16669,7 @@ iwx_rx_csa_error(struct iwx_softc *sc, struct iwx_rx_packet *pkt)
     csaPmChanged(sc, false);
 }
 
-// Channel Switch Announcement (-itlwmcsa, see the top of the file): the access point is going to move to another
+// Channel Switch Announcement (unless -itlwmnocsa, see the top of the file): the access point is going to move to another
 // channel. The PHY context follows it, so that the connection goes on without the rescan and the new 4-way handshake
 // the missed beacons would bring. With firmware that times the switch (CHANNEL_SWITCH_ERROR_NOTIF in its command
 // versions) the firmware's START notification triggers it, and the timer, which is the estimate below plus a beacon
@@ -27990,7 +27990,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         itlPsmFlag = !PE_parse_boot_argn("-itlwmnopsm", &dummy, sizeof(dummy));
         itlAspmFlag = !PE_parse_boot_argn("-itlwmnoaspm", &dummy, sizeof(dummy));
         itlBfFlag = !PE_parse_boot_argn("-itlwmnobf", &dummy, sizeof(dummy));
-        itlCsaFlag = PE_parse_boot_argn("-itlwmcsa", &dummy, sizeof(dummy));
+        itlCsaFlag = !PE_parse_boot_argn("-itlwmnocsa", &dummy, sizeof(dummy));
         itlDtimSkipFlag = PE_parse_boot_argn("-itlwmdtimskip", &dummy, sizeof(dummy));
         awdlCoexIrConcurrentOff = PE_parse_boot_argn("-itlawdlnoirconcurrent", &dummy, sizeof(dummy));
         // -itllog (#38): keep the driver's own log ring (the last 512 lines of XYLog, which otherwise only
