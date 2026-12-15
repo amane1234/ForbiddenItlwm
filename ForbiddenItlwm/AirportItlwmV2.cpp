@@ -3810,8 +3810,11 @@ bool AirportItlwm::startDriver(IOService *provider)
 
 #ifdef AIRPORT_WCL
     itlMccProbeReadBios(pciNub);
-    int he_enabled = 0;
-    if (PE_parse_boot_argn("itlwm_he", &he_enabled, sizeof(he_enabled)) && he_enabled == 1)
+    // Wi-Fi 6 is on unless itlwm_he=0 is set.
+    int he_enabled = 1;
+    if (!PE_parse_boot_argn("itlwm_he", &he_enabled, sizeof(he_enabled)))
+        he_enabled = 1;
+    if (he_enabled != 0)
         fHalService->get80211Controller()->ic_userflags |= IEEE80211_F_HEON;
     // itlwm_scanout=N (120..480 TU): longer visits off the home channel during full scans while
     // associated, so several passive channels are covered per visit. Out of range or unset: 120.

@@ -134,7 +134,7 @@ static bool itlPsmFlag = true, itlAspmFlag = true;
 //                 every one. Off by default: multicast and broadcast frames (Bonjour, ARP, IPv6 neighbour discovery)
 //                 are only sent after a DTIM beacon and the ones in the skipped periods are lost.
 static bool itlBfFlag = true, itlDtimSkipFlag;
-//   -itlwmnotwt   without it, with itlwm_he=1, target wake time (Wi-Fi 6 power saving): the association request says the
+//   -itlwmnotwt   without it, with Wi-Fi 6 (on unless itlwm_he=0), target wake time (Wi-Fi 6 power saving): the association request says the
 //                 Mac can be a TWT requester (HE capabilities and Extended Capabilities bit 77), and when the access
 //                 point says it is a responder, the firmware is told (the MAC context's data policy) and sets the
 //                 agreement up itself, as in Linux. With it the Mac does not offer TWT, as in earlier releases.
