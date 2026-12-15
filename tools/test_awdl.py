@@ -42,6 +42,11 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-rust-") as directory:
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-I" + str(root / "tests"), "-fsanitize=address,undefined",
                     str(root / "tests" / "net80211_parse_diff.cpp"), str(rust / "target/obj/itl_core.o"), "-o", str(output)], check=True)
     subprocess.run([str(output)], check=True)
+    # The Rust AWDL frame builders and IPv6 data codec against the C++ headers they replaced.
+    output = Path(directory) / "awdl_build_diff"
+    subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
+                    str(root / "tests" / "awdl_build_diff.cpp"), str(rust / "target/obj/itl_core.o"), "-o", str(output)], check=True)
+    subprocess.run([str(output)], check=True)
 # check-my-mac.pl: its BTLEAdvFixup pattern table must match BTLEAdvPatches.hpp, and it must parse with the system perl.
 subprocess.run(["python3", str(root / "tools/gen_check_my_mac.py"), "--check"], check=True)
 subprocess.run(["/usr/bin/perl", "-c", str(root / "tools/check-my-mac.pl")], check=True, capture_output=True)

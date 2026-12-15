@@ -31,6 +31,54 @@ uint32_t itl_awdl_parse_action(const uint8_t *frame, size_t length, struct itl_a
 // ItlAWDL::trimZeroPadding()
 size_t itl_awdl_trim_zero_padding(const uint8_t *frame, size_t length);
 
+// AWDL frame construction and the IPv6 data payload codec (AWDLFrameBuilder.hpp, AWDLSyncPrefix.hpp,
+// AWDLDataPayload.hpp, AWDLDataFrame.hpp). The structs are those of the C++ headers; they check the layout.
+// A BuildResult is 0 Invalid, 1 NoSpace, 2 Ready; a ParseResult as above. Input and output must not overlap.
+struct itl_awdl_local_frame {
+    uint8_t source[6];
+    uint8_t receiver[6];
+    uint8_t subtype;
+    uint16_t sequence;
+    uint32_t phy_time;
+    uint32_t target_time;
+    const uint8_t *sync;
+    size_t sync_length;
+    const uint8_t *static_tlvs;
+    size_t static_length;
+};
+struct itl_awdl_sync_prefix {
+    uint8_t next_channel, master_channel, guard_time;
+    uint16_t tx_down_counter, aw_period, af_period, flags;
+    uint16_t extension_length, common_length, remaining_aw;
+    uint8_t min_extension, multicast_extension, unicast_extension, action_extension;
+    uint8_t master[6];
+};
+struct itl_awdl_ipv6_view {
+    const uint8_t *bytes;
+    size_t length;
+    uint16_t sequence;
+    uint8_t min_extension, presence;
+    bool low_latency;
+};
+struct itl_awdl_data_frame_view {
+    struct itl_awdl_ipv6_view ip;
+    const uint8_t *source;
+    const uint8_t *destination;
+    uint16_t wifi_sequence;
+};
+uint32_t itl_awdl_build_transport_probe(const uint8_t *source, uint32_t time, uint8_t *output, size_t available, size_t *written);
+uint32_t itl_awdl_build_local_frame(const struct itl_awdl_local_frame *p, uint8_t *output, size_t available, size_t *written);
+bool itl_awdl_set_sync_frame_channel(uint8_t *frame, size_t length, uint8_t channel);
+bool itl_awdl_set_sync_frame_phy_time(uint8_t *frame, size_t length, uint32_t phy_time);
+uint32_t itl_awdl_build_sync_prefix(const struct itl_awdl_sync_prefix *p, uint8_t *output, size_t available, size_t *written);
+bool itl_awdl_valid_ipv6_payload(const uint8_t *p, size_t n);
+uint32_t itl_awdl_build_ipv6_data_payload(const uint8_t *ip, size_t length, uint16_t sequence, uint8_t *output, size_t available, size_t *written);
+uint32_t itl_awdl_build_plain_ipv6_data_payload(const uint8_t *ip, size_t length, uint8_t *output, size_t available, size_t *written);
+bool itl_awdl_has_outer_data_header(const uint8_t *frame, size_t length);
+uint32_t itl_awdl_parse_ipv6_data_payload(const uint8_t *frame, size_t length, struct itl_awdl_ipv6_view *output);
+uint32_t itl_awdl_copy_data_ethernet(const struct itl_awdl_data_frame_view *p, uint8_t *out, size_t capacity, size_t *written);
+uint32_t itl_awdl_parse_data_frame(const uint8_t *f, size_t captured, bool includes_fcs, struct itl_awdl_data_frame_view *out);
+
 // struct ieee80211_rsnparams (ieee80211_priv.h); input.c checks that the layout is the same. The enums are 32-bit.
 struct itl_rsn_params {
     uint16_t rsn_nakms;

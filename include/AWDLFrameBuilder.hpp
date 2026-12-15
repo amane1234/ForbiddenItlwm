@@ -6,6 +6,9 @@
 
 namespace ItlAWDL {
 enum class BuildResult { Invalid, NoSpace, Ready };
+#if defined(ITL_RUST)
+static_assert(int(BuildResult::Invalid) == 0 && int(BuildResult::NoSpace) == 1 && int(BuildResult::Ready) == 2, "BuildResult values (itl_core ABI)");
+#endif
 struct LocalFrame {
     uint8_t source[6];
     uint8_t receiver[6];
@@ -18,6 +21,20 @@ struct LocalFrame {
     const uint8_t *staticTLVs;
     size_t staticLength;
 };
+
+#if defined(ITL_RUST)
+static_assert(sizeof(LocalFrame) == sizeof(itl_awdl_local_frame) &&
+              offsetof(LocalFrame, source) == offsetof(itl_awdl_local_frame, source) &&
+              offsetof(LocalFrame, receiver) == offsetof(itl_awdl_local_frame, receiver) &&
+              offsetof(LocalFrame, subtype) == offsetof(itl_awdl_local_frame, subtype) &&
+              offsetof(LocalFrame, sequence) == offsetof(itl_awdl_local_frame, sequence) &&
+              offsetof(LocalFrame, phyTime) == offsetof(itl_awdl_local_frame, phy_time) &&
+              offsetof(LocalFrame, targetTime) == offsetof(itl_awdl_local_frame, target_time) &&
+              offsetof(LocalFrame, sync) == offsetof(itl_awdl_local_frame, sync) &&
+              offsetof(LocalFrame, syncLength) == offsetof(itl_awdl_local_frame, sync_length) &&
+              offsetof(LocalFrame, staticTLVs) == offsetof(itl_awdl_local_frame, static_tlvs) &&
+              offsetof(LocalFrame, staticLength) == offsetof(itl_awdl_local_frame, static_length), "LocalFrame layout (itl_core ABI)");
+#endif
 
 inline void write16(uint8_t *p, uint16_t v) { p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); }
 inline void write32(uint8_t *p, uint32_t v)
@@ -32,6 +49,9 @@ inline void write32(uint8_t *p, uint32_t v)
 inline BuildResult buildTransportProbe(const uint8_t *source, uint32_t time,
                                       uint8_t *output, size_t available, size_t *written)
 {
+#if defined(ITL_RUST)
+    return BuildResult(itl_awdl_build_transport_probe(source, time, output, available, written));
+#else
     if (!source || !output || !written) return BuildResult::Invalid;
     uint8_t local[6];
     bool nonzero = false;
@@ -52,6 +72,7 @@ inline BuildResult buildTransportProbe(const uint8_t *source, uint32_t time,
     write32(output+32, time); write32(output+36, time);
     *written = 40;
     return BuildResult::Ready;
+#endif
 }
 
 // All validation precedes writes. Inputs and output must be disjoint; callers
@@ -59,6 +80,9 @@ inline BuildResult buildTransportProbe(const uint8_t *source, uint32_t time,
 inline BuildResult buildLocalFrame(const LocalFrame &p, uint8_t *output,
                                   size_t available, size_t *written)
 {
+#if defined(ITL_RUST)
+    return BuildResult(itl_awdl_build_local_frame(reinterpret_cast<const itl_awdl_local_frame *>(&p), output, available, written));
+#else
     bool nonzero = false, receiverSet = false;
     for (unsigned i = 0; i < 6; ++i) {
         nonzero |= p.source[i] != 0;
@@ -100,23 +124,32 @@ inline BuildResult buildLocalFrame(const LocalFrame &p, uint8_t *output,
         output[43+p.syncLength+i] = p.staticTLVs[i];
     *written = required;
     return BuildResult::Ready;
+#endif
 }
 
 // The channel a sync frame actually goes out on, written into its sync TLV (4) as tx and master channel, as a
 // Broadcom card's frames on channel 6 say 6/6 (frame parity report, fix 2). Only a frame from buildLocalFrame.
 inline bool setSyncFrameChannel(uint8_t *frame, size_t length, uint8_t channel) {
+#if defined(ITL_RUST)
+    return itl_awdl_set_sync_frame_channel(frame, length, channel);
+#else
     if (!frame || !channel || length < 47 || frame[0] != 0xd0 || frame[24] != 0x7f || frame[40] != 4 ||
         size_t(frame[41] | (frame[42] << 8)) < 4)
         return false;
     frame[43] = channel;
     frame[46] = channel;
     return true;
+#endif
 }
 // The phy TX time, stamped when the frame is handed to the card rather than when it was built. A Broadcom card
 // stamps it as the frame leaves, 46 to 5112 us after the target time (frame parity report, fix 3).
 inline bool setSyncFramePhyTime(uint8_t *frame, size_t length, uint32_t phyTime) {
+#if defined(ITL_RUST)
+    return itl_awdl_set_sync_frame_phy_time(frame, length, phyTime);
+#else
     if (!frame || length < 40 || frame[0] != 0xd0 || frame[24] != 0x7f) return false;
     write32(frame+32, phyTime);
     return true;
+#endif
 }
 } // namespace ItlAWDL

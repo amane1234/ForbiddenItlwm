@@ -1,6 +1,8 @@
 //! The parts of ForbiddenItlwm that decode bytes received from other devices, in Rust, with the C ABI of
 //! include/ItlCore.h:
 //!   - awdl.rs: AWDL action frames (include/AWDLFrameParser.hpp)
+//!   - awdl_build.rs: AWDL frame construction and the IPv6 data payload codec (AWDLFrameBuilder.hpp, AWDLSyncPrefix.hpp,
+//!     AWDLDataPayload.hpp, AWDLDataFrame.hpp)
 //!   - rsn.rs: the RSN/WPA element (ieee80211_parse_rsn_body() in ieee80211_input.c)
 //!   - ie.rs: the information element collectors of ieee80211_recv_probe_resp() and ieee80211_recv_assoc_resp()
 //!   - keydata.rs: the key data of EAPOL-Key frames (the element walks of ieee80211_pae_input.c)
@@ -12,6 +14,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod awdl;
+pub mod awdl_build;
 pub mod ie;
 pub mod keydata;
 pub mod rsn;

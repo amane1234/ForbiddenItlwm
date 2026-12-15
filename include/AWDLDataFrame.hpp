@@ -8,9 +8,19 @@ struct DataFrameView {
     const uint8_t *destination;
     uint16_t wifiSequence;
 };
+#if defined(ITL_RUST)
+static_assert(sizeof(DataFrameView) == sizeof(itl_awdl_data_frame_view) &&
+              offsetof(DataFrameView, ip) == offsetof(itl_awdl_data_frame_view, ip) &&
+              offsetof(DataFrameView, source) == offsetof(itl_awdl_data_frame_view, source) &&
+              offsetof(DataFrameView, destination) == offsetof(itl_awdl_data_frame_view, destination) &&
+              offsetof(DataFrameView, wifiSequence) == offsetof(itl_awdl_data_frame_view, wifi_sequence), "DataFrameView layout (itl_core ABI)");
+#endif
 // Caller-owned, disjoint output. This reconstructs Ethernet framing only; it
 // does not authorize delivery or take ownership of the borrowed packet view.
 inline BuildResult copyDataEthernet(const DataFrameView &p,uint8_t *out,size_t capacity,size_t *written) {
+#if defined(ITL_RUST)
+    return BuildResult(itl_awdl_copy_data_ethernet(reinterpret_cast<const itl_awdl_data_frame_view *>(&p), out, capacity, written));
+#else
     if(!out || !written || !p.source || !p.destination || !validIPv6Payload(p.ip.bytes,p.ip.length))
         return BuildResult::Invalid;
     if(capacity<14+p.ip.length) return BuildResult::NoSpace;
@@ -18,11 +28,15 @@ inline BuildResult copyDataEthernet(const DataFrameView &p,uint8_t *out,size_t c
     out[12]=0x86;out[13]=0xdd;
     for(size_t i=0;i<p.ip.length;++i) out[14+i]=p.ip.bytes[i];
     *written=14+p.ip.length;return BuildResult::Ready;
+#endif
 }
 // Input excludes radiotap. FCS presence is explicit; bytes are never modified.
 // Protected, fragmented, four-address, HT-control and aggregated frames remain
 // unsupported. A valid result is framing evidence, not an authorized peer.
 inline ParseResult parseDataFrame(const uint8_t *f,size_t captured,bool includesFCS,DataFrameView *out) {
+#if defined(ITL_RUST)
+    return ParseResult(itl_awdl_parse_data_frame(f, captured, includesFCS, reinterpret_cast<itl_awdl_data_frame_view *>(out)));
+#else
     if (!f || !out || captured < (includesFCS?28U:24U)) return ParseResult::Malformed;
     const size_t length=captured-(includesFCS?4:0);
     if(f[0]!=0x08 && f[0]!=0x88) return ParseResult::NotAWDL;
@@ -40,5 +54,6 @@ inline ParseResult parseDataFrame(const uint8_t *f,size_t captured,bool includes
     if(result!=ParseResult::Valid) return result;
     *out={ip,f+10,f+4,uint16_t(read16(f+22)>>4)};
     return ParseResult::Valid;
+#endif
 }
 }
