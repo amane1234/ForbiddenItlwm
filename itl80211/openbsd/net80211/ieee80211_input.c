@@ -1780,6 +1780,76 @@ ieee80211_update_he_params(struct ieee80211com *ic, struct ieee80211_node *ni,
  * [tlv] HT Capabilities (802.11n)
  * [tlv] HT Operation (802.11n)
  */
+/*
+ * Channel Switch Announcement in a beacon of the BSS we are associated to (11.9.8): the driver is told when the access
+ * point is going to move to another channel, so that it can follow it (ic_chanswitch). Only the cases whose PHY
+ * configuration is known from what the beacon says are passed on: the 20 MHz primary channel of a BSS that is 20 MHz
+ * wide, and an 80 MHz BSS moving to a channel of a standard 80 MHz group, with nothing in the beacon that says the width
+ * or the secondary channel changes with it (Secondary Channel Offset, Wide Bandwidth Channel Switch, Channel Switch
+ * Wrapper, Extended Channel Switch Announcement). In every other case the driver is not told, and the missed beacons
+ * after the switch take us through the usual rescan.
+ */
+static void
+ieee80211_recv_csa(struct ieee80211com *ic, const u_int8_t *csa, const u_int8_t *ies, const u_int8_t *efrm)
+{
+	struct ieee80211_channel *cur = ic->ic_bss->ni_chan, *c;
+	const u_int8_t *p;
+	int other = 0, i;
+	u_int8_t mode, nchan, count;
+
+	if (ic->ic_chanswitch == NULL || cur == IEEE80211_CHAN_ANYC)
+		return;
+	for (p = ies; p + 2 <= efrm && p + 2 + p[1] <= efrm; p += 2 + p[1]) {
+		switch (p[0]) {
+		case IEEE80211_ELEMID_XCSA:		/* Extended Channel Switch Announcement */
+		case 62:				/* Secondary Channel Offset */
+		case 194:				/* Wide Bandwidth Channel Switch */
+		case 196:				/* Channel Switch Wrapper */
+			other = 1;
+			break;
+		}
+	}
+	if (csa == NULL) {
+		/* No announcement (any more): a pending one has been withdrawn. */
+		if (ic->ic_csa_pending && !other) {
+			ic->ic_csa_pending = 0;
+			(*ic->ic_chanswitch)(ic, NULL, 0, 0);
+		}
+		return;
+	}
+	mode = csa[2];
+	nchan = csa[3];
+	count = csa[4];
+	if (other || mode > 1 || count < IEEE80211_CSA_COUNT_MIN)
+		return;
+#if IEEE80211_CHAN_MAX < 255
+	if (nchan > IEEE80211_CHAN_MAX)
+		return;
+#endif
+	if (IEEE80211_IS_CHAN_2GHZ(cur) ? (nchan < 1 || nchan > 14) : (nchan < 36 || nchan > 177))
+		return;
+	c = &ic->ic_channels[nchan];
+	if (c == cur || c->ic_freq == 0 || isclr(ic->ic_chan_active, nchan) ||
+	    (c->ic_flags & (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ)) !=
+	    (cur->ic_flags & (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ)))
+		return;
+	switch (ic->ic_bss->ni_chw) {
+	case IEEE80211_CHAN_WIDTH_20_NOHT:
+	case IEEE80211_CHAN_WIDTH_20:
+		break;
+	case IEEE80211_CHAN_WIDTH_80:
+		/* The new primary channel has to sit in a 80 MHz group of the channel table, as the current one does. */
+		i = (int)c->ic_freq - (int)c->ic_center_freq1;
+		if (c->ic_center_freq1 == 0 || (i != -30 && i != -10 && i != 10 && i != 30))
+			return;
+		break;
+	default:
+		return;
+	}
+	ic->ic_csa_pending = 1;
+	(*ic->ic_chanswitch)(ic, c, count, mode);
+}
+
 void
 ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
                           struct ieee80211_node *rni, struct ieee80211_rxinfo *rxi, int isprobe)
@@ -2214,6 +2284,9 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
             if (ic->ic_updatedtim != NULL)
                 ic->ic_updatedtim(ic);
         }
+        
+        if (!isprobe && tstamp != NULL)
+            ieee80211_recv_csa(ic, csa, tstamp + 12, efrm);
         
         /*
          * Reset management timer. If it is non-zero in RUN state, the

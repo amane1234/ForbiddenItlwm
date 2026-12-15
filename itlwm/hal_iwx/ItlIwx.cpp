@@ -134,6 +134,11 @@ static bool itlPsmFlag = true, itlAspmFlag = true;
 //                 every one. Off by default: multicast and broadcast frames (Bonjour, ARP, IPv6 neighbour discovery)
 //                 are only sent after a DTIM beacon and the ones in the skipped periods are lost.
 static bool itlBfFlag = true, itlDtimSkipFlag;
+//   -itlwmcsa     when the access point announces that it is moving to another channel (Channel Switch Announcement),
+//                 the PHY context follows it instead of waiting for the missed beacons and a rescan. Off by default.
+static bool itlCsaFlag;
+static CTimeout *csaTimer;
+static struct ieee80211_channel *csaChan;
 //   -itlwmnotwt   without it, with Wi-Fi 6 (on unless itlwm_he=0), target wake time (Wi-Fi 6 power saving): the association request says the
 //                 Mac can be a TWT requester (HE capabilities and Extended Capabilities bit 77), and when the access
 //                 point says it is a responder, the firmware is told (the MAC context's data policy) and sets the
@@ -9631,6 +9636,7 @@ static void awdlStopTimers()
     timeout_free(&awdlRxTimer);
     timeout_free(&awdlSchedFollowTimer);
     timeout_free(&mccProbeTimer);
+    timeout_free(&csaTimer);
     timeout_free(&rfkillPollTimer);
     task_del(systq, &awdlSchedFollowTaskEntry);
     task_del(systq, &awdlCoexTxTaskEntry);
@@ -16596,6 +16602,75 @@ iwx_power_refresh(struct iwx_softc *sc)
         XYLog("%s: could not update MAC power (error %d)\n", DEVNAME(sc), err);
     else if (!err)
         XYLog("%s: power management %s\n", DEVNAME(sc), itlPsmWanted() ? "on" : "off");
+}
+
+// Channel Switch Announcement (-itlwmcsa, see the top of the file): the access point is going to move to another
+// channel. The PHY context follows it, so that the connection goes on without the rescan and the new 4-way handshake
+// the missed beacons would bring. The switch is timed from the beacon that announced it (re-armed by every one that
+// repeats it): the new channel starts after the beacon with a count of 1, so half a beacon interval after that one.
+void ItlIwx::
+iwx_chanswitch(struct ieee80211com *ic, struct ieee80211_channel *chan, int count, int mode)
+{
+    struct iwx_softc *sc = (struct iwx_softc *)ic->ic_softc;
+    if (!itlCsaFlag || csaTimer == NULL)
+        return;
+    if (chan == NULL) {
+        timeout_del(&csaTimer);
+        if (csaChan)
+            XYLog("%s: channel switch withdrawn\n", DEVNAME(sc));
+        csaChan = NULL;
+        return;
+    }
+    if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL || awdlCoexAdded) {
+        ic->ic_csa_pending = 0;
+        return;
+    }
+    const unsigned bi = ic->ic_bss->ni_intval ? ic->ic_bss->ni_intval : 100;
+    const unsigned delayMs = ((unsigned)(count - 1) * bi + bi / 2) * 1024 / 1000;
+    if (csaChan != chan)
+        XYLog("%s: access point announces channel %d in %d beacons (mode %d), switching in %u ms\n", DEVNAME(sc),
+              ieee80211_chan2ieee(ic, chan), count, mode, delayMs);
+    csaChan = chan;
+    timeout_add_msec(&csaTimer, delayMs ? delayMs : 1);
+}
+
+void ItlIwx::
+csaTimeout(void *arg)
+{
+    struct iwx_softc *sc = (struct iwx_softc *)arg;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                csaTimeout(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct ieee80211_channel *chan = csaChan;
+    struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
+    csaChan = NULL;
+    ic->ic_csa_pending = 0;
+    if (chan == NULL || in == NULL || (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL)) ||
+        ic->ic_state != IEEE80211_S_RUN || in->in_phyctxt == NULL || awdlCoexAdded)
+        return;
+    struct ieee80211_channel *old = in->in_phyctxt->channel;
+    const int chains = that->iwx_mimo_enabled(sc) ? 2 : 1;
+    // The control channel position and the width come from the node's channel; the table entry of the new channel
+    // has the centre of its group.
+    ic->ic_bss->ni_chan = chan;
+    int err = that->iwx_phy_ctxt_update(sc, in->in_phyctxt, chan, chains, chains, 0);
+    if (err) {
+        // Back to the old channel: the missed beacons take their usual course.
+        ic->ic_bss->ni_chan = old;
+        in->in_phyctxt->channel = old;
+        XYLog("%s: could not follow the channel switch (error %d)\n", DEVNAME(sc), err);
+        return;
+    }
+    err = that->iwx_rs_init(sc, in, true);
+    XYLog("%s: switched to channel %d%s\n", DEVNAME(sc), ieee80211_chan2ieee(ic, chan),
+          err ? " (rate scaling update failed)" : "");
 }
 
 #ifdef AIRPORT_WCL
@@ -24838,6 +24913,10 @@ iwx_stop(struct _ifnet *ifp)
     iwx_del_task(sc, systq, &sc->ba_task);
     iwx_del_task(sc, systq, &sc->mac_ctxt_task);
     iwx_del_task(sc, systq, &sc->chan_ctxt_task);
+    if (csaTimer)
+        timeout_del(&csaTimer);
+    csaChan = NULL;
+    ic->ic_csa_pending = 0;
     KASSERT(sc->task_refs.refs >= 1, "sc->task_refs.refs >= 1");
     //    refcnt_finalize(&sc->task_refs, "iwxstop");
     
@@ -27816,11 +27895,13 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
          */
         ic->ic_wpa3 = PE_parse_boot_argn("-itlwmwpa3", &dummy, sizeof(dummy));
         timeout_set(&mccProbeTimer, mccProbeTimeout, sc);
+        timeout_set(&csaTimer, csaTimeout, sc);
         timeout_set(&rfkillPollTimer, rfkillPollTimeout, sc);
         rfkillReportPower = PE_parse_boot_argn("-itlwmrfkillpower", &dummy, sizeof(dummy));
         itlPsmFlag = !PE_parse_boot_argn("-itlwmnopsm", &dummy, sizeof(dummy));
         itlAspmFlag = !PE_parse_boot_argn("-itlwmnoaspm", &dummy, sizeof(dummy));
         itlBfFlag = !PE_parse_boot_argn("-itlwmnobf", &dummy, sizeof(dummy));
+        itlCsaFlag = PE_parse_boot_argn("-itlwmcsa", &dummy, sizeof(dummy));
         itlDtimSkipFlag = PE_parse_boot_argn("-itlwmdtimskip", &dummy, sizeof(dummy));
         awdlCoexIrConcurrentOff = PE_parse_boot_argn("-itlawdlnoirconcurrent", &dummy, sizeof(dummy));
         // -itllog (#38): keep the driver's own log ring (the last 512 lines of XYLog, which otherwise only
@@ -28216,6 +28297,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     
     ic->ic_node_alloc = iwx_node_alloc;
     ic->ic_bgscan_start = iwx_bgscan;
+    ic->ic_chanswitch = iwx_chanswitch;
     ic->ic_set_key = iwx_set_key;
     ic->ic_delete_key = iwx_delete_key;
     

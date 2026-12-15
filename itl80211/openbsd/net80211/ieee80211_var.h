@@ -447,6 +447,9 @@ struct ieee80211com {
 	int			(*ic_bgscan_start)(struct ieee80211com *);
     /* The channel width has changed (20<->2040) */
     void            (*ic_update_chw)(struct ieee80211com *);
+    /* The BSS announced a channel switch to the channel (count beacons ahead, mode 1: stop sending), or withdrew it (NULL). */
+    void            (*ic_chanswitch)(struct ieee80211com *, struct ieee80211_channel *, int count, int mode);
+    int             ic_csa_pending;     /* ic_chanswitch was given a channel that was not withdrawn */
     bool ic_hw_rfkill;    // -itlwmrfkillpower: hardware RF-kill asserted, reported to macOS as radio power off
 #ifdef AIRPORT_WCL
     bool ic_wcl_mac_reconfig;
