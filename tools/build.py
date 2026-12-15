@@ -7,7 +7,7 @@
 --target ventura  macOS 13.7.8 (22H730; experimental, not tested on hardware)
 
 Each target is a separate kext; never load one on the other macOS version."""
-import argparse,concurrent.futures,hashlib,os,plistlib,re,subprocess,sys
+import argparse,concurrent.futures,hashlib,os,plistlib,re,shutil,subprocess,sys
 from pathlib import Path
 R=Path(__file__).resolve().parents[1]
 NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
@@ -32,13 +32,28 @@ def sources():
     missing=[n for n in names if not (R/n).exists() and n!='include/FwBinary.cpp']
     if missing:sys.exit(f'missing {missing}')
     return [R/n for n in names]
+RUST_TARGET='x86_64-apple-darwin'
+def rust_missing():
+    """Why the Rust part (ForbiddenCoreRust) can't be built here, or None when it can."""
+    if not shutil.which('cargo') or not shutil.which('rustc'):return 'cargo/rustc not found (install Rust: https://rustup.rs)'
+    r=subprocess.run(['rustc','--print','target-libdir','--target',RUST_TARGET],capture_output=True,text=True)
+    if r.returncode or not (Path(r.stdout.strip())).is_dir():return f'Rust target {RUST_TARGET} is not installed (rustup target add {RUST_TARGET})'
+    return None
 def main():
     a=argparse.ArgumentParser();a.add_argument('--out',type=Path,default=R/'build');a.add_argument('-j',type=int,default=8)
-    a.add_argument('--no-rust',action='store_true',help='build the C++ originals of the code that is in ForbiddenCoreRust')
+    g=a.add_mutually_exclusive_group()
+    g.add_argument('--no-rust',action='store_true',help='build the C++ originals of the code that is in ForbiddenCoreRust')
+    g.add_argument('--rust',action='store_true',help='fail if ForbiddenCoreRust can not be built, instead of falling back to the C++ originals')
     a.add_argument('--target',choices=sorted(TARGETS),default='tahoe');a=a.parse_args();T=TARGETS[a.target]
     out=a.out;obj=out/'obj';obj.mkdir(parents=True,exist_ok=True)
     # ForbiddenCoreRust: the Rust form of code that decodes bytes from other devices (include/ItlCore.h). One object, built
     # for the kext; its undefined symbols are checked against the kernel's memory functions by build-object.sh.
+    # Rust is the default: the C++ originals are only built with --no-rust, or when this machine has no Rust toolchain and
+    # --rust was not given (a warning says so). A Rust build that fails is never replaced by the C++: that is an error.
+    if not a.no_rust:
+        why=rust_missing()
+        if why and a.rust:sys.exit('--rust: '+why)
+        if why:print('warning: building the C++ originals, not ForbiddenCoreRust: '+why,file=sys.stderr);a.no_rust=True
     rust=None
     if not a.no_rust:
         rust=obj/'itl_core.o'
@@ -98,5 +113,6 @@ __attribute__((visibility("hidden"))) int _kext_apple_cc=__APPLE_CC__;
             return v.replace('$(PRODUCT_NAME)',NAME).replace('$(PRODUCT_BUNDLE_IDENTIFIER)',ID).replace('$(MODULE_VERSION)',VER).replace('$(EXECUTABLE_NAME)',NAME).replace('$(PRODUCT_BUNDLE_PACKAGE_TYPE)','KEXT').replace('$(DEVELOPMENT_LANGUAGE)','en')
         return v
     (kext/'Info.plist').write_bytes(plistlib.dumps(sub(p)))
+    print('core:','ForbiddenCoreRust (Rust)' if rust else 'C++ originals (no Rust)')
     print('built',a.target,exe,exe.stat().st_size,hashlib.sha256(exe.read_bytes()).hexdigest()[:16])
 if __name__=='__main__':main()
