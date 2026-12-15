@@ -12,6 +12,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h>
+#endif
 
 namespace ItlAWDL {
 
@@ -40,7 +43,21 @@ struct PeerSyncInfo {
 
 // Reads the AW counter, down counter and period from TLV 4 and the 16 channels from TLV 18.
 // Anything unexpected is refused, and `out` is untouched.
+#if defined(ITL_RUST)
+static_assert(sizeof(PeerSyncInfo) == sizeof(itl_awdl_peer_sync) &&
+              offsetof(PeerSyncInfo, awCounter) == offsetof(itl_awdl_peer_sync, aw_counter) &&
+              offsetof(PeerSyncInfo, downCounterTU) == offsetof(itl_awdl_peer_sync, down_counter_tu) &&
+              offsetof(PeerSyncInfo, awPeriodTU) == offsetof(itl_awdl_peer_sync, aw_period_tu) &&
+              offsetof(PeerSyncInfo, channels) == offsetof(itl_awdl_peer_sync, channels) &&
+              offsetof(PeerSyncInfo, awExtTU) == offsetof(itl_awdl_peer_sync, aw_ext_tu) &&
+              offsetof(PeerSyncInfo, awCommonTU) == offsetof(itl_awdl_peer_sync, aw_common_tu) &&
+              offsetof(PeerSyncInfo, presenceMode) == offsetof(itl_awdl_peer_sync, presence_mode) &&
+              kPeerSeqEntries == 16, "PeerSyncInfo layout (itl_core ABI)");
+#endif
 inline bool peerSyncFromAction(const uint8_t *f, size_t length, PeerSyncInfo *out, bool *badSequence = nullptr) {
+#if defined(ITL_RUST)
+    return itl_awdl_peer_sync_from_action(f, length, reinterpret_cast<itl_awdl_peer_sync *>(out), badSequence);
+#else
     if (badSequence) *badSequence = false;
     if (!f || !out || length < 40) return false;
     PeerSyncInfo info{};
@@ -83,6 +100,7 @@ inline bool peerSyncFromAction(const uint8_t *f, size_t length, PeerSyncInfo *ou
     if (!haveSync || !haveSeq) return false;
     *out = info;
     return true;
+#endif
 }
 
 struct PeerSchedule {

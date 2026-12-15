@@ -93,6 +93,9 @@ inline void recordPeerProbe(PeerProbe *table,unsigned capacity,unsigned &count,c
 // Counts TLV types in a validated plain action frame excluding FCS. A malformed
 // stream stops the walk, keeping what was already counted.
 inline void countActionTLVs(uint32_t *counts,const uint8_t *frame,size_t length) {
+#if defined(ITL_RUST)
+    itl_awdl_count_action_tlvs(counts,frame,length);
+#else
     if(!counts || !frame || length<40) return;
     size_t offset=40;
     while(length-offset>=3) {
@@ -101,10 +104,14 @@ inline void countActionTLVs(uint32_t *counts,const uint8_t *frame,size_t length)
         ++counts[frame[offset]];
         offset+=3+count;
     }
+#endif
 }
 // A digest of every TLV of one type in an action frame, so a change of services shows. Returns
 // how many TLVs of that type there were, with their total length in `bytes`.
 inline unsigned digestActionTLVs(const uint8_t *frame,size_t length,uint8_t type,uint32_t *digest,uint32_t *bytes) {
+#if defined(ITL_RUST)
+    return itl_awdl_digest_action_tlvs(frame,length,type,digest,bytes);
+#else
     if(!frame || !digest || !bytes || length<40) return 0;
     unsigned n=0;uint32_t h=2166136261U,total=0;
     size_t offset=40;
@@ -119,6 +126,7 @@ inline unsigned digestActionTLVs(const uint8_t *frame,size_t length,uint8_t type
     }
     *digest=n?h:0;*bytes=total;
     return n;
+#endif
 }
 // A short record of when services changed, ours and the peer's, in order.
 struct TlvChange { uint32_t ms; uint8_t fromPeer, count; uint16_t bytes; uint32_t digest; };
@@ -206,7 +214,19 @@ inline void noteDataSkip(DataSkipCounts &c,DataSkip reason,const uint8_t *f,size
 // How a peer divides its 16 AWDL slots, from TLV 18: a 6-byte header, then pairs of channel
 // and flags. The layout comes from captures, so anything else is refused.
 struct PeerSlots { uint8_t channel6, channel149, channel44, channel36, off, other; };
+#if defined(ITL_RUST)
+static_assert(sizeof(PeerSlots) == sizeof(itl_awdl_peer_slots) &&
+              offsetof(PeerSlots, channel6) == offsetof(itl_awdl_peer_slots, channel6) &&
+              offsetof(PeerSlots, channel149) == offsetof(itl_awdl_peer_slots, channel149) &&
+              offsetof(PeerSlots, channel44) == offsetof(itl_awdl_peer_slots, channel44) &&
+              offsetof(PeerSlots, channel36) == offsetof(itl_awdl_peer_slots, channel36) &&
+              offsetof(PeerSlots, off) == offsetof(itl_awdl_peer_slots, off) &&
+              offsetof(PeerSlots, other) == offsetof(itl_awdl_peer_slots, other), "PeerSlots layout (itl_core ABI)");
+#endif
 inline bool peerSlotsFromAction(const uint8_t *frame, size_t length, PeerSlots *out) {
+#if defined(ITL_RUST)
+    return itl_awdl_peer_slots_from_action(frame, length, reinterpret_cast<itl_awdl_peer_slots *>(out));
+#else
     if (!frame || !out || length < 40) return false;
     for (size_t i = 40; i + 3 <= length;) {
         const size_t value = size_t(frame[i + 1]) | size_t(frame[i + 2]) << 8;
@@ -230,6 +250,7 @@ inline bool peerSlotsFromAction(const uint8_t *frame, size_t length, PeerSlots *
         i += 3 + value;
     }
     return false;
+#endif
 }
 // Bins of microseconds: under 250, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000, and above.
 inline unsigned flightBin(uint64_t us) {

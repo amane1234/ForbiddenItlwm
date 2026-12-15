@@ -31,6 +31,23 @@ uint32_t itl_awdl_parse_action(const uint8_t *frame, size_t length, struct itl_a
 // ItlAWDL::trimZeroPadding()
 size_t itl_awdl_trim_zero_padding(const uint8_t *frame, size_t length);
 
+// Readers for the TLVs of received AWDL action frames (AWDLObservation.hpp, AWDLPeerSchedule.hpp, AWDLPeerProbe.hpp). The
+// frame is a validated action frame; its TLVs start at byte 40. counts has 256 entries, one per TLV type.
+struct itl_awdl_peer_slots {
+    uint8_t channel6, channel149, channel44, channel36, off, other;
+};
+struct itl_awdl_peer_sync {
+    uint16_t aw_counter, down_counter_tu, aw_period_tu;
+    uint8_t channels[16];
+    uint16_t aw_ext_tu, aw_common_tu;
+    uint8_t presence_mode;
+};
+void itl_awdl_count_action_tlvs(uint32_t *counts, const uint8_t *frame, size_t length);
+uint32_t itl_awdl_digest_action_tlvs(const uint8_t *frame, size_t length, uint8_t type, uint32_t *digest, uint32_t *bytes);
+bool itl_awdl_peer_slots_from_action(const uint8_t *frame, size_t length, struct itl_awdl_peer_slots *out);
+bool itl_awdl_peer_sync_from_action(const uint8_t *frame, size_t length, struct itl_awdl_peer_sync *out, bool *bad_sequence);
+bool itl_awdl_master_indication_well_formed(const uint8_t *source, size_t length);
+
 // The framing of the TLV firmware image read by iwx_read_firmware(): header check (0 or EINVAL; ver is the header's ver
 // field) and the walk. itl_fw_tlv_read() takes a TLV header from *data (*len bytes left), returns ITL_FW_TLV_OK, _END
 // (less than a header left) or _TOO_SHORT (the value doesn't fit), and moves *data/*len to the value. itl_fw_tlv_skip()

@@ -145,6 +145,9 @@ inline bool extendWithPeerTLVs(uint8_t *tlvs, size_t *length, size_t capacity, c
 // anyway. Checked before the bytes are kept, so stray memory behind a wrong pointer is far less likely
 // to be stored and broadcast. It doesn't make a wrong pointer safe to read.
 inline bool masterIndicationWellFormed(const uint8_t *source, size_t length) {
+#if defined(ITL_RUST)
+    return itl_awdl_master_indication_well_formed(source, length);
+#else
     if (!source || !length) return false;
     bool election = false;
     for (size_t offset = 0; offset < length;) {
@@ -155,6 +158,7 @@ inline bool masterIndicationWellFormed(const uint8_t *source, size_t length) {
         offset += 3 + count;
     }
     return election;
+#endif
 }
 inline bool buildMasterIndicationTLVs(const uint8_t *source, size_t length, const uint8_t *address,
                                       uint8_t *output, size_t capacity, size_t *written, uint8_t channel = 6,
