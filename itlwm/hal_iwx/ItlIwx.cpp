@@ -145,9 +145,15 @@ static struct ieee80211_channel *csaChan;
 static bool itlCsaActive;
 #define IWX_CHANNEL_SWITCH_ERROR_NOTIF 0xF9
 #define IWX_CHANNEL_SWITCH_START_NOTIF 0xFF
+#define IWX_CANCEL_CHANNEL_SWITCH_CMD 0x6
 // CHANNEL_SWITCH_START_NTFY_API_S_VER_1 (id_and_color; VER_3 has link_id, same size) and CHANNEL_SWITCH_ERROR_NTFY_API_S_VER_1.
 struct iwx_csa_start_notif { uint32_t id; } __packed;
 struct iwx_csa_error_notif { uint32_t mac_id; uint32_t csa_err_mask; } __packed;
+// CANCEL_CHANNEL_SWITCH_CMD_API_S_VER_1: the id the START notification gave (MAC id and color, or link id).
+struct iwx_cancel_csa_cmd { uint32_t id; } __packed;
+// The switch the firmware announces was already made by the timer (csaTimeout): its START is not a stray one.
+// csaStartSeen: the firmware's START is what ran the timer.
+static bool csaTimerSwitched, csaStartSeen;
 //   -itlwmnotwt   without it, with Wi-Fi 6 (on unless itlwm_he=0), target wake time (Wi-Fi 6 power saving): the association request says the
 //                 Mac can be a TWT requester (HE capabilities and Extended Capabilities bit 77), and when the access
 //                 point says it is a responder, the firmware is told (the MAC context's data policy) and sets the
@@ -16674,13 +16680,37 @@ csaPmTimeout(void *arg)
 // The firmware's own notifications of a channel switch (MAC_CONF group), for firmware that times the switch itself
 // (it lists CHANNEL_SWITCH_ERROR_NOTIF, as the ones shipped with this driver do): START at the moment of the switch,
 // ERROR when it went wrong (the count, a long delay or TX block, as iwlwifi's CS_ERR_* say).
+// A START for a switch the driver isn't following (it ignored the announcement: not associated, AirDrop's station up,
+// or it was withdrawn) is cancelled, as iwlwifi does (iwl_mvm_channel_switch_start_notif, iwl_cancel_channel_switch):
+// otherwise the firmware goes on with a switch the host never makes, and the connection stalls until the missed
+// beacons take it down.
 void ItlIwx::
 iwx_rx_csa_start(struct iwx_softc *sc, struct iwx_rx_packet *pkt)
 {
-    if (!itlCsaFlag || csaChan == NULL || csaTimer == NULL)
+    if (!itlCsaFlag || csaTimer == NULL)
         return;
     if (!IWX_NOTIF_FITS(pkt, struct iwx_csa_start_notif))
         return;
+    if (csaChan == NULL) {
+        const struct iwx_csa_start_notif *notif = (const struct iwx_csa_start_notif *)pkt->data;
+        if (csaTimerSwitched) {
+            // Late: the timer made this switch already. Nothing to cancel.
+            csaTimerSwitched = false;
+            XYLog("%s: firmware reports the channel switch the driver already made\n", DEVNAME(sc));
+            return;
+        }
+        const uint8_t errVer = iwx_lookup_notif_ver(sc, IWX_MAC_CONF_GROUP, IWX_CHANNEL_SWITCH_ERROR_NOTIF);
+        if (errVer == IWX_FW_CMD_VER_UNKNOWN || errVer == 0)
+            return;
+        struct iwx_cancel_csa_cmd cmd = { .id = notif->id };
+        const int err = iwx_send_cmd_pdu(sc, iwx_cmd_id(IWX_CANCEL_CHANNEL_SWITCH_CMD, IWX_MAC_CONF_GROUP, 0),
+                                         IWX_CMD_ASYNC, sizeof(cmd), &cmd);
+        XYLog("%s: firmware starts a channel switch the driver isn't following: cancelled (error %d)\n",
+              DEVNAME(sc), err);
+        return;
+    }
+    csaTimerSwitched = false;
+    csaStartSeen = true;
     // The switch itself runs from the timer (where a command may wait), at once.
     XYLog("%s: firmware reports the channel switch\n", DEVNAME(sc));
     timeout_del(&csaTimer);
@@ -16697,6 +16727,7 @@ iwx_rx_csa_error(struct iwx_softc *sc, struct iwx_rx_packet *pkt)
     if (csaTimer)
         timeout_del(&csaTimer);
     csaChan = NULL;
+    csaTimerSwitched = csaStartSeen = false;
     sc->sc_ic.ic_csa_pending = 0;
     csaPmChanged(sc, false);
 }
@@ -16733,10 +16764,13 @@ iwx_chanswitch(struct ieee80211com *ic, struct ieee80211_channel *chan, int coun
     unsigned delayMs = ((unsigned)(count - 1) * bi + bi / 2) * 1024 / 1000;
     if (fwTimed)
         delayMs += bi * 1024 / 1000;
-    if (csaChan != chan)
+    csaTimerSwitched = false;
+    if (csaChan != chan) {
+        csaStartSeen = false;
         XYLog("%s: access point announces channel %d in %d beacons (mode %d), switching %s in %u ms\n", DEVNAME(sc),
               ieee80211_chan2ieee(ic, chan), count, mode, fwTimed ? "when the firmware says, at the latest" : "",
               delayMs);
+    }
     csaChan = chan;
     csaPmChanged(sc, true);
     timeout_add_msec(&csaTimer, delayMs ? delayMs : 1);
@@ -16791,7 +16825,9 @@ csaTimeout(void *arg)
     struct ieee80211com *ic = &sc->sc_ic;
     struct ieee80211_channel *chan = csaChan;
     struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
+    const bool startSeen = csaStartSeen;
     csaChan = NULL;
+    csaStartSeen = false;
     ic->ic_csa_pending = 0;
     csaPmChanged(sc, false);
     if (chan == NULL || in == NULL || (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL)) ||
@@ -16810,6 +16846,9 @@ csaTimeout(void *arg)
         XYLog("%s: could not follow the channel switch (error %d)\n", DEVNAME(sc), err);
         return;
     }
+    // With firmware that times the switch, a START still to come is for this switch, not a stray one to cancel.
+    const uint8_t errVer = that->iwx_lookup_notif_ver(sc, IWX_MAC_CONF_GROUP, IWX_CHANNEL_SWITCH_ERROR_NOTIF);
+    csaTimerSwitched = !startSeen && errVer != IWX_FW_CMD_VER_UNKNOWN && errVer != 0;
     err = that->iwx_rs_init(sc, in, true);
     XYLog("%s: switched to channel %d%s\n", DEVNAME(sc), ieee80211_chan2ieee(ic, chan),
           err ? " (rate scaling update failed)" : "");
@@ -25076,6 +25115,7 @@ iwx_stop(struct _ifnet *ifp)
     if (csaPmTimer)
         timeout_del(&csaPmTimer);
     csaChan = NULL;
+    csaTimerSwitched = csaStartSeen = false;
     itlCsaActive = false;
     ic->ic_csa_pending = 0;
     KASSERT(sc->task_refs.refs >= 1, "sc->task_refs.refs >= 1");
@@ -25853,6 +25893,7 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_WIDE_ID(IWX_LONG_GROUP, IWX_SCAN_REQ_UMAC):
             case IWX_WIDE_ID(IWX_LONG_GROUP, IWX_SCAN_ABORT_UMAC):
             case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_SESSION_PROTECTION_CMD):
+            case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_CANCEL_CHANNEL_SWITCH_CMD):
             case IWX_REPLY_BEACON_FILTERING_CMD:
             case IWX_MAC_PM_POWER_TABLE:
             case IWX_TIME_QUOTA_CMD:
