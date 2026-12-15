@@ -134,6 +134,19 @@ static bool itlPsmFlag = true, itlAspmFlag = true;
 //                 every one. Off by default: multicast and broadcast frames (Bonjour, ARP, IPv6 neighbour discovery)
 //                 are only sent after a DTIM beacon and the ones in the skipped periods are lost.
 static bool itlBfFlag = true, itlDtimSkipFlag;
+//   -itlwmtwt     target wake time (Wi-Fi 6 power saving), only with itlwm_he=1: the association request says the Mac
+//                 can be a TWT requester (HE capabilities and Extended Capabilities bit 77), and when the access point
+//                 says it is a responder, the firmware is told (the MAC context's data policy) and sets the agreement up
+//                 itself, as in Linux. Off by default.
+static bool itlTwtWanted()
+{
+    static int cached = -1;
+    if (cached < 0) {
+        uint32_t dummy = 0;
+        cached = PE_parse_boot_argn("-itlwmtwt", &dummy, sizeof(dummy)) ? 1 : 0;
+    }
+    return cached == 1;
+}
 // What macOS asked for with the power save level (setPOWERSAVE): true until it says "disabled".
 static bool itlPsmAllowed = true;
 #include <WCLScanDiag.hpp>
@@ -5595,8 +5608,10 @@ iwx_setup_he_rates(struct iwx_softc *sc)
         return;
     if (!iwx_mimo_enabled(sc))
         rx = tx = 1;
-    /* Conservative station profile: no TWT, OMI, multi-TID or fragmentation. */
+    /* Conservative station profile: no OMI, multi-TID or fragmentation, and TWT only with -itlwmtwt. */
     ic->ic_he_cap_elem.mac_cap_info[0] = IEEE80211_HE_MAC_CAP0_HTC_HE;
+    if (itlTwtWanted())
+        ic->ic_he_cap_elem.mac_cap_info[0] |= IEEE80211_HE_MAC_CAP0_TWT_REQ;
     ic->ic_he_cap_elem.mac_cap_info[1] = IEEE80211_HE_MAC_CAP1_TF_MAC_PAD_DUR_16US;
     ic->ic_he_cap_elem.mac_cap_info[2] = IEEE80211_HE_MAC_CAP2_32BIT_BA_BITMAP;
     ic->ic_he_cap_elem.mac_cap_info[4] = IEEE80211_HE_MAC_CAP4_AMDSU_IN_AMPDU;
@@ -18430,6 +18445,14 @@ iwx_mac_ctxt_cmd_fill_sta(struct iwx_softc *sc, struct iwx_node *in,
     sta->listen_interval = htole32(10);
     sta->assoc_id = htole32(ni->ni_associd);
     sta->assoc_beacon_arrive_time = htole32(ni->ni_rstamp);
+    // TWT: both sides have to say so. The AP's HE capabilities carry its responder bit. Only then is the word that held
+    // the reciprocal the data policy (see struct iwx_mac_data_sta); without -itlwmtwt it stays as it was.
+    if (assoc && (ni->ni_flags & IEEE80211_NODE_HE) &&
+        (sc->sc_ic.ic_he_cap_elem.mac_cap_info[0] & IEEE80211_HE_MAC_CAP0_TWT_REQ) &&
+        (ni->ni_he_cap_elem.mac_cap_info[0] & IEEE80211_HE_MAC_CAP0_TWT_RES)) {
+        sta->data_policy = htole32(IWX_MAC_DATA_POLICY_TWT_SUPPORTED);
+        XYLog("%s: TWT requester enabled with this access point\n", DEVNAME(sc));
+    }
 }
 
 int ItlIwx::

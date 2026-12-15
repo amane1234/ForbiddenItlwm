@@ -4634,11 +4634,21 @@ struct iwx_mac_data_sta {
     uint32_t bi;
     uint32_t bi_reciprocal;
     uint32_t dtim_interval;
-    uint32_t dtim_reciprocal;
+    /*
+     * The same word is data_policy (iwx_mac_data_policy) in the firmware's STA_MAC_DATA_API_S_VER_2 and what Linux's
+     * iwlwifi sends there; OpenBSD's driver, which this one comes from, writes 2^32 / dtim_interval into it.
+     */
+    union {
+        uint32_t dtim_reciprocal;
+        uint32_t data_policy;
+    };
     uint32_t listen_interval;
     uint32_t assoc_id;
     uint32_t assoc_beacon_arrive_time;
 } __packed; /* IWX_STA_MAC_DATA_API_S_VER_1 */
+
+/* iwx_mac_data_sta.data_policy bits (enum iwl_mac_data_policy). */
+#define IWX_MAC_DATA_POLICY_TWT_SUPPORTED    (1 << 0)
 
 /**
  * struct iwx_mac_data_go - configuration data for P2P GO MAC context

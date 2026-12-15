@@ -1779,6 +1779,8 @@ struct ieee80211_mu_edca_param_set {
 } __packed;
 
 /* 802.11ax HE MAC capabilities */
+/* Length of the Extended Capabilities element sent with the TWT Requester bit (octets 0 to 9). */
+#define IEEE80211_TWT_XCAPS_LEN                     10
 #define IEEE80211_HE_MAC_CAP0_HTC_HE                0x01
 #define IEEE80211_HE_MAC_CAP0_TWT_REQ                0x02
 #define IEEE80211_HE_MAC_CAP0_TWT_RES                0x04

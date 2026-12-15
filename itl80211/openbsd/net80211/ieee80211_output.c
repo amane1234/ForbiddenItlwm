@@ -1341,6 +1341,17 @@ ieee80211_add_vhtcaps(uint8_t *frm, struct ieee80211com *ic)
     return frm;
 }
 
+/* Extended Capabilities (9.4.2.26) of ten octets: only bit 77, TWT Requester Support (octet 9, bit 5). */
+uint8_t *
+ieee80211_add_twt_xcaps(uint8_t *frm)
+{
+    *frm++ = IEEE80211_ELEMID_XCAPS;
+    *frm++ = IEEE80211_TWT_XCAPS_LEN;
+    memset(frm, 0, IEEE80211_TWT_XCAPS_LEN);
+    frm[9] = 0x20;
+    return frm + IEEE80211_TWT_XCAPS_LEN;
+}
+
 uint8_t *
 ieee80211_add_hecaps(uint8_t *frm, struct ieee80211com *ic)
 {
@@ -1767,6 +1778,7 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 	    ((ic->ic_flags & IEEE80211_F_HTON) ? sizeof(struct ieee80211_ie_htcap) + sizeof(struct ieee80211_wme_info) : 0) +
         (vht_on ? sizeof(struct ieee80211_ie_vhtcap) + 2 : 0) +
         ((ic->ic_flags & IEEE80211_F_HEON) ? (sizeof(struct ieee80211_he_cap_elem) + 2 + 1 + sizeof(struct ieee80211_he_mcs_nss_supp) + IEEE80211_HE_PPE_THRES_MAX_LEN) : 0)
+        + ((ic->ic_flags & IEEE80211_F_HEON) ? 2 + IEEE80211_TWT_XCAPS_LEN : 0)
         + 9
 	);
 	if (m == NULL)
@@ -1827,10 +1839,17 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 		frm = ieee80211_add_wme_info(frm, ic);
 	}
     
+    ni->ni_he_requested = ieee80211_he_supported(ic, ni);
+    /*
+     * TWT requester (-itlwmtwt): the Extended Capabilities element with bit 77 set, to match the TWT Requester
+     * Support bit in the HE capabilities. Only then: an association request without TWT carries no such element.
+     */
+    if (ni->ni_he_requested && (ic->ic_he_cap_elem.mac_cap_info[0] & IEEE80211_HE_MAC_CAP0_TWT_REQ))
+        frm = ieee80211_add_twt_xcaps(frm);
+    
     if (vht_on)
         frm = ieee80211_add_vhtcaps(frm, ic);
     
-    ni->ni_he_requested = ieee80211_he_supported(ic, ni);
     if (ni->ni_he_requested)
         frm = ieee80211_add_hecaps(frm, ic);
     /*
