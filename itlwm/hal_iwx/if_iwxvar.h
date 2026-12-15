@@ -716,6 +716,7 @@ struct iwx_softc {
 	int sc_fixed_ridx;
     
     uint8_t sc_mgmt_last_antenna_idx; /* for MGMT frames using*/
+    bool sc_mgmt_ant_started;         /* the first toggle was done: the antenna learned later is kept over firmware restarts */
 
 	int sc_staid;
 	int sc_nodecolor;
@@ -778,6 +779,8 @@ struct iwx_node {
 	uint16_t in_color;
     
     struct iwx_rxq_dup_data dup_data;
+    
+    uint8_t in_tx_ant;   /* antenna index of this station's frames the firmware doesn't rate (the 4-way handshake), as Linux's mvmsta->tx_ant */
 };
 #define IWX_STATION_ID 0
 #define IWX_AUX_STA_ID 1

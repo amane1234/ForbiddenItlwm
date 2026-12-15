@@ -14071,6 +14071,9 @@ iwx_rx_tx_cmd_single(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
             ifp->netStat->outputErrors++;
             if (txd->type == IEEE80211_FC0_TYPE_MGT)
                 iwx_toggle_tx_ant(sc, &sc->sc_mgmt_last_antenna_idx);
+            else if (txd->type == IEEE80211_FC0_TYPE_DATA && txd->in && ic->ic_opmode == IEEE80211_M_STA &&
+                     (ic->ic_flags & IEEE80211_F_RSNON) && !txd->in->in_ni.ni_port_valid)
+                iwx_toggle_tx_ant(sc, &txd->in->in_tx_ant);   // Linux: a failed frame before the station is authorized
         }
     }
 }
@@ -15358,10 +15361,19 @@ iwx_cmd_done(struct iwx_softc *sc, int qid, int idx, int code)
         ring->queued--;
 }
 
+// Only the station's own data frames (not AWDL's, which is monitor mode, nor management).
+static inline bool ic_is_sta_data(struct iwx_softc *sc, struct ieee80211_node *ni, int type)
+{
+    return type == IEEE80211_FC0_TYPE_DATA && ni != NULL && sc->sc_ic.ic_opmode == IEEE80211_M_STA;
+}
+
 uint32_t ItlIwx::
 iwx_get_tx_ant(struct iwx_softc *sc, struct ieee80211_node *ni,
                                const struct iwx_rate *rinfo, int type, struct ieee80211_frame *wh)
 {
+    // Linux (iwl_mvm_get_tx_ant): a station's data frames use its own antenna, everything else the management one.
+    if (ic_is_sta_data(sc, ni, type))
+        return ((1 << ((struct iwx_node *)ni)->in_tx_ant) << IWX_RATE_MCS_ANT_POS);
     return ((1 << sc->sc_mgmt_last_antenna_idx) << IWX_RATE_MCS_ANT_POS);
 }
 
@@ -15475,6 +15487,11 @@ iwx_tx_fill_cmd(struct iwx_softc *sc, struct iwx_node *in,
         type != IEEE80211_FC0_TYPE_DATA || ic->ic_opmode == IEEE80211_M_MONITOR) {
         /* for non-data, use the lowest supported rate */
         // The listener's frames: OFDM 6 Mbit/s, valid on either band, whatever the BSS's lowest rate is.
+        ridx = min_ridx;
+        *flags |= IWX_TX_FLAGS_CMD_RATE;
+    } else if (ic->ic_opmode == IEEE80211_M_STA && (ic->ic_flags & IEEE80211_F_RSNON) && !ni->ni_port_valid) {
+        // The 4-way handshake (the only data before the port opens): the lowest rate and the station's own antenna,
+        // which switches when a frame fails, as Linux does for EAPOL (a frame the firmware doesn't rate).
         ridx = min_ridx;
         *flags |= IWX_TX_FLAGS_CMD_RATE;
     } else if (ic->ic_fixed_mcs != -1) {
@@ -16983,6 +17000,8 @@ iwx_add_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
     add_sta_cmd.mac_id_n_color
     = htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color));
     if (!update) {
+        // As Linux does when a station is set up (iwl_mvm_sta_init): a new station starts on the other antenna.
+        iwx_toggle_tx_ant(sc, &in->in_tx_ant);
         if (ic->ic_opmode == IEEE80211_M_MONITOR)
             IEEE80211_ADDR_COPY(&add_sta_cmd.addr,
                                 etheranyaddr);
@@ -24635,7 +24654,14 @@ iwx_init_hw(struct iwx_softc *sc)
         goto err;
     }
     
-    iwx_toggle_tx_ant(sc, &sc->sc_mgmt_last_antenna_idx);
+    // As Linux does (iwl_mvm_start_post_nvm): the management antenna is switched once when the driver starts, not at every
+    // firmware start. A failed management frame switches it (iwx_rx_tx_cmd_single), and that is kept over a restart, a wake
+    // from sleep included: otherwise the antenna went back to the same one after each wake and the first authentication
+    // request used the one that failed last time.
+    if (!sc->sc_mgmt_ant_started) {
+        sc->sc_mgmt_ant_started = true;
+        iwx_toggle_tx_ant(sc, &sc->sc_mgmt_last_antenna_idx);
+    }
     
     if (sc->sc_tx_with_siso_diversity) {
         err = iwx_send_phy_cfg_cmd(sc);
