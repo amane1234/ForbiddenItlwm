@@ -116,6 +116,7 @@ What's planned: [ROADMAP](docs/ROADMAP.md).
 | [TROUBLESHOOTING](docs/TROUBLESHOOTING.md) | When the iPhone can't see the Mac, it's slow, or Wi-Fi breaks |
 | [TESTED-HARDWARE](docs/TESTED-HARDWARE.md) | Every tested and reported machine, card and macOS build |
 | [ROADMAP](docs/ROADMAP.md) | What's being worked on and what's planned |
+| [TODO](docs/TODO.md) | The driver's own engineering list by priority: what to check on a card, safety nets, missing Linux features |
 | [HOW-IT-WORKS](docs/HOW-IT-WORKS.md) | How the driver gives macOS an AWDL radio |
 | [VENTURA](docs/VENTURA.md) | How the experimental Ventura build differs, how it was checked, and what works on it |
 | [CHECK-MY-MAC](docs/CHECK-MY-MAC.md) | Sending in data so an unsupported macOS build can be added |

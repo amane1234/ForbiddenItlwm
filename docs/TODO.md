@@ -1,0 +1,62 @@
+# TODO
+
+Engineering work for the `rust-core` branch, by priority. [ROADMAP](ROADMAP.md) is the user-facing plan (AirDrop, macOS builds, Continuity); this list is what the driver itself still needs, written for an Intel AX200 (firmware `iwlwifi-cc-a0-*`: 2x2, Wi-Fi 6, 160 MHz, no 6 GHz) but mostly true of every card the iwx part drives.
+
+Nothing below has been run on a card by the person who wrote the code: the changes since 0.7.0-beta.4 were built for Tahoe, Sequoia, Sonoma and Ventura and checked on the host (differential tests of the Rust code against the C++ it replaced), not on hardware. That is the first item.
+
+## P0: check what is already on by default
+
+Each of these is on by default now, was never run on a card, and can be turned off with its flag. A report with the log lines (`sudo dmesg`) for any of them is worth more than new code.
+
+| What | Turn off with | What to check | Log line |
+| --- | --- | --- | --- |
+| Firmware power management (radio sleeps 100 ms after the last packet, wakes every DTIM) | `-itlwmnopsm` | First ping after idle, throughput after idle, Wi-Fi after sleep and wake | "power management on/off" |
+| PCIe L1 left as macOS configured it | `-itlwmnoaspm` | Wi-Fi after hours idle, the card still listed after wake | |
+| Beacon filter with the power management | `-itlwmnobf` | The signal reading moves, ERP/HT protection changes arrive, the Mac follows a router that changes channel | |
+| Wi-Fi 6 (HE) | `itlwm_he=0` | Joining and rate on a Wi-Fi 6 router (the project's own router is Wi-Fi 5), 160 MHz, AirDrop | "HE TLC: mode=…" |
+| TWT requester (with Wi-Fi 6) | `-itlwmnotwt` | Association still works on every router tried (it sends a new Extended Capabilities element), power use | "TWT requester enabled with this access point" |
+| HE MAC context data policy | `-itlwmnotwt` does not cover it | Zero instead of 2^32/DTIM interval: compare Wi-Fi 6 drops with 0.7.0-beta.4 on a router with a DTIM interval over 100 ms | |
+| Following a router's channel switch | `-itlwmnocsa` | Change the router's channel by hand, or let a DFS channel move: how long the Mac is off line | "access point announces channel…", "firmware reports the channel switch", "switched to channel…" |
+
+Opt-in and also unchecked: `-itlwmdtimskip` (DTIM skipping).
+
+Also unchecked: that the firmware's channel switch notifications have the layout iwlwifi's sources give (the driver ignores one that is too short, and the timer takes over).
+
+## P1: make a wrong default harmless
+
+1. **Fall back by itself.** If the firmware reports missed beacons, a UMAC error or a channel switch error while the power management, the beacon filter, TWT or the channel switch following is on, switch the one that was just changed off for this association and log why. Today a user has to find the boot flag. (`iwx_rx_bmiss`, `iwx_nic_error`, `iwx_power_refresh`.)
+2. **Host tests for the decisions that have none.** Move the DTIM skip arithmetic, `itlPsmWanted`, the TWT data policy choice and the conditions of `ieee80211_recv_csa` into functions the host can build, and test the edges (DTIM 0, 10 or more, beacon interval 0, count 1, reserved mode, band change, 80 MHz group edges). `tests/power_request.cpp` is the pattern.
+3. **A power and link log line.** One line per association with the power flags, beacon filter, TWT state and negotiated width/NSS, so a bug report says what was on without asking.
+4. **Channel switch gaps** (`ieee80211_recv_csa`, `iwx_chanswitch`): mode 1 (the access point asks stations to stop sending) is not honoured; a START notification the driver doesn't expect is not answered with the firmware's cancel command as iwlwifi does; 40 and 160 MHz BSSes, the Wide Bandwidth Channel Switch element, the Channel Switch Wrapper and Extended CSA are left to the rescan; 6 GHz is not handled.
+5. **Check that a held-back beacon never hides a CSA.** The beacon filter passes a beacon when its content changed, which should include the new element; confirm on a card (P0), and if it doesn't, switch the filter off for the announcement the way the power management is.
+
+## P2: what the AX200 would gain
+
+1. **Transmit power limits from the BIOS.** iwlwifi reads SAR, geographic SAR and PPAG tables (ACPI methods WRDS, EWRD, WGDS, PPAG) and sends them to the firmware; this driver sends none (only WRDD, the country, is read). The card runs at the firmware's default power, which on some laptops is above or below what the maker allows. Needs ACPI access from the kext and a card to check against, and a wrong table can exceed a regulatory limit: do this one slowly.
+2. **A-MSDU for the router's station.** The TLC command takes `max_mpdu_len`; iwlwifi sends it so that the firmware enables A-MSDU per TID. Here it is 0 for the router's station, and the transmit path doesn't build A-MSDUs for it (it does for AirDrop peers, `-itlawdlamsdutx`). Both halves are needed. Worth measuring first: A-MPDU already carries most of the gain.
+3. **TWT completeness.** Read the access point's Extended Capabilities element (responder bit 78) instead of only its HE capabilities; protected and broadcast TWT; check how the firmware answers when the access point refuses.
+4. **TLC details.** `max_tx_op` (the access point's TXOP limit; 0 now), static SMPS (stream 2 off), HE LDPC clause compared with iwlwifi's.
+5. **uAPSD** (iwlwifi leaves it off for a station by default; it needs the association request to announce it and the misbehaving-AP notification handled): only as an experimental flag.
+6. **A random MAC address for scans** (privacy). Check first whether macOS asks for it.
+7. **Firmware restart.** The crash dump exists (`iwx_nic_error`); follow the path after it (does the interface come back and reassociate without a reboot?) and fix what doesn't.
+8. **WoWLAN and fast wake** (keeping the firmware across sleep). Large, and sleep is disabled on the project's hackintosh: only with a tester who sleeps.
+
+## P3: other builds and cards
+
+1. **Sonoma and Ventura**: macOS's power save level doesn't reach the firmware there (`setPOWERSAVE` has no HAL path in the non-WCL build; `getPOWERSAVE` always says disabled).
+2. **iwm (7000, 8000, 9000) and iwn cards**: none of the power work applies; the iwm HAL is there but not part of what is tested. Decide whether these cards are supported before doing it.
+3. **Sequoia and Sonoma**: Instant Hotspot, Bluetooth patterns and the rest of ROADMAP's "Later" are untested there.
+
+## P4: engineering
+
+1. **CI.** Run `cargo test --lib`, the differential tests (`tests/*_diff.cpp`, 300k to 1.5M cases each) and the four `tools/build.py --target` builds on every push. Needs a macOS runner and the `MacKernelSDK` clone.
+2. **`tools/test_awdl.py` stops at `btleadv_patterns.py`** on a machine without the exact `bluetoothd` build; skip that step with a line saying so, so the steps after it run.
+3. **Dead copies**: `itlwm/pm.cpp` and `ForbiddenItlwm/AirportItlwm.cpp` are not built. Delete them if merging upstream isn't planned, or say in a header comment that they track upstream.
+4. **Rust, what is left** (all small): ADDBA/DELBA field extraction, the remaining AWDL TLV loops, the small helpers (`EAPOLKeyLength`, `ItlCountedCopy`, `PTKDerivation`, `ItlScanCursor`). Not worth porting: AWDL state machines, rate control, crypto, IOKit glue.
+5. **Fuzz the Rust code** (`cargo-fuzz` on the parsers) next to the differential tests, which only compare against the old C++.
+6. **Upstream questions.** The HE data policy word (OpenBSD writes a reciprocal into the field iwlwifi calls `data_policy`) and the beacon filter being left off upstream are worth asking the upstream projects; no PR, per the maintainer.
+
+## Decided against, for now
+
+- WoWLAN/D3, uAPSD by default, SAE parser port (nothing to port), porting the AWDL state machines or crypto to Rust.
+- BTLEAdvFixup in the Rust work.
