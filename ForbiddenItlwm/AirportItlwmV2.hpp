@@ -11,6 +11,7 @@
 
 #include "Apple80211.h"
 #include <ItlVentura.hpp>
+#include <ItlPowerRequest.hpp>
 #ifdef AIRPORT_WCL
 #if __IO80211_TARGET == __MAC_15_2
 #include <Airport/macOS15/FaultReporter.h>
@@ -313,6 +314,7 @@ public:
     thread_call_t powerOnThreadCall;
     thread_call_t powerOffThreadCall;
     UInt32 pmPowerState;
+    ItlPower::Request pmRequest{kPowerStateOn};   // the last request and what was applied (ItlPowerRequest.hpp)
     // Wi-Fi was asked to start while the card's power was still off (#38); started in setPowerStateOn.
     bool enableAwaitingPowerOn = false;
     uint32_t enableDeferrals = 0;

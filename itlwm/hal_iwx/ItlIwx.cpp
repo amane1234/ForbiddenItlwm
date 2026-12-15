@@ -121,6 +121,13 @@ extern bool itlAWDLDefaults();
 #endif
 #include <AWDLFrameParser.hpp>
 #include <AWDLFrameBuilder.hpp>
+// Boot flags of the power management (read once when the driver starts, see docs/BOOT-FLAGS.md):
+//   -itlwmpsm   the firmware may put the radio to sleep between packets while connected (power management, as Linux's
+//               default). Off by default: the firmware then keeps the radio awake, as before.
+//   -itlwmaspm  leave the PCIe link's L1 power state as macOS configured it, instead of switching it off.
+static bool itlPsmFlag, itlAspmFlag;
+// What macOS asked for with the power save level (setPOWERSAVE): true until it says "disabled".
+static bool itlPsmAllowed = true;
 #include <WCLScanDiag.hpp>
 #include <AWDLProbePolicy.hpp>
 #include <AWDLObservation.hpp>
@@ -4173,9 +4180,13 @@ iwx_apm_config(struct iwx_softc *sc)
     lctl = pci_conf_read(sc->sc_pct, sc->sc_pcitag,
                          sc->sc_cap_off + PCI_PCIE_LCSR);
     /*
-     * Disable L0s and L1s in PCIE register because we don't support ASPM now.
+     * Disable L0s and L1s in PCIE register because we don't support ASPM now. With -itlwmaspm L1 stays as macOS
+     * configured it (L0s is unstable on these cards, as above, and stays off): a laptop whose platform enables L1 can
+     * then reach its deeper idle states. The link only uses L1 when both ends have it enabled.
      */
-    lctl &= ~(PCI_PCIE_LCSR_ASPM_L0S | PCI_PCIE_LCSR_ASPM_L1);
+    lctl &= ~PCI_PCIE_LCSR_ASPM_L0S;
+    if (!itlAspmFlag)
+        lctl &= ~PCI_PCIE_LCSR_ASPM_L1;
     pci_conf_write(sc->sc_pct, sc->sc_pcitag, sc->sc_cap_off + PCI_PCIE_LCSR, lctl);
     lctl = pci_conf_read(sc->sc_pct, sc->sc_pcitag, sc->sc_cap_off + PCI_PCIE_LCSR);
     
@@ -16540,6 +16551,55 @@ iwx_update_beacon_abort(struct iwx_softc *sc, struct iwx_node *in, int enable)
     return iwx_beacon_filter_send_cmd(sc, &cmd);
 }
 
+// -itlwmpsm: the radio may sleep between packets. Not while AirDrop's station is up (it has to be awake in its
+// windows), and not when macOS asked for the power saving to be off.
+static bool itlPsmWanted()
+{
+    return itlPsmFlag && itlPsmAllowed && !awdlCoexAdded;
+}
+
+// Sends the power command again when what itlPsmWanted() says changed while connected.
+void ItlIwx::
+iwx_power_refresh(struct iwx_softc *sc)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    if (!itlPsmFlag || ic->ic_state != IEEE80211_S_RUN || !ic->ic_bss ||
+        !(sc->sc_flags & IWX_FLAG_STA_ACTIVE) ||
+        (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL)))
+        return;
+    const int generation = sc->sc_generation;
+    int err = iwx_power_mac_update_mode(sc, (struct iwx_node *)ic->ic_bss);
+    if (err && generation == sc->sc_generation)
+        XYLog("%s: could not update MAC power (error %d)\n", DEVNAME(sc), err);
+    else if (!err)
+        XYLog("%s: power management %s\n", DEVNAME(sc), itlPsmWanted() ? "on" : "off");
+}
+
+#ifdef AIRPORT_WCL
+// HAL: macOS's power save level. With -itlwmpsm, "disabled" keeps the radio awake and anything else lets the firmware
+// sleep it; without the flag nothing changes. Runs on the work loop, like iwx_init and iwx_stop.
+IOReturn ItlIwx::
+setPowerSave(bool allowed)
+{
+    IOWorkLoop *loop = getMainWorkLoop();
+    IOCommandGate *gate = getMainCommandGate();
+    if (!itlPsmFlag)
+        return kIOReturnUnsupported;
+    if (!loop || !gate)
+        return kIOReturnUnsupported;
+    if (!loop->inGate())
+        return gate->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+                return static_cast<ItlIwx *>(arg0)->setPowerSave(arg1 != NULL);
+            }, this, allowed ? (void *)1 : NULL);
+    if (itlPsmAllowed == allowed)
+        return kIOReturnSuccess;
+    itlPsmAllowed = allowed;
+    iwx_power_refresh(&com);
+    return kIOReturnSuccess;
+}
+#endif
+
 void ItlIwx::
 iwx_power_build_cmd(struct iwx_softc *sc, struct iwx_node *in,
                     struct iwx_mac_power_cmd *cmd)
@@ -16566,8 +16626,16 @@ iwx_power_build_cmd(struct iwx_softc *sc, struct iwx_node *in,
     keep_alive = roundup(keep_alive, 1000) / 1000;
     cmd->keep_alive_seconds = htole16(keep_alive);
     
-    if (ic->ic_opmode != IEEE80211_M_MONITOR)
+    if (ic->ic_opmode != IEEE80211_M_MONITOR) {
         cmd->flags = htole16(IWX_POWER_FLAGS_POWER_SAVE_ENA_MSK);
+        if (itlPsmWanted()) {
+            // Legacy power management as Linux uses by default: the radio goes to sleep 100 ms after the last packet
+            // sent or received, and wakes for every DTIM (no DTIM skipping, no uAPSD).
+            cmd->flags |= htole16(IWX_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK);
+            cmd->rx_data_timeout = htole32(100 * 1000);
+            cmd->tx_data_timeout = htole32(100 * 1000);
+        }
+    }
 }
 
 int ItlIwx::
@@ -22393,8 +22461,20 @@ awdlCoexRetarget(struct iwx_softc *sc)
 
 // Adds or removes the probe's listener. The binding always keeps the station first, so removing the
 // listener leaves exactly what the station had.
+// The firmware's power management is off while this station is up (itlPsmWanted()): when it comes or goes, the
+// power command is sent again.
 int ItlIwx::
 awdlCoexListener(struct iwx_softc *sc, bool add)
+{
+    const bool wasAdded = awdlCoexAdded;
+    const int err = awdlCoexListenerBody(sc, add);
+    if (wasAdded != awdlCoexAdded)
+        iwx_power_refresh(sc);
+    return err;
+}
+
+int ItlIwx::
+awdlCoexListenerBody(struct iwx_softc *sc, bool add)
 {
     const int gen = sc->sc_generation;
     if (add) {
@@ -27682,6 +27762,8 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         timeout_set(&mccProbeTimer, mccProbeTimeout, sc);
         timeout_set(&rfkillPollTimer, rfkillPollTimeout, sc);
         rfkillReportPower = PE_parse_boot_argn("-itlwmrfkillpower", &dummy, sizeof(dummy));
+        itlPsmFlag = PE_parse_boot_argn("-itlwmpsm", &dummy, sizeof(dummy));
+        itlAspmFlag = PE_parse_boot_argn("-itlwmaspm", &dummy, sizeof(dummy));
         awdlCoexIrConcurrentOff = PE_parse_boot_argn("-itlawdlnoirconcurrent", &dummy, sizeof(dummy));
         // -itllog (#38): keep the driver's own log ring (the last 512 lines of XYLog, which otherwise only
         // reaches kprintf) on in normal use, and publish it as ITLAWDLLog, so a failed wake or firmware restart

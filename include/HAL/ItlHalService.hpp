@@ -61,6 +61,9 @@ public:
     // Applies the station MAC address already set on the interface (ac_enaddr) without restarting the firmware,
     // as Apple's Broadcom driver does (#130). kIOReturnUnsupported: the caller restarts the firmware instead.
     virtual IOReturn applyMacAddress() { return kIOReturnUnsupported; }
+    // macOS's power save level (setPOWERSAVE): false when it asked for the power saving to be off. Acted on only with
+    // -itlwmpsm; kIOReturnUnsupported otherwise.
+    virtual IOReturn setPowerSave(bool allowed) { return kIOReturnUnsupported; }
 #endif
     
     virtual ItlDriverInfo *getDriverInfo() = 0;

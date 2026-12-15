@@ -174,6 +174,7 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn applyMacAddress() override;
+    IOReturn setPowerSave(bool allowed) override;
 #endif
     
     static bool intrFilter(OSObject *object, IOFilterInterruptEventSource *src);
@@ -426,6 +427,7 @@ public:
             struct iwx_mac_power_cmd *);
     int    iwx_power_mac_update_mode(struct iwx_softc *, struct iwx_node *);
     int    iwx_power_update_device(struct iwx_softc *);
+    void   iwx_power_refresh(struct iwx_softc *);
     int    iwx_enable_beacon_filter(struct iwx_softc *, struct iwx_node *);
     int    iwx_disable_beacon_filter(struct iwx_softc *);
     int    iwx_add_sta_cmd(struct iwx_softc *, struct iwx_node *, int);
@@ -474,6 +476,7 @@ public:
     void   iwx_awdl_transport_probe(struct iwx_softc *);
     void   awdlApplyMacAddress(struct iwx_softc *, const uint8_t *);
     int    awdlCoexListener(struct iwx_softc *, bool add);
+    int    awdlCoexListenerBody(struct iwx_softc *, bool add);
     int    awdlCoexMacSend(struct iwx_softc *, uint32_t action);
     int    awdlCoexTxSetup(struct iwx_softc *);
     int    awdlCh6TxSetup(struct iwx_softc *);

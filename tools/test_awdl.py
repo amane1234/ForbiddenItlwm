@@ -28,6 +28,12 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tests-") as directory:
                     "-I" + str(root / "include"), "-fsanitize=address,undefined",
                     str(root / "tests" / "awdl_build_guard.cpp"), "-o", str(output)], check=True)
     subprocess.run([str(output)], check=True)
+# The latest power request wins (setPowerState of AirportItlwmV2.cpp).
+with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-power-") as directory:
+    output = Path(directory) / "power_request"
+    subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
+                    str(root / "tests" / "power_request.cpp"), "-o", str(output)], check=True)
+    subprocess.run([str(output)], check=True)
 # The Rust AWDL frame decoder against the C++ it replaced (needs cargo; ForbiddenCoreRust).
 rust = root / "ForbiddenCoreRust"
 subprocess.run([str(rust / "build-object.sh")], check=True, capture_output=True)

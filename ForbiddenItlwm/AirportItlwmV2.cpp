@@ -4969,7 +4969,12 @@ IOReturn AirportItlwm::setPowerState(unsigned long powerStateOrdinal, IOService 
 {
     IOReturn result = IOPMAckImplied;
 
-    if (pmPowerState == powerStateOrdinal)
+    // Compare with the last request, not with the state applied so far: the change runs later, in a thread call, and a
+    // request that comes in meanwhile (the power manager goes on after five seconds without an acknowledgement) would
+    // be ignored here, leaving the card in the older request's state (ItlPowerRequest.hpp).
+    if (powerStateOrdinal != kPowerStateOff && powerStateOrdinal != kPowerStateOn)
+        return result;
+    if (!pmRequest.request(unsigned(powerStateOrdinal)))
         return result;
     switch (powerStateOrdinal) {
         case kPowerStateOff:
@@ -5042,6 +5047,7 @@ IOReturn AirportItlwm::registerWithPolicyMaker(IOService *policyMaker)
     IOReturn ret;
 
     pmPowerState = kPowerStateOn;
+    pmRequest = ItlPower::Request(kPowerStateOn);
     pmPolicyMaker = policyMaker;
 
     powerOffThreadCall = thread_call_allocate(
@@ -5059,6 +5065,13 @@ IOReturn AirportItlwm::registerWithPolicyMaker(IOService *policyMaker)
 void AirportItlwm::setPowerStateOff()
 {
     XYLog("%s\n", __FUNCTION__);
+    if (!pmRequest.shouldApply(kPowerStateOff)) {
+        // Overtaken by a later request (or already off): leave the card alone, but the power manager still waits.
+        XYLog("%s: not needed, the last request is %u\n", __FUNCTION__, pmRequest.requested);
+        pmPolicyMaker->acknowledgeSetPowerState();
+        return;
+    }
+    pmRequest.didApply(kPowerStateOff);
     pmPowerState = kPowerStateOff;
 #ifdef AIRPORT_WCL
     if (lidWakeEnabled) {
@@ -5153,6 +5166,12 @@ void AirportItlwm::restoreLidRadio()
 void AirportItlwm::setPowerStateOn()
 {
     XYLog("%s\n", __FUNCTION__);
+    if (!pmRequest.shouldApply(kPowerStateOn)) {
+        XYLog("%s: not needed, the last request is %u\n", __FUNCTION__, pmRequest.requested);
+        pmPolicyMaker->acknowledgeSetPowerState();
+        return;
+    }
+    pmRequest.didApply(kPowerStateOn);
     pmPowerState = kPowerStateOn;
 #ifdef AIRPORT_WCL
     if (lidWakeEnabled)
