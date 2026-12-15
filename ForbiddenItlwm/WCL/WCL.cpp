@@ -1421,7 +1421,7 @@ IOReturn AirportItlwmSkywalkInterface::setPOWERSAVE(apple80211_powersave_data *d
     // opposite.
     wclPowersaveLevel = data->powersave_level;
     itlWCLTrace('S', wclPowersaveLevel, 0, 0);
-    // With -itlwmpsm the firmware's power management follows it (the HAL does nothing without the flag).
+    // The firmware's power management follows it (the HAL does nothing with -itlwmnopsm).
     if (fHalService)
         (void)fHalService->setPowerSave(wclPowersaveLevel != APPLE80211_POWERSAVE_MODE_DISABLED);
     return kIOReturnSuccess;

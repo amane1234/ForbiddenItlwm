@@ -122,10 +122,11 @@ extern bool itlAWDLDefaults();
 #include <AWDLFrameParser.hpp>
 #include <AWDLFrameBuilder.hpp>
 // Boot flags of the power management (read once when the driver starts, see docs/BOOT-FLAGS.md):
-//   -itlwmpsm   the firmware may put the radio to sleep between packets while connected (power management, as Linux's
-//               default). Off by default: the firmware then keeps the radio awake, as before.
-//   -itlwmaspm  leave the PCIe link's L1 power state as macOS configured it, instead of switching it off.
-static bool itlPsmFlag, itlAspmFlag;
+//   -itlwmnopsm   without it the firmware may put the radio to sleep between packets while connected (power management,
+//                 as Linux's default). With it the firmware keeps the radio awake, as in earlier releases.
+//   -itlwmnoaspm  without it the PCIe link's L1 power state stays as macOS configured it. With it L1 is switched off,
+//                 as in earlier releases.
+static bool itlPsmFlag = true, itlAspmFlag = true;
 // What macOS asked for with the power save level (setPOWERSAVE): true until it says "disabled".
 static bool itlPsmAllowed = true;
 #include <WCLScanDiag.hpp>
@@ -4180,7 +4181,7 @@ iwx_apm_config(struct iwx_softc *sc)
     lctl = pci_conf_read(sc->sc_pct, sc->sc_pcitag,
                          sc->sc_cap_off + PCI_PCIE_LCSR);
     /*
-     * Disable L0s and L1s in PCIE register because we don't support ASPM now. With -itlwmaspm L1 stays as macOS
+     * Disable L0s and L1s in PCIE register because we don't support ASPM now. Unless -itlwmnoaspm, L1 stays as macOS
      * configured it (L0s is unstable on these cards, as above, and stays off): a laptop whose platform enables L1 can
      * then reach its deeper idle states. The link only uses L1 when both ends have it enabled.
      */
@@ -16551,7 +16552,7 @@ iwx_update_beacon_abort(struct iwx_softc *sc, struct iwx_node *in, int enable)
     return iwx_beacon_filter_send_cmd(sc, &cmd);
 }
 
-// -itlwmpsm: the radio may sleep between packets. Not while AirDrop's station is up (it has to be awake in its
+// Power management (on unless -itlwmnopsm): the radio may sleep between packets. Not while AirDrop's station is up (it has to be awake in its
 // windows), and not when macOS asked for the power saving to be off.
 static bool itlPsmWanted()
 {
@@ -16576,8 +16577,8 @@ iwx_power_refresh(struct iwx_softc *sc)
 }
 
 #ifdef AIRPORT_WCL
-// HAL: macOS's power save level. With -itlwmpsm, "disabled" keeps the radio awake and anything else lets the firmware
-// sleep it; without the flag nothing changes. Runs on the work loop, like iwx_init and iwx_stop.
+// HAL: macOS's power save level. "Disabled" keeps the radio awake and anything else lets the firmware sleep it; with
+// -itlwmnopsm nothing changes. Runs on the work loop, like iwx_init and iwx_stop.
 IOReturn ItlIwx::
 setPowerSave(bool allowed)
 {
@@ -27762,8 +27763,8 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         timeout_set(&mccProbeTimer, mccProbeTimeout, sc);
         timeout_set(&rfkillPollTimer, rfkillPollTimeout, sc);
         rfkillReportPower = PE_parse_boot_argn("-itlwmrfkillpower", &dummy, sizeof(dummy));
-        itlPsmFlag = PE_parse_boot_argn("-itlwmpsm", &dummy, sizeof(dummy));
-        itlAspmFlag = PE_parse_boot_argn("-itlwmaspm", &dummy, sizeof(dummy));
+        itlPsmFlag = !PE_parse_boot_argn("-itlwmnopsm", &dummy, sizeof(dummy));
+        itlAspmFlag = !PE_parse_boot_argn("-itlwmnoaspm", &dummy, sizeof(dummy));
         awdlCoexIrConcurrentOff = PE_parse_boot_argn("-itlawdlnoirconcurrent", &dummy, sizeof(dummy));
         // -itllog (#38): keep the driver's own log ring (the last 512 lines of XYLog, which otherwise only
         // reaches kprintf) on in normal use, and publish it as ITLAWDLLog, so a failed wake or firmware restart
