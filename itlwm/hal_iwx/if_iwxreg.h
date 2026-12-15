@@ -4636,7 +4636,8 @@ struct iwx_mac_data_sta {
     uint32_t dtim_interval;
     /*
      * The same word is data_policy (iwx_mac_data_policy) in the firmware's STA_MAC_DATA_API_S_VER_2 and what Linux's
-     * iwlwifi sends there; OpenBSD's driver, which this one comes from, writes 2^32 / dtim_interval into it.
+     * iwlwifi sends there; OpenBSD's driver, which this one comes from, writes 2^32 / dtim_interval into it (kept
+     * for a station that is not HE).
      */
     union {
         uint32_t dtim_reciprocal;

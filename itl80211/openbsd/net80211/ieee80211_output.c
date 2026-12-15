@@ -1841,7 +1841,7 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
     
     ni->ni_he_requested = ieee80211_he_supported(ic, ni);
     /*
-     * TWT requester (-itlwmtwt): the Extended Capabilities element with bit 77 set, to match the TWT Requester
+     * TWT requester (unless -itlwmnotwt): the Extended Capabilities element with bit 77 set, to match the TWT Requester
      * Support bit in the HE capabilities. Only then: an association request without TWT carries no such element.
      */
     if (ni->ni_he_requested && (ic->ic_he_cap_elem.mac_cap_info[0] & IEEE80211_HE_MAC_CAP0_TWT_REQ))
