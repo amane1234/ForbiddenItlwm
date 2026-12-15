@@ -183,15 +183,15 @@ pub fn parse_body(data: &[u8], base: *const u8, rsn: &mut RsnParams) -> i32 {
     if pos + 2 > len {
         return STATUS_SUCCESS;
     }
-    // rsn_npmkids is 8 bits wide: the C code goes on with the truncated count (`s = rsn->rsn_npmkids = ...`)
-    rsn.rsn_npmkids = read16(data, pos) as u8;
-    let s = usize::from(rsn.rsn_npmkids);
+    let s = usize::from(read16(data, pos));
     pos += 2;
 
-    // read PMKID List
-    if pos + s * PMKID_LEN > len {
+    // read PMKID List. The whole 16-bit count has to fit in the element: rsn_npmkids is 8 bits wide, and it used to be
+    // set from the count cut to 8 bits, which went on to read a list the element did not announce.
+    if s > 255 || pos + s * PMKID_LEN > len {
         return STATUS_IE_INVALID;
     }
+    rsn.rsn_npmkids = s as u8;
     if s != 0 {
         rsn.rsn_pmkids = base.wrapping_add(pos);
         pos += s * PMKID_LEN;
@@ -245,6 +245,23 @@ mod tests {
         assert_eq!(parse_body(&e, e.as_ptr(), &mut r), STATUS_SUCCESS);
         assert_eq!((r.rsn_groupcipher, r.rsn_ciphers, r.rsn_akms, r.rsn_caps), (CIPHER_CCMP, CIPHER_CCMP, AKM_PSK, 0));
         assert_eq!(r.rsnxe_caps, 0x5a);
+    }
+
+    #[test]
+    fn pmkid_count_is_not_cut_to_eight_bits() {
+        // PMKID count 257 (0x0101) used to be read as 1, and the list that followed was taken as one PMKID
+        let mut e = vec![1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0, 1, 1];
+        e.extend_from_slice(&[7u8; 16]);
+        let mut r = params();
+        assert_eq!(parse_body(&e, e.as_ptr(), &mut r), STATUS_IE_INVALID);
+        assert_eq!(r.rsn_npmkids, 0);
+        // a count that fits is still read
+        let n = e.len();
+        e[20] = 1;
+        e[21] = 0;
+        let mut r = params();
+        assert_eq!(parse_body(&e[..n], e.as_ptr(), &mut r), STATUS_SUCCESS);
+        assert_eq!(r.rsn_npmkids, 1);
     }
 
     #[test]

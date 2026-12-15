@@ -1637,12 +1637,18 @@ ieee80211_parse_rsn_body(struct ieee80211com *ic, const u_int8_t *frm,
     /* read PMKID Count field */
     if (frm + 2 > efrm)
         return 0;
-    s = rsn->rsn_npmkids = LE_READ_2(frm);
+    s = LE_READ_2(frm);
     frm += 2;
     
-    /* read PMKID List */
-    if (frm + s * IEEE80211_PMKID_LEN > efrm)
+    /*
+     * read PMKID List. The whole 16-bit count has to fit in the element:
+     * rsn_npmkids is 8 bits wide, and it used to be set from the count
+     * truncated to 8 bits, which went on to read a list the element did
+     * not announce.
+     */
+    if (s > 255 || (size_t)s * IEEE80211_PMKID_LEN > (size_t)(efrm - frm))
         return IEEE80211_STATUS_IE_INVALID;
+    rsn->rsn_npmkids = (u_int8_t)s;
     if (s != 0) {
         rsn->rsn_pmkids = frm;
         frm += s * IEEE80211_PMKID_LEN;
