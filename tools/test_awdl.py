@@ -161,3 +161,4 @@ subprocess.run(["python3", str(root / "tests/awdl_queue_generation.py")], check=
 subprocess.run(["python3", str(root / "tests/awdl_tvqm_teardown.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_rtg_decide.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_llw_teardown.py")], check=True)
+subprocess.run(["python3", str(root / "tests/awdl_umi_sync.py")], check=True)

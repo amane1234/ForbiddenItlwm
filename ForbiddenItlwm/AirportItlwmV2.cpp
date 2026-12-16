@@ -769,9 +769,9 @@ void ItlAWDLInterface::storeUnicastMI(const apple80211_awdl_oob_request *data)
     memcpy(umiPeer, peer, sizeof(umiPeer));
     umiAtUS = itlAWDLUptimeUS();
     itlAWDLUmiAtUS = umiAtUS;
+    __atomic_store_n(&itlAWDLUmiPending, 1U, __ATOMIC_SEQ_CST);
     IOLockUnlock(configurationLock);
     IOFree(local, length);
-    __atomic_store_n(&itlAWDLUmiPending, 1U, __ATOMIC_SEQ_CST);
     if (replaced)
         noteUnicastMIStatus(replacedPeer, false);   // the older one never went out
 }
@@ -792,8 +792,8 @@ bool ItlAWDLInterface::takeUnicastMI(uint8_t *output, size_t capacity, size_t *w
         memcpy(peer, umiPeer, 6);
     }
     umiLength = 0;
-    IOLockUnlock(configurationLock);
     __atomic_store_n(&itlAWDLUmiPending, 0U, __ATOMIC_SEQ_CST);
+    IOLockUnlock(configurationLock);
     bool built = false;
     // macOS asks inside its AW for the peer it is waiting on; the radio holds one at most 1.1 s for the peer's AW, so
     // one older than 2.2 s (no frame went out meanwhile) is stale.
@@ -2969,8 +2969,19 @@ static void itlUmiStatusFire(OSObject *owner, IOTimerEventSource *)
 
 void itlAWDLUmiStatusKick()
 {
-    if (itlUmiStatusTimer)
-        itlUmiStatusTimer->setTimeoutUS(1);
+    IOSimpleLock *lock = itlUmiTxLock;
+    if (!lock)
+        return;
+    IOTimerEventSource *timer = nullptr;
+    IOSimpleLockLock(lock);
+    timer = itlUmiStatusTimer;
+    if (timer)
+        timer->retain();
+    IOSimpleLockUnlock(lock);
+    if (timer) {
+        timer->setTimeoutUS(1);
+        timer->release();
+    }
 }
 
 // -itlpeercache: posts the indications for IO80211's cache requests just after its call returns (setPEER_CACHE_CONTROL
@@ -2987,8 +2998,19 @@ static void itlPeerCacheFire(OSObject *owner, IOTimerEventSource *)
 
 void itlAWDLPeerCacheKick()
 {
-    if (itlPeerCacheTimer)
-        itlPeerCacheTimer->setTimeoutUS(1);
+    IOSimpleLock *lock = itlUmiTxLock;
+    if (!lock)
+        return;
+    IOTimerEventSource *timer = nullptr;
+    IOSimpleLockLock(lock);
+    timer = itlPeerCacheTimer;
+    if (timer)
+        timer->retain();
+    IOSimpleLockUnlock(lock);
+    if (timer) {
+        timer->setTimeoutUS(1);
+        timer->release();
+    }
 }
 #endif
 
@@ -3045,21 +3067,34 @@ void AirportItlwm::releaseAll()
         OSSafeReleaseNULL(itlAwStartTimer);
     }
 #if defined(ITL_AWDL_NATIVE)
-    if (itlUmiStatusTimer) {
-        IOTimerEventSource *timer = itlUmiStatusTimer;
-        itlUmiStatusTimer = nullptr;   // no new kicks
-        timer->cancelTimeout();
-        if (fWatchdogWorkLoop)
-            fWatchdogWorkLoop->removeEventSource(timer);
-        timer->release();
-    }
-    if (itlPeerCacheTimer) {
-        IOTimerEventSource *timer = itlPeerCacheTimer;
-        itlPeerCacheTimer = nullptr;   // no new kicks
-        timer->cancelTimeout();
-        if (fWatchdogWorkLoop)
-            fWatchdogWorkLoop->removeEventSource(timer);
-        timer->release();
+    {
+        IOTimerEventSource *umiTimer = nullptr;
+        IOTimerEventSource *peerTimer = nullptr;
+        if (IOSimpleLock *lock = itlUmiTxLock) {
+            IOSimpleLockLock(lock);
+            umiTimer = itlUmiStatusTimer;
+            itlUmiStatusTimer = nullptr;
+            peerTimer = itlPeerCacheTimer;
+            itlPeerCacheTimer = nullptr;
+            IOSimpleLockUnlock(lock);
+        } else {
+            umiTimer = itlUmiStatusTimer;
+            itlUmiStatusTimer = nullptr;
+            peerTimer = itlPeerCacheTimer;
+            itlPeerCacheTimer = nullptr;
+        }
+        if (umiTimer) {
+            umiTimer->cancelTimeout();
+            if (fWatchdogWorkLoop)
+                fWatchdogWorkLoop->removeEventSource(umiTimer);
+            umiTimer->release();
+        }
+        if (peerTimer) {
+            peerTimer->cancelTimeout();
+            if (fWatchdogWorkLoop)
+                fWatchdogWorkLoop->removeEventSource(peerTimer);
+            peerTimer->release();
+        }
     }
 #endif
     if (watchdogTimer) {
