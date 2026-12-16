@@ -54,14 +54,16 @@ assert "bool look = delayed->lengthWrapped || ((patchScanning || patchSwIrk) && 
 # 3. swConnRewrote checks writeBytes return value before bumping BTLEAdvSwIrkConnRewrites.
 assert "if (buffer->writeBytes(0, event, size) == size)" in rc
 
-# 4. Table-full handling in sendIrkTranslation.
+# 4. Table-full handling and kIrkClear FAL cleanup in sendIrkTranslation.
 sit = extract("static IOReturn sendIrkTranslation(")
 assert "settleIrkMarker(irkQueue, slot, 0x07, BTLEAdv::kOpReadLocalVersion)" in sit
 assert 'noteHook("BTLEAdvSwIrkFull", bumpCounter(swIrkFull))' in sit
+assert sit.index("snapshotFalRpas(") < sit.index("swIrkTable.clear();")
 
-# 5. FAL add uses prepareFalAdd / commitFalAdd (never mutates injectedInFal before sendExtra succeeds).
+# 5. FAL add uses prepareFalAdd / commitFalAdd and gates clearFalEntry on removedOld.
 pdr = extract("static IOReturn patched_device_request(")
 assert "swIrkTable.prepareFalAdd(" in pdr
 assert "swIrkTable.commitFalAdd(" in pdr
+assert "else if (needRemoveOld && removedOld)" in pdr
 
 print("btleadv_swirk_locking: unlocked AES-128, fast-path lock skip, FAL state machine, table-full passed")

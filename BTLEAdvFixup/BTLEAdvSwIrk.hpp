@@ -204,6 +204,19 @@ struct SwIrkTable {
         memset(entries, 0, sizeof(entries));
     }
 
+    size_t snapshotFalRpas(uint8_t out[][6], size_t cap) const {
+        if (!out || !cap)
+            return 0;
+        size_t n = 0;
+        for (const auto &e : entries) {
+            if (e.used && e.injectedInFal && n < cap) {
+                memcpy(out[n], e.falRpa, 6);
+                ++n;
+            }
+        }
+        return n;
+    }
+
     void clearFalFlags() {
         for (auto &e : entries)
             e.injectedInFal = false;

@@ -383,22 +383,27 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
     if (patchSwIrk) {
         size_t tableCount = 0;
         bool addedOk = true;
-        bool removeFal = false;
-        uint8_t oldFalRpa[6] = {};
+        uint8_t removeFalRpas[BTLEAdv::SwIrkTable::kCap][6] = {};
+        size_t removeFalCount = 0;
         if (lengthLock) {
             IOSimpleLockLock(lengthLock);
             if (t.kind == BTLEAdv::kIrkAdd)
                 addedOk = swIrkTable.add(t.command[3], t.command + 4, t.command + 10);
-            else if (t.kind == BTLEAdv::kIrkRemove)
-                swIrkTable.remove(t.command[3], t.command + 4, &removeFal, oldFalRpa);
-            else if (t.kind == BTLEAdv::kIrkClear)
+            else if (t.kind == BTLEAdv::kIrkRemove) {
+                bool wasInFal = false;
+                swIrkTable.remove(t.command[3], t.command + 4, &wasInFal, removeFalRpas[0]);
+                if (wasInFal)
+                    removeFalCount = 1;
+            } else if (t.kind == BTLEAdv::kIrkClear) {
+                removeFalCount = swIrkTable.snapshotFalRpas(removeFalRpas, BTLEAdv::SwIrkTable::kCap);
                 swIrkTable.clear();
+            }
             tableCount = swIrkTable.count();
             IOSimpleLockUnlock(lengthLock);
         }
-        if (removeFal) {
+        for (size_t i = 0; i < removeFalCount; ++i) {
             uint8_t falCmd[10] = {0x12, 0x20, 7, 0x01};
-            lilu_os_memcpy(falCmd + 4, oldFalRpa, 6);
+            lilu_os_memcpy(falCmd + 4, removeFalRpas[i], 6);
             (void)sendExtra(that, provider, request, falCmd, sizeof(falCmd), timeout);
         }
         auto *markerBuf = IOBufferMemoryDescriptor::withBytes(BTLEAdv::kIrkMarker, sizeof(BTLEAdv::kIrkMarker), kIODirectionOut);
@@ -687,10 +692,11 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 const bool doInject = swIrkTable.prepareFalAdd(hci[3], hci + 4, rpa, &needRemoveOld, oldRpa);
                 IOSimpleLockUnlock(lengthLock);
                 if (doInject) {
+                    bool removedOld = false;
                     if (needRemoveOld) {
                         uint8_t rmCmd[10] = {0x12, 0x20, 7, 0x01};
                         lilu_os_memcpy(rmCmd + 4, oldRpa, 6);
-                        (void)sendExtra(that, provider, request, rmCmd, sizeof(rmCmd), timeout);
+                        removedOld = sendExtra(that, provider, request, rmCmd, sizeof(rmCmd), timeout) == kIOReturnSuccess;
                     }
                     uint8_t falCmd[10] = {0x11, 0x20, 7, 0x01};
                     lilu_os_memcpy(falCmd + 4, rpa, 6);
@@ -699,7 +705,7 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                         swIrkTable.commitFalAdd(hci[3], hci + 4, rpa);
                         IOSimpleLockUnlock(lengthLock);
                         noteHook("BTLEAdvSwIrkFalAdds", bumpCounter(swIrkFalAdds));
-                    } else if (needRemoveOld) {
+                    } else if (needRemoveOld && removedOld) {
                         IOSimpleLockLock(lengthLock);
                         swIrkTable.clearFalEntry(hci[3], hci + 4);
                         IOSimpleLockUnlock(lengthLock);

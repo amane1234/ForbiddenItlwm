@@ -75,10 +75,19 @@ int main() {
     assert(needRemoveOld && memcmp(oldRpa, rpaLe, 6) == 0 && memcmp(falRpa, rpa2Le, 6) == 0);
     tbl.commitFalAdd(0x00, idAddr, falRpa);
     // Remove returns wasInFal == true and the current falRpa.
+    // Also test snapshotFalRpas across multiple peers (one injected, one not) before clear().
+    const uint8_t idAddr2[6] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+    assert(tbl.add(0x01, idAddr2, irkLe));
+    uint8_t snapRpas[BTLEAdv::SwIrkTable::kCap][6] = {};
+    assert(tbl.snapshotFalRpas(snapRpas, BTLEAdv::SwIrkTable::kCap) == 1);
+    assert(memcmp(snapRpas[0], rpa2Le, 6) == 0);
+    assert(tbl.remove(0x01, idAddr2));
+
     bool wasInFal = false;
     uint8_t removedFal[6] = {};
     assert(tbl.remove(0x00, idAddr, &wasInFal, removedFal));
     assert(wasInFal && memcmp(removedFal, rpa2Le, 6) == 0);
+    assert(tbl.snapshotFalRpas(snapRpas, BTLEAdv::SwIrkTable::kCap) == 0);
     // Commit after remove fails cleanly (no stale entry resurrected).
     assert(!tbl.commitResolvedRpa(0x00, idAddr, rpaLe));
 
