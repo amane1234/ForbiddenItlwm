@@ -11814,6 +11814,7 @@ awdlCoexBaHandle(struct iwx_softc *sc)
     awdlPeerSlotsUsable = ItlAWDL::usablePeerSlots(awdlCoexMultiPeer, unsigned(sc->sc_capa_num_stations));
     if (awdlCoexBaGen != gen) {
         awdlCoexBaGen = gen;
+        awdlTlcSlot0Rate = 0;
         for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots; ++i) {
             ItlAWDL::PeerSlot &awdlPeer = awdlPeers[i];
             awdlPeer.station = ItlAWDL::stationForSlot(i);
@@ -23053,6 +23054,7 @@ awdlCoexListenerBody(struct iwx_softc *sc, bool add)
         // Every slot's station went with it. (This also stands in for awdlCoexBaHandle's own generation reset,
         // which then doesn't run, so each slot's station number is set here too.)
         awdlCoexBaGen = sc->sc_generation;
+        awdlTlcSlot0Rate = 0;
         for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots; ++i) {
             ItlAWDL::PeerSlot &awdlPeer = awdlPeers[i];
             awdlPeer.station = ItlAWDL::stationForSlot(i);
