@@ -113,6 +113,57 @@ inline bool matchRpa(const uint8_t irkLe[16], const uint8_t rpaLe[6]) {
     return ct[13] == rpaLe[2] && ct[14] == rpaLe[1] && ct[15] == rpaLe[0];
 }
 
+// Extracts connectable random RPAs from LE Advertising Report (0x02) or LE Extended Advertising Report (0x0D),
+// iterating all Num_Reports entries with bounds checks.
+inline size_t extractAdvRpas(const uint8_t *event, size_t size, uint8_t rpas[][6], size_t maxRpas) {
+    if (!event || !rpas || !maxRpas || event[0] != kEvtLeMetaSw || size < 4)
+        return 0;
+    const uint8_t numReports = event[3];
+    if (numReports == 0)
+        return 0;
+    size_t found = 0;
+    if (event[2] == kLeSubExtAdvReport) {
+        size_t off = 4;
+        for (uint8_t i = 0; i < numReports && found < maxRpas; ++i) {
+            if (off + 9 > size)
+                break;
+            const uint16_t eventType = uint16_t(event[off] | (event[off + 1] << 8));
+            const uint8_t addrType = event[off + 2];
+            const uint8_t *addr = event + off + 3;
+            if ((eventType & 1) && addrType == 0x01 && (addr[5] & 0xc0) == 0x40) {
+                memcpy(rpas[found], addr, 6);
+                ++found;
+            }
+            if (off + 24 > size)
+                break;
+            const size_t dataLen = event[off + 23];
+            if (off + 24 + dataLen > size)
+                break;
+            off += 24 + dataLen;
+        }
+    } else if (event[2] == kLeSubAdvReport) {
+        size_t off = 4;
+        for (uint8_t i = 0; i < numReports && found < maxRpas; ++i) {
+            if (off + 8 > size)
+                break;
+            const uint8_t eventType = event[off];
+            const uint8_t addrType = event[off + 1];
+            const uint8_t *addr = event + off + 2;
+            if (eventType <= 1 && addrType == 0x01 && (addr[5] & 0xc0) == 0x40) {
+                memcpy(rpas[found], addr, 6);
+                ++found;
+            }
+            if (off + 9 > size)
+                break;
+            const size_t dataLen = event[off + 8];
+            if (off + 9 + dataLen + 1 > size)
+                break;
+            off += 9 + dataLen + 1;
+        }
+    }
+    return found;
+}
+
 struct SwIrkEntry {
     bool used;
     uint8_t idType;
@@ -122,6 +173,12 @@ struct SwIrkEntry {
     uint8_t lastRpa[6];
     bool injectedInFal;
     uint8_t falRpa[6];
+};
+
+struct SwIrkKeySnapshot {
+    uint8_t idType;
+    uint8_t idAddr[6];
+    uint8_t irk[16];
 };
 
 struct SwIrkTable {
@@ -184,25 +241,108 @@ struct SwIrkTable {
         return false;
     }
 
-    bool remove(uint8_t idType, const uint8_t idAddr[6]) {
+    bool remove(uint8_t idType, const uint8_t idAddr[6], bool *wasInFal = nullptr, uint8_t outFalRpa[6] = nullptr) {
+        if (wasInFal)
+            *wasInFal = false;
         if (!idAddr)
             return false;
         if (SwIrkEntry *e = findByIdentity(idType, idAddr)) {
+            if (e->injectedInFal) {
+                if (wasInFal)
+                    *wasInFal = true;
+                if (outFalRpa)
+                    memcpy(outFalRpa, e->falRpa, 6);
+            }
             memset(e, 0, sizeof(*e));
             return true;
         }
         return false;
     }
 
-    SwIrkEntry *resolveRpa(const uint8_t rpa[6], bool *newlyResolved = nullptr) {
-        if (newlyResolved)
-            *newlyResolved = false;
+    // Prepares a Filter Accept List add for an identity address without mutating injectedInFal yet.
+    // Returns true if outRpa should be added to the FAL; sets *needRemoveOld if a previous rotated
+    // RPA is currently injected and must be removed first.
+    bool prepareFalAdd(uint8_t idType, const uint8_t idAddr[6], uint8_t outRpa[6],
+                       bool *needRemoveOld, uint8_t outOldRpa[6]) {
+        if (needRemoveOld)
+            *needRemoveOld = false;
+        SwIrkEntry *e = findByIdentity(idType, idAddr);
+        if (!e || !e->hasRpa)
+            return false;
+        if (e->injectedInFal && memcmp(e->falRpa, e->lastRpa, 6) == 0)
+            return false;
+        if (e->injectedInFal) {
+            if (needRemoveOld)
+                *needRemoveOld = true;
+            if (outOldRpa)
+                memcpy(outOldRpa, e->falRpa, 6);
+        }
+        memcpy(outRpa, e->lastRpa, 6);
+        return true;
+    }
+
+    void commitFalAdd(uint8_t idType, const uint8_t idAddr[6], const uint8_t rpa[6]) {
+        if (SwIrkEntry *e = findByIdentity(idType, idAddr)) {
+            memcpy(e->falRpa, rpa, 6);
+            e->injectedInFal = true;
+        }
+    }
+
+    void clearFalEntry(uint8_t idType, const uint8_t idAddr[6]) {
+        if (SwIrkEntry *e = findByIdentity(idType, idAddr))
+            e->injectedInFal = false;
+    }
+
+    SwIrkEntry *findCachedRpa(const uint8_t rpa[6]) {
         if (!rpa || (rpa[5] & 0xc0) != 0x40)
             return nullptr;
         for (auto &e : entries) {
             if (e.used && e.hasRpa && memcmp(e.lastRpa, rpa, 6) == 0)
                 return &e;
         }
+        return nullptr;
+    }
+
+    size_t snapshotKeys(SwIrkKeySnapshot *out, size_t cap) const {
+        size_t n = 0;
+        for (const auto &e : entries) {
+            if (e.used && n < cap) {
+                out[n].idType = e.idType;
+                memcpy(out[n].idAddr, e.idAddr, 6);
+                memcpy(out[n].irk, e.irk, 16);
+                ++n;
+            }
+        }
+        return n;
+    }
+
+    static int matchSnapshot(const SwIrkKeySnapshot *keys, size_t count, const uint8_t rpa[6]) {
+        if (!keys || !rpa || (rpa[5] & 0xc0) != 0x40)
+            return -1;
+        for (size_t i = 0; i < count; ++i) {
+            if (matchRpa(keys[i].irk, rpa))
+                return int(i);
+        }
+        return -1;
+    }
+
+    bool commitResolvedRpa(uint8_t idType, const uint8_t idAddr[6], const uint8_t rpa[6]) {
+        SwIrkEntry *e = findByIdentity(idType, idAddr);
+        if (!e)
+            return false;
+        const bool newly = !e->hasRpa || memcmp(e->lastRpa, rpa, 6) != 0;
+        memcpy(e->lastRpa, rpa, 6);
+        e->hasRpa = true;
+        return newly;
+    }
+
+    SwIrkEntry *resolveRpa(const uint8_t rpa[6], bool *newlyResolved = nullptr) {
+        if (newlyResolved)
+            *newlyResolved = false;
+        if (SwIrkEntry *cached = findCachedRpa(rpa))
+            return cached;
+        if (!rpa || (rpa[5] & 0xc0) != 0x40)
+            return nullptr;
         for (auto &e : entries) {
             if (e.used && matchRpa(e.irk, rpa)) {
                 memcpy(e.lastRpa, rpa, 6);
@@ -218,20 +358,30 @@ struct SwIrkTable {
     SwIrkEntry *observeAdvEvent(const uint8_t *event, size_t size, bool *newlyResolved = nullptr) {
         if (newlyResolved)
             *newlyResolved = false;
-        if (!event || event[0] != kEvtLeMetaSw || size < 4)
-            return nullptr;
-        if (event[2] == kLeSubExtAdvReport && size >= 13) {
-            const uint16_t eventType = uint16_t(event[4] | (event[5] << 8));
-            const uint8_t addrType = event[6];
-            if ((eventType & 1) && addrType == 0x01)
-                return resolveRpa(event + 7, newlyResolved);
-        } else if (event[2] == kLeSubAdvReport && size >= 12) {
-            const uint8_t eventType = event[4];
-            const uint8_t addrType = event[5];
-            if (eventType <= 1 && addrType == 0x01)
-                return resolveRpa(event + 6, newlyResolved);
+        uint8_t rpas[8][6];
+        const size_t n = extractAdvRpas(event, size, rpas, 8);
+        SwIrkEntry *lastFound = nullptr;
+        for (size_t i = 0; i < n; ++i) {
+            bool oneNew = false;
+            if (SwIrkEntry *e = resolveRpa(rpas[i], &oneNew)) {
+                lastFound = e;
+                if (oneNew && newlyResolved)
+                    *newlyResolved = true;
+            }
         }
-        return nullptr;
+        return lastFound;
+    }
+
+    static bool rewriteEnhancedConnCompleteWithIdentity(uint8_t *event, size_t size,
+                                                        uint8_t idType, const uint8_t idAddr[6]) {
+        if (!event || !idAddr || size < 26 || event[0] != kEvtLeMetaSw || event[2] != kLeSubEnhancedConnComplete)
+            return false;
+        if (event[3] != 0x00 || event[7] != 0x01 || (event[13] & 0xc0) != 0x40)
+            return false;
+        memcpy(event + 20, event + 8, 6);
+        event[7] = (idType == 0) ? 0x02 : 0x03;
+        memcpy(event + 8, idAddr, 6);
+        return true;
     }
 
     bool rewriteEnhancedConnComplete(uint8_t *event, size_t size) {
@@ -242,10 +392,7 @@ struct SwIrkTable {
         SwIrkEntry *e = resolveRpa(event + 8, nullptr);
         if (!e)
             return false;
-        memcpy(event + 20, event + 8, 6);
-        event[7] = (e->idType == 0) ? 0x02 : 0x03;
-        memcpy(event + 8, e->idAddr, 6);
-        return true;
+        return rewriteEnhancedConnCompleteWithIdentity(event, size, e->idType, e->idAddr);
     }
 };
 
