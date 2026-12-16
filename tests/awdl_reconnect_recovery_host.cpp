@@ -37,7 +37,8 @@ enum { IWX_FLAG_SHUTDOWN = 1, IWX_FLAG_SCANNING = 2, IWX_FW_CTXT_ACTION_ADD = 1,
     THREAD_UNINT = 0, THREAD_AWAKENED = 0, kSecondScale = 1, kIOReturnSuccess = 0,
     IWX_STA_GENERAL_PURPOSE = 1, IWX_STA_FLG_FAT_EN_20MHZ = 0, IWX_STA_FLG_MIMO_EN_SISO = 0,
     IWX_STA_FLG_FAT_EN_MSK = 1, IWX_STA_FLG_MIMO_EN_MSK = 2, IWX_ADD_STA_SUCCESS = 1,
-    IWX_ADD_STA_STATUS_MASK = 255, IWX_ADD_STA = 13, IWX_MGMT_TID = 15, IWX_DEFAULT_QUEUE_SIZE = 256 };
+    IWX_ADD_STA_STATUS_MASK = 255, IWX_ADD_STA = 13, IWX_MGMT_TID = 15, IWX_DEFAULT_QUEUE_SIZE = 256,
+    IWX_QID_MGMT = 2 };
 #define IWX_FW_CMD_ID_AND_COLOR(id, color) ((id) | ((color) << 8))
 #define IEEE80211_IS_CHAN_2GHZ(c) (true)
 #define XYLog(...) ((void)0)
@@ -235,6 +236,7 @@ public:
         events.push_back("sta-remove"); return setupCase() && suffix("failure") ? EIO : 0;
     }
     void iwx_reset_tx_ring(iwx_softc *, Ring *) { events.push_back("ring-reset"); }
+    void iwx_free_tx_ring(iwx_softc *, Ring *) {}
     int stationStep(const char *name) {
         events.push_back(name);
         const bool selected = transitionCase() && (scenario == std::string("transition-") + name ||

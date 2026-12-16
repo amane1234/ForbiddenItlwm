@@ -195,7 +195,9 @@ public:
         return 0;
     }
     int iwx_flush_sta_tids(iwx_softc *, int, int) { return 0; }
+    static constexpr int IWX_QID_MGMT = 2;
     void iwx_reset_tx_ring(iwx_softc *, iwx_tx_ring *) {}
+    void iwx_free_tx_ring(iwx_softc *, iwx_tx_ring *) {}
     int awdlCoexMacSend(iwx_softc *, uint32_t) { return 0; }
     bool awdlCoexSendMgmt(iwx_softc *, const uint8_t *frame, size_t length, uint8_t) {
         if (sent.size() < sizeof(sentFor))

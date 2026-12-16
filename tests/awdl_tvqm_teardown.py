@@ -219,9 +219,20 @@ public:
     int awdlMonitorQueue = -1;
     int awdlMonitorGeneration = -1;
     uint32_t getTxQueueSize() { return 256; }
+    unsigned retireCount = 0;
     void iwx_tx_ring_init(iwx_softc *, iwx_tx_ring *r, uint32_t) { r->ring_count = 4; }
     int iwx_dma_contig_alloc(DmaTag *, iwx_dma_info *d, size_t sz, int) {
         d->vaddr = new uint8_t[sz](); d->paddr = 0x1000; d->size = sz; return 0;
+    }
+    void iwx_dma_contig_retire(iwx_dma_info *d) {
+        if (d && d->vaddr) {
+            ++retireCount;
+            events.push_back("dma-retire");
+            delete[] static_cast<uint8_t *>(d->vaddr);
+            d->vaddr = nullptr;
+            d->paddr = 0;
+            d->size = 0;
+        }
     }
     void iwx_reset_tx_ring(iwx_softc *, iwx_tx_ring *) { events.push_back("ring-reset"); }
     void iwx_free_tx_ring(iwx_softc *, iwx_tx_ring *r) {
@@ -319,7 +330,9 @@ int main()
 
     // 1. iwx_tvqm_enable_txq: post-enable rejection (ch6-queue-owned) flushes the TID and disables
     //    the FW queue via SCD_QUEUE_CFG(flags=0) strictly BEFORE freeing the host ring.
+    //    Clean firmware disable frees the ring without retiring buffers or poisoning the DMA arena.
     resetEnv(sc, dma);
+    driver.retireCount = 0;
     useRealTvqm = true;
     awdlCoexQueue = 2; // collides with cmdAssignQid == 2
     int ret = driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlCh6TxStaId);
@@ -327,20 +340,25 @@ int main()
     before("scd-enable", "flush:15:0x8000");
     before("flush:15:0x8000", "scd-disable:15:15");
     before("scd-disable:15:15", "ring-free");
-    assert(dma.deferCount == 1);
+    assert(dma.deferCount == 0 && driver.retireCount == 0);
 
-    // 2. iwx_tvqm_enable_txq: if SCD_QUEUE_CFG(ENABLE) fails (IWX_CMD_FAILED_MSK), do NOT flush or disable.
+    // 2. iwx_tvqm_enable_txq: if SCD_QUEUE_CFG(ENABLE) fails (IWX_CMD_FAILED_MSK), do NOT flush or disable;
+    //    retire only desc_dma + bc_tbl (2 buffers), never deferRecycling() for the whole arena.
     resetEnv(sc, dma);
+    driver.retireCount = 0;
     useRealTvqm = true;
     cmdFailMask = true;
     ret = driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlCh6TxStaId);
     assert(ret == -EIO);
     assert(saw("scd-enable") && saw("ring-free"));
     assert(!saw("flush:15:0x8000") && !saw("scd-disable:15:15"));
+    assert(dma.deferCount == 0 && driver.retireCount == 2);
 
-    // 3. iwx_tvqm_enable_txq: if generation changed or IWX_FLAG_HW_ERR set before fail:, skip flush/disable.
+    // 3. iwx_tvqm_enable_txq: if generation changed or IWX_FLAG_HW_ERR set before fail:, skip flush/disable
+    //    and retire only desc_dma + bc_tbl without global deferRecycling().
     for (int mode = 0; mode < 2; ++mode) {
         resetEnv(sc, dma);
+        driver.retireCount = 0;
         useRealTvqm = true;
         sc.txq[2].queued = 1; // forces queue-busy rejection regardless of generation bump
         if (mode == 0) bumpGenInCmd = true;
@@ -348,6 +366,7 @@ int main()
         ret = driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, kAwdlCh6TxStaId);
         assert(ret == -EIO);
         assert(saw("ring-free") && !saw("flush:15:0x8000") && !saw("scd-disable:15:15"));
+        assert(dma.deferCount == 0 && driver.retireCount == 2);
     }
 
     // 4. awdlCh6TxSetup: on queue failure, flush all STA TIDs strictly BEFORE REMOVE_STA.
