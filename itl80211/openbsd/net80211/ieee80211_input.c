@@ -3612,6 +3612,8 @@ ieee80211_recv_addba_resp(struct ieee80211com *ic, mbuf_t m,
         return;
     }
     
+    ba->ba_amsdu = (params & IEEE80211_ADDBA_AMSDU) ? 1 : 0;
+
     /* notify drivers of this new Block Ack agreement */
     if (ic->ic_ampdu_tx_start != NULL)
         err = ic->ic_ampdu_tx_start(ic, ni, tid);

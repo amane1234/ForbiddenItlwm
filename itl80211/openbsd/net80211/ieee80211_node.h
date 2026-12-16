@@ -311,6 +311,7 @@ struct ieee80211_tx_ba {
 #define IEEE80211_BA_MAX_WINSZ	64	/* corresponds to maximum ADDBA BUFSZ */
 
 	u_int8_t		ba_token;
+	u_int8_t		ba_amsdu;	/* the responder accepted A-MSDU in this agreement */
 
 	/* Bitmap for ACK'd frames in the current BA window. */
 	uint64_t		ba_bitmap;

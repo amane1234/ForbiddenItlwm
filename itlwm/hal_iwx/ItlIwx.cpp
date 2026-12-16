@@ -8820,6 +8820,47 @@ iwx_send_sar_cmd(struct iwx_softc *sc)
               itlSarSub[1][0], itlSarSub[1][1], itlSarSub[1][2], itlSarSub[1][3], itlSarSub[1][4]);
     return err;
 }
+// The card's TX FIFO sizes (SHARED_MEM_CFG), which limit an A-MSDU as in iwlwifi: [LMAC][FIFO]. 0 = not known.
+static uint32_t itlTxFifoSize[2][15];
+
+// Reads the TX FIFO sizes once per firmware start, as iwl_get_shared_mem_conf. Best effort: without them an A-MSDU is
+// limited by the firmware's own size alone.
+int ItlIwx::
+iwx_get_shared_mem(struct iwx_softc *sc)
+{
+    memset(itlTxFifoSize, 0, sizeof(itlTxFifoSize));
+    struct iwx_host_cmd hcmd = {
+        .flags = IWX_CMD_WANT_RESP,
+        .id = uint32_t(isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_EXTEND_SHARED_MEM_CFG) ?
+            IWX_WIDE_ID(IWX_SYSTEM_GROUP, IWX_SHARED_MEM_CFG_CMD) : IWX_SHARED_MEM_CFG),
+    };
+    const size_t kLmacOffset = 36, kLmacSize = 72, kFifos = 15;   // SHARED_MEM_ALLOC_API_S_VER_4
+    hcmd.resp_pkt_len = sizeof(struct iwx_rx_packet) + kLmacOffset + 3 * kLmacSize + 8;
+    int err = iwx_send_cmd(sc, &hcmd);
+    if (err)
+        return err;
+    if (!hcmd.resp_pkt || iwx_rx_packet_payload_len(hcmd.resp_pkt) < kLmacOffset + 2 * kLmacSize) {
+        iwx_free_resp(sc, &hcmd);
+        return EIO;
+    }
+    const uint8_t *data = hcmd.resp_pkt->data;
+    uint32_t lmacs;
+    memcpy(&lmacs, data + 32, 4);
+    lmacs = le32toh(lmacs);
+    for (unsigned lmac = 0; lmac < 2 && lmac < lmacs; ++lmac) {
+        for (size_t i = 0; i < kFifos; ++i) {
+            uint32_t v;
+            memcpy(&v, data + kLmacOffset + lmac * kLmacSize + 4 + i * 4, 4);
+            itlTxFifoSize[lmac][i] = le32toh(v);
+        }
+    }
+    iwx_free_resp(sc, &hcmd);
+    XYLog("%s: TX FIFO sizes, LMAC %u: BK %u BE %u VI %u VO %u; LMAC 1: BK %u BE %u VI %u VO %u\n", DEVNAME(sc), 0,
+          itlTxFifoSize[0][1], itlTxFifoSize[0][2], itlTxFifoSize[0][3], itlTxFifoSize[0][4],
+          itlTxFifoSize[1][1], itlTxFifoSize[1][2], itlTxFifoSize[1][3], itlTxFifoSize[1][4]);
+    return 0;
+}
+
 static ItlAWDL::MccSample mccSamples[96];
 static unsigned mccSampleCount;
 static ItlAWDL::MccNotice mccNotices[16];
@@ -16247,6 +16288,9 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
     wh = mtod(m, struct ieee80211_frame *);
     type = wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK;
     subtype = wh->i_fc[0] & IEEE80211_FC0_SUBTYPE_MASK;
+    // The router's station: an A-MSDU built by itlStaAmsduTry (the QoS control says so; nothing else sets that bit).
+    const bool staAmsdu = monitorQueue < 0 && type == IEEE80211_FC0_TYPE_DATA && ieee80211_has_qos(wh) &&
+        (ieee80211_get_qos(wh) & IEEE80211_QOS_AMSDU);
 #ifdef AIRPORT_WCL
     const int trafficAC = ieee80211_has_qos(wh) ?
         ieee80211_wcl_ac(ieee80211_get_qos(wh) & IEEE80211_QOS_TID) : EDCA_AC_BE;
@@ -16384,7 +16428,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
     totlen = mbuf_pkthdr_len(m);
     
     offload_assist = itlTxOffloadHeader(hdrlen);
-    if (awdlAmsduFrame) {
+    if (awdlAmsduFrame || staAmsdu) {
         // A-MSDU subheaders provide alignment; Linux omits MAC-header padding.
         offload_assist &= ~IWX_TX_CMD_OFFLD_PAD;
         offload_assist |= IWX_TX_CMD_OFFLD_AMSDU;
@@ -16462,7 +16506,7 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
         DPRINTF(("%s: TB0 crosses 32bit boundary\n", __func__));
     const unsigned commandTbLength = sizeof(struct iwx_cmd_header) +
         cmd_size + hdrlen - IWX_FIRST_TB_SIZE;
-    desc->tbs[1].tb_len = htole16(awdlAmsduFrame ? commandTbLength : _ALIGN(commandTbLength, 4));
+    desc->tbs[1].tb_len = htole16((awdlAmsduFrame || staAmsdu) ? commandTbLength : _ALIGN(commandTbLength, 4));
     paddr = htole64(data->cmd_paddr + IWX_FIRST_TB_SIZE);
     memcpy(&desc->tbs[1].addr, &paddr, sizeof(paddr));
     
@@ -16857,6 +16901,40 @@ static bool itlDirectJoinWanted()
         cached = PE_parse_boot_argn("-itlwmnodirectjoin", &dummy, sizeof(dummy)) ? 0 : 1;
     }
     return cached == 1;
+}
+
+// -itlwmnoamsdu (on by default, as iwlwifi on these devices): packs up to three queued frames for the access point into one A-MSDU, on a block ack
+// agreement the access point accepted A-MSDU in and a TID the firmware enabled A-MSDU on. The firmware only enables it
+// when the TLC command carries the access point's maximum MPDU length, which is sent only with this flag.
+static bool itlAmsduWanted()
+{
+    static int cached = -1;
+    if (cached < 0) {
+        uint32_t dummy = 0;
+        cached = PE_parse_boot_argn("-itlwmnoamsdu", &dummy, sizeof(dummy)) ? 0 : 1;
+    }
+    return cached == 1;
+}
+
+static uint32_t itlStaAmsduSize;   // the firmware's A-MSDU limit for the router's station (TLC update), 0 = none
+static uint32_t itlStaAmsduTids;   // TIDs it enabled A-MSDU on
+static mbuf_t itlAmsduHeld[3];     // frames taken from the send queue and not sent yet, oldest first
+static unsigned itlAmsduHeldCount;
+static void itlHeldFlush();
+
+// The access point's maximum MPDU length, as iwlwifi's max_amsdu_len: VHT 3895/7991/11454, else HT 3839/7935.
+static uint16_t itlStaMaxMpdu(const struct ieee80211_node *ni)
+{
+    if (ni->ni_flags & IEEE80211_NODE_VHT) {
+        switch (ni->ni_vhtcaps & IEEE80211_VHTCAP_MAX_MPDU_MASK) {
+        case IEEE80211_VHTCAP_MAX_MPDU_LENGTH_7991: return 7991;
+        case IEEE80211_VHTCAP_MAX_MPDU_LENGTH_11454: return 11454;
+        default: return 3895;
+        }
+    }
+    if (ni->ni_flags & IEEE80211_NODE_HT)
+        return (ni->ni_htcaps & IEEE80211_HTCAP_AMSDU7935) ? 7935 : 3839;
+    return 0;
 }
 
 void ItlIwx::
@@ -19553,6 +19631,10 @@ iwx_rs_init(struct iwx_softc *sc, struct iwx_node *in, bool update)
         goto send;
     }
     cfg_cmd.sta_id = IWX_STATION_ID;
+    itlStaAmsduSize = 0;
+    itlStaAmsduTids = 0;
+    if (itlAmsduWanted())
+        cfg_cmd.max_mpdu_len = htole16(itlStaMaxMpdu(ni));
     cfg_cmd.max_ch_width = update ? iwx_rs_fw_bw_from_sta_bw(ni->ni_chw) : IWX_RATE_MCS_CHAN_WIDTH_20;
     cfg_cmd.chains = iwx_rs_fw_set_active_chains(iwx_fw_valid_tx_ant(sc));
     cfg_cmd.flags = iwx_rs_fw_get_config_flags(sc);
@@ -19741,6 +19823,15 @@ iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
                 ++awdlAmsduTxTlcUnmatched;
         }
         return;
+    }
+    if (notif->sta_id == IWX_STATION_ID && itlAmsduWanted() && (le32toh(notif->flags) & IWX_TLC_NOTIF_FLAG_AMSDU)) {
+        itlStaAmsduTids = le32toh(notif->amsdu_enabled) & 0xffU;
+        itlStaAmsduSize = itlStaAmsduTids ? le32toh(notif->amsdu_size) : 0;
+        if (itlStaAmsduSize < 2000) {   // as iwlwifi: a smaller limit is not worth it, and counts as off
+            itlStaAmsduSize = 0;
+            itlStaAmsduTids = 0;
+        }
+        XYLog("%s A-MSDU size %u TIDs 0x%x\n", __FUNCTION__, itlStaAmsduSize, itlStaAmsduTids);
     }
     if (notif->sta_id != IWX_STATION_ID ||
         (le32toh(notif->flags) & IWX_TLC_NOTIF_FLAG_RATE) == 0)
@@ -24877,6 +24968,7 @@ iwx_init_hw(struct iwx_softc *sc)
     // The transmit power limits the laptop's BIOS sets (SAR), as Linux sends them after the country. A failure is not
     // worth Wi-Fi: the firmware stays at its default limits.
     (void)iwx_send_sar_cmd(sc);
+    (void)iwx_get_shared_mem(sc);
     
     err = iwx_config_umac_scan(sc);
     if (err) {
@@ -24982,6 +25074,9 @@ iwx_init(struct _ifnet *ifp)
     
     ifq_clr_oactive(&ifp->if_snd);
     ifq_flush(&ifp->if_snd);
+    itlHeldFlush();
+    itlStaAmsduSize = 0;
+    itlStaAmsduTids = 0;
     ifp->if_flags |= IFF_RUNNING;
     
     if (ic->ic_opmode == IEEE80211_M_MONITOR) {
@@ -25052,6 +25147,146 @@ iwx_init(struct _ifnet *ifp)
     return 0;
 }
 
+// A-MSDU (-itlwmnoamsdu turns it off): `m` is the first frame, already encapsulated for the router's station. Takes up to two more frames from
+// the send queue and returns them as one A-MSDU in a new frame, or returns `m` unchanged. Nothing waits: only frames
+// already queued are taken. A frame that doesn't fit stays in the held list for the next round, so order is kept.
+static mbuf_t itlHeldPop(struct _ifnet *ifp)
+{
+    if (itlAmsduHeldCount) {
+        mbuf_t m = itlAmsduHeld[0];
+        for (unsigned i = 1; i < itlAmsduHeldCount; ++i)
+            itlAmsduHeld[i - 1] = itlAmsduHeld[i];
+        itlAmsduHeld[--itlAmsduHeldCount] = NULL;
+        return m;
+    }
+    return ifq_dequeue(&ifp->if_snd);
+}
+
+static void itlHeldFlush()
+{
+    for (unsigned i = 0; i < itlAmsduHeldCount; ++i) {
+        mbuf_freem(itlAmsduHeld[i]);
+        itlAmsduHeld[i] = NULL;
+    }
+    itlAmsduHeldCount = 0;
+}
+
+static mbuf_t itlStaAmsduTry(struct iwx_softc *sc, struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    const size_t hdrlen = sizeof(struct ieee80211_qosframe);
+    if (!itlAmsduWanted() || !itlStaAmsduSize || ic->ic_opmode != IEEE80211_M_STA || ic->ic_state != IEEE80211_S_RUN ||
+        ni != ic->ic_bss || itlAmsduHeldCount || mbuf_len(m) < hdrlen || mbuf_pkthdr_len(m) <= hdrlen + 8)
+        return m;
+    if (ifq_empty(&ifp->if_snd))
+        return m;
+    struct ieee80211_qosframe *wh = mtod(m, struct ieee80211_qosframe *);
+    if (wh->i_fc[0] != (IEEE80211_FC0_VERSION_0 | IEEE80211_FC0_TYPE_DATA | IEEE80211_FC0_SUBTYPE_QOS) ||
+        (wh->i_fc[1] & ~IEEE80211_FC1_PROTECTED) != IEEE80211_FC1_DIR_TODS || IEEE80211_IS_MULTICAST(wh->i_addr3))
+        return m;
+    const uint16_t qos = le16toh(*(uint16_t *)wh->i_qos);
+    const uint8_t tid = qos & IEEE80211_QOS_TID;
+    struct ieee80211_tx_ba *ba = &ni->ni_tx_ba[tid];
+    if ((qos & IEEE80211_QOS_AMSDU) || ba->ba_state != IEEE80211_BA_AGREED || !ba->ba_amsdu ||
+        !(itlStaAmsduTids & (1U << tid)) || sc->sc_tid_data[tid].qid == 0 ||
+        sc->sc_tid_data[tid].qid == IWX_INVALID_QUEUE)
+        return m;
+    // As iwlwifi: the firmware's size; and without VHT at most 4095 inside an A-MPDU (802.11 spec, as iwlwifi).
+    size_t limit = MIN(itlStaAmsduSize, 7935U);
+    if (!(ni->ni_flags & IEEE80211_NODE_VHT))
+        limit = MIN(limit, (size_t)4095);
+    {
+        // As iwl_mvm_max_amsdu_size: no longer than the TX FIFO of the TID's access category less 256 (a HE station
+        // uses the trigger-based FIFOs, 4 on). The LMAC is the second one unless the 2.4 GHz band on a dual-band-capable
+        // firmware; a FIFO size that is not known (0) sets no limit.
+        static const uint8_t tidFifo[8] = {2, 1, 1, 2, 3, 3, 4, 4};   // GEN2 EDCA FIFOs: BK 1, BE 2, VI 3, VO 4
+        const unsigned fifo = tidFifo[tid & 7] + ((ni->ni_flags & IEEE80211_NODE_HE) ? 4 : 0);
+        const bool lmac24 = isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_CDB_SUPPORT) && ni->ni_chan &&
+            IEEE80211_IS_CHAN_2GHZ(ni->ni_chan);
+        const uint32_t fifoSize = itlTxFifoSize[lmac24 ? 0 : 1][fifo];
+        if (fifoSize > 256)
+            limit = MIN(limit, (size_t)(fifoSize - 256));
+    }
+    const size_t body1 = mbuf_pkthdr_len(m) - hdrlen;   // LLC/SNAP and the payload
+    // As iwlwifi (it does not aggregate IPv6 in A-MSDU): only IPv4, the first frame too.
+    uint8_t llc[8];
+    mbuf_copydata(m, hdrlen, sizeof(llc), llc);
+    if (llc[6] != 0x08 || llc[7] != 0x00)
+        return m;
+    size_t used = 14 + body1;
+    if (used >= limit)
+        return m;
+    mbuf_t extra[2] = {NULL, NULL};
+    unsigned count = 0;
+    while (count < 2) {
+        mbuf_t m2 = ifq_dequeue(&ifp->if_snd);
+        if (!m2)
+            break;
+        if (mbuf_len(m2) < sizeof(struct ether_header) && mbuf_pullup(&m2, sizeof(struct ether_header)) != 0) {
+            ifp->netStat->outputErrors++;
+            break;
+        }
+        const struct ether_header *eh = mtod(m2, const struct ether_header *);
+        const size_t plen = mbuf_pkthdr_len(m2) > sizeof(*eh) ? mbuf_pkthdr_len(m2) - sizeof(*eh) : 0;
+        const size_t need = ((used + 3) & ~(size_t)3) + 14 + 8 + plen;
+        if (!plen || eh->ether_type != htons(ETHERTYPE_IP) || IEEE80211_IS_MULTICAST(eh->ether_dhost) ||
+            need > limit || ieee80211_classify(ic, m2) != tid) {
+            itlAmsduHeld[itlAmsduHeldCount++] = m2;   // goes next, by itself or as the start of the next A-MSDU
+            break;
+        }
+        extra[count++] = m2;
+        used = need;
+    }
+    if (!count)
+        return m;
+    mbuf_t out = NULL;
+    unsigned int chunks = 1;
+    if (mbuf_allocpacket(MBUF_DONTWAIT, hdrlen + used, &chunks, &out) || !out || mbuf_next(out)) {
+        if (out)
+            mbuf_freem(out);
+        // Out of buffers: each frame goes as it would have, in order (this one now, the others next).
+        for (unsigned i = itlAmsduHeldCount; i > 0; --i)
+            itlAmsduHeld[i - 1 + count] = itlAmsduHeld[i - 1];
+        for (unsigned i = 0; i < count; ++i)
+            itlAmsduHeld[i] = extra[i];
+        itlAmsduHeldCount += count;
+        return m;
+    }
+    uint8_t *dst = static_cast<uint8_t *>(mbuf_data(out));
+    mbuf_copydata(m, 0, hdrlen, dst);
+    reinterpret_cast<struct ieee80211_qosframe *>(dst)->i_qos[0] |= (IEEE80211_QOS_AMSDU & 0xff);
+    uint8_t *p = dst + hdrlen;
+    memcpy(p, wh->i_addr3, 6);
+    memcpy(p + 6, wh->i_addr2, 6);
+    p[12] = body1 >> 8;
+    p[13] = body1 & 0xff;
+    mbuf_copydata(m, hdrlen, body1, p + 14);
+    p += 14 + body1;
+    for (unsigned i = 0; i < count; ++i) {
+        while ((size_t)(p - dst - hdrlen) & 3)
+            *p++ = 0;
+        const struct ether_header *eh = mtod(extra[i], const struct ether_header *);
+        const size_t plen = mbuf_pkthdr_len(extra[i]) - sizeof(*eh);
+        memcpy(p, eh->ether_dhost, 6);
+        memcpy(p + 6, eh->ether_shost, 6);
+        p[12] = (8 + plen) >> 8;
+        p[13] = (8 + plen) & 0xff;
+        p[14] = p[15] = 0xaa;
+        p[16] = 0x03;
+        p[17] = p[18] = p[19] = 0;
+        memcpy(p + 20, &eh->ether_type, 2);
+        mbuf_copydata(extra[i], sizeof(*eh), plen, p + 22);
+        p += 22 + plen;
+    }
+    mbuf_setlen(out, hdrlen + used);
+    mbuf_pkthdr_setlen(out, hdrlen + used);
+    mbuf_freem(m);
+    for (unsigned i = 0; i < count; ++i)
+        mbuf_freem(extra[i]);
+    ifp->netStat->outputPackets += count;
+    return out;
+}
+
 IOReturn ItlIwx::
 _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3)
 {
@@ -25096,7 +25331,7 @@ _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3
             (ic->ic_xflags & IEEE80211_F_TX_MGMT_ONLY))
             break;
         
-        m = ifq_dequeue(&ifp->if_snd);
+        m = itlHeldPop(ifp);
         if (!m)
             break;
         if (mbuf_len(m) < sizeof (*eh) &&
@@ -25112,6 +25347,7 @@ _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3
             ifp->netStat->outputErrors++;
             continue;
         }
+        m = itlStaAmsduTry(sc, ifp, m, ni);
         
     sendit:
 #if NBPFILTER > 0
@@ -25245,6 +25481,9 @@ iwx_stop(struct _ifnet *ifp)
 
     ifq_clr_oactive(&ifp->if_snd);
     ifq_flush(&ifp->if_snd);
+    itlHeldFlush();
+    itlStaAmsduSize = 0;
+    itlStaAmsduTids = 0;
     
     if (in != NULL) {
         in->in_phyctxt = NULL;
