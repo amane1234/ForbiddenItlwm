@@ -761,15 +761,16 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
     // -btleadvirklist wraps every read, since one submitted before an IRK command can carry its answer, but only
     // looks at the event while one of its commands waits (BTLEAdv::irkWantsEvents, #62). Otherwise, unless the
     // LE Data Length fix asked for this read, it passes through untouched: no prepare(), no copy, no lock held longer.
-    bool look = delayed->lengthWrapped;
+    bool look = delayed->lengthWrapped || (patchScanning && status == kIOReturnSuccess);
     if (!look && patchIrkList && status == kIOReturnSuccess && lengthLock) {
         IOSimpleLockLock(lengthLock);
         look = BTLEAdv::irkWantsEvents(irkQueue);
         IOSimpleLockUnlock(lengthLock);
     }
     if (!look) {
-        const IOUSBHostCompletion original = delayed->original;
-        IOFree(delayed, sizeof(*delayed));
+        IOSimpleLockLock(lengthLock);
+        delayed->inUse = false;
+        IOSimpleLockUnlock(lengthLock);
         if (original.action)
             original.action(original.owner, parameter, status, bytesTransferred);
         return;
