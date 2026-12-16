@@ -7413,7 +7413,7 @@ constexpr uint32_t kAwdlCoexTxSetupTries = 3;
 static bool awdlCoexTxStaAdded, awdlCoexInFlight, awdlCoexSending, awdlCoexAddrKnown;
 static inline bool awdlCoexLlwTrafficActive(uint64_t nowUS)
 {
-    const uint64_t until = awdlCoexLlwUntilUS;
+    const uint64_t until = __atomic_load_n(&awdlCoexLlwUntilUS, __ATOMIC_RELAXED);
     return until && nowUS < until;
 }
 void itlAWDLTouchLlwTraffic()
@@ -7421,8 +7421,8 @@ void itlAWDLTouchLlwTraffic()
     if (!awdlCoexRtGate && !awdlCoexRtNoCh6)
         return;
     const uint64_t want = awdlUptimeUS() + kAwdlLlwLeaseUS;
-    if (want > awdlCoexLlwUntilUS)
-        awdlCoexLlwUntilUS = want;
+    if (want > __atomic_load_n(&awdlCoexLlwUntilUS, __ATOMIC_RELAXED))
+        __atomic_store_n(&awdlCoexLlwUntilUS, want, __ATOMIC_RELAXED);
 }
 // The pending sync frame carries macOS's unicast MI (the only sync frame addressed to one peer). Its firmware TX
 // status goes back to IO80211 as data-path event 0x45 (AirportItlwmV2.cpp, itlAWDLUmiTxResult): acked only when
@@ -8362,7 +8362,7 @@ static uint64_t awdlKeepaliveLastPresentUS;
 static uint32_t awdlSync149Sent, awdlSync149Present, awdlKeepaliveSends;
 // The firmware's rate-control choices for AWDL peer stations (TLC update notifications), for the timeline and
 // ITLAWDLPeerTlc: which width and rate the card picked for the peer, and how often it changed its mind.
-static uint32_t awdlTlcUpdates, awdlTlcTo80, awdlTlcFrom80, awdlTlcLastRate, awdlTlcSlot0Rate;
+static uint32_t awdlTlcUpdates, awdlTlcPublished, awdlTlcTo80, awdlTlcFrom80, awdlTlcLastRate, awdlTlcSlot0Rate;
 static uint8_t awdlTlcLastSta = 0xff;
 static uint32_t awdlTlcWidthMHz(uint32_t rate)
 {
@@ -8459,6 +8459,21 @@ static void awdlTimelineSample(struct iwx_softc *sc)
         snprintf(key, sizeof(key), "ITLAWDLTimelineStall%uAt", slot + 1);
         root->setProperty(key, c.stalledAt, 32);
         root->setProperty("ITLAWDLTimelineStalls", awdlTimeline.stalls, 32);
+    }
+    if (awdlSchedKeepalive && uint32_t(now / 1000000ULL) % 2 == 0) {
+        char ka[160];
+        snprintf(ka, sizeof(ka), "on; sync frames on our channel %u, with the peer there by its schedule %u, keepalives %u; "
+                 "last with the peer there %llu ms ago", awdlSync149Sent, awdlSync149Present, awdlKeepaliveSends,
+                 awdlKeepaliveLastPresentUS ? (unsigned long long)((now - awdlKeepaliveLastPresentUS) / 1000) : 0ULL);
+        root->setProperty("ITLAWDLSchedKeepalive", ka);
+    }
+    if (awdlTlcUpdates != awdlTlcPublished) {
+        awdlTlcPublished = awdlTlcUpdates;
+        const uint32_t rate = awdlTlcLastRate;
+        char t[160];
+        snprintf(t, sizeof(t), "updates %u, to 80 MHz %u, from 80 MHz %u; last station %u width %u rate %u (0x%x)",
+                 awdlTlcUpdates, awdlTlcTo80, awdlTlcFrom80, awdlTlcLastSta, awdlTlcWidthMHz(rate), awdlTlcRateCode(rate), rate);
+        root->setProperty("ITLAWDLPeerTlc", t);
     }
     if (awdlTimeline.filled && awdlTimeline.newest(0).second % 2 == 0) {
         const unsigned n = awdlTimeline.filled < kAwdlTimelineLive ? awdlTimeline.filled : kAwdlTimelineLive;
@@ -10465,7 +10480,8 @@ awdlCoexTxTask(void *arg)
             awdlCoexPeerSchedule.inPresentAwStart(taskNowUS, kAwdlAwSyncWindowUS, true);
         const bool inTxWindow = awdlSchedFollowTxWindow(taskNowUS);
         if (!syncHold && awdlCoexTxStaAdded && !awdlCoexInFlight && !awdlCoexTxHalted && !awdlStopping && awdlCoexAdded &&
-            taskNowUS >= awdlCoexTxPauseUntilUS && (syncDue || keepaliveDue) && (keepaliveDue || inTxWindow)) {
+            taskNowUS >= awdlCoexTxPauseUntilUS && (syncDue || keepaliveDue) &&
+            (keepaliveDue || inTxWindow)) {
             awdlCoexLastSyncUS = taskNowUS;
             ++awdlSync149Sent;
             if (keepaliveDue)
@@ -10474,7 +10490,6 @@ awdlCoexTxTask(void *arg)
                 ++awdlSync149Present;
                 awdlKeepaliveLastPresentUS = taskNowUS;
             }
-            // upstream e3656687: not for out-of-session keepalives
             if (awdlSchedSyncTxGated() && inTxWindow)
                 ++awdlSchedSyncTxInSession;
             if (awTimed)
@@ -11171,6 +11186,8 @@ awdlCoexBaRemovePeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer)
         return 0;
     const int gen = sc->sc_generation;
     awdlPeer.added = false;
+    if (&awdlPeer == &awdlPeers[0])
+        awdlTlcSlot0Rate = 0;
     awdlPeer.accepted = false;
     awdlPeer.queueAllocPending = false;
     awdlPeer.pause.paused = false;
@@ -20763,10 +20780,6 @@ iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
         awdlTlcLastSta = uint8_t(notif->sta_id);
         if (awdlPeers[0].added && awdlPeers[0].station == notif->sta_id)
             awdlTlcSlot0Rate = rate;
-        char t[160];
-        snprintf(t, sizeof(t), "updates %u, to 80 MHz %u, from 80 MHz %u; last station %u width %u rate %u (0x%x)",
-                 awdlTlcUpdates, awdlTlcTo80, awdlTlcFrom80, awdlTlcLastSta, awdlTlcWidthMHz(rate), awdlTlcRateCode(rate), rate);
-        IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLPeerTlc", t);
     }
     // -itlawdlamsdutx: an AWDL peer station's A-MSDU limits, kept per slot. The AMSDU bit is handled apart from the
     // RATE bit (an update may carry either); the station's rate itself stays the firmware's business, as before.
