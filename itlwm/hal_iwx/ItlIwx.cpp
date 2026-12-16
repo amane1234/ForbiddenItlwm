@@ -22518,7 +22518,7 @@ static RtgStep awdlCoexRtgDecide(struct iwx_softc *sc, uint64_t now, bool *safet
         }
         return !want && gapOk ? RtgStep::Unshare : RtgStep::Hold;
     }
-    return want && gapOk ? RtgStep::Share : RtgStep::Normal;
+    return !why && want && gapOk ? RtgStep::Share : RtgStep::Normal;
 }
 
 // RTG share: move the listener (and the scheduler's handle) into the station's binding (share), or back to its own
@@ -22547,6 +22547,7 @@ awdlCoexRtgTransition(struct iwx_softc *sc, bool share, bool safety, int want, u
         awdlCoexBrokenGeneration = gen;
         awdlCoexTxHalted = true;
         awdlCoexMovePending = false;
+        awdlCoexRtgHold.reset();
         return false;
     };
     auto refused = [&](const char *state) {
@@ -22554,6 +22555,7 @@ awdlCoexRtgTransition(struct iwx_softc *sc, bool share, bool safety, int want, u
         awdlCoexRtgLast = state;
         awdlCoexRtgFailedGen = gen;
         awdlCoexMovePending = false;
+        awdlCoexRtgHold.reset();
         return false;
     };
     auto stillOurs = [&]() {
@@ -22710,6 +22712,10 @@ awdlCoexRetarget(struct iwx_softc *sc)
     }
     if (rtgStep == RtgStep::Share) {
         struct iwx_node *stationNode = (struct iwx_node *)ic->ic_bss;
+        if (!stationNode || !stationNode->in_phyctxt || !stationNode->in_phyctxt->channel) {
+            awdlCoexMovePending = false;
+            return;
+        }
         want = ieee80211_chan2ieee(ic, stationNode->in_phyctxt->channel);
         width = awdlCoexRtgWidth(ic, unsigned(want)) == 80 ? IWX_PHY_VHT_CHANNEL_MODE80 : IWX_PHY_VHT_CHANNEL_MODE20;
     } else if (rtgStep == RtgStep::Unshare && !want && awdlCoexRtgReturnChan) {
