@@ -541,6 +541,7 @@ public:
     int    iwx_send_bt_init_conf(struct iwx_softc *);
     int    iwx_send_soc_conf(struct iwx_softc *);
     int    iwx_send_update_mcc_cmd(struct iwx_softc *, const char *);
+    int    iwx_send_sar_cmd(struct iwx_softc *);
     int    iwx_mcc_request(struct iwx_softc *, uint16_t, uint8_t, ItlAWDL::MccSample *, bool);
     bool    awdlCountryAnswer(struct iwx_softc *);
     void    awdlBaHandle(struct iwx_softc *);

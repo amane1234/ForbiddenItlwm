@@ -3669,6 +3669,60 @@ static void itlMccProbeReadBios(IOPCIDevice *pci)
     if (domain && country && domain->unsigned32BitValue() == 7 && country->unsigned32BitValue() <= 0xffff)
         itlMccSetBiosCountry(uint16_t(country->unsigned32BitValue()));
 }
+
+// The BIOS's SAR table, as Linux reads it (iwl_acpi_get_wrds_table): WRDS is (revision, (domain 7, flags, table...)),
+// the table four revisions long (2 chains x 5 sub-bands, 2 x 11, 4 x 11, 4 x 12), one byte per value, in 1/8 dBm.
+// Only the first two chains' first five sub-bands go to the firmware, as Linux's version 5 command takes them.
+extern void itlSarSetBios(const uint8_t sub[2][5]);
+static void itlSarReadBios(IOPCIDevice *pci)
+{
+    int dummy;
+    if (PE_parse_boot_argn("-itlwmnosar", &dummy, sizeof(dummy)))
+        return;
+    auto *acpi = OSDynamicCast(IOACPIPlatformDevice, pci->getProperty("acpi-device"));
+    if (!acpi)
+        return;
+    OSObject *value = nullptr;
+    if (acpi->evaluateObject("WRDS", &value) != kIOReturnSuccess || !value)
+        return;
+    auto *data = OSDynamicCast(OSArray, value);
+    auto *revision = data && data->getCount() >= 2 ? OSDynamicCast(OSNumber, data->getObject(0)) : nullptr;
+    if (revision) {
+        static const struct { unsigned count, chains, bands, rev; } layouts[] = {
+            {50, 4, 12, 3}, {46, 4, 11, 2}, {24, 2, 11, 1}, {12, 2, 5, 0}};
+        for (const auto &layout : layouts) {
+            OSArray *wifi = nullptr;
+            for (unsigned i = 1; i < data->getCount() && !wifi; i++) {
+                auto *entry = OSDynamicCast(OSArray, data->getObject(i));
+                auto *domain = entry && entry->getCount() == layout.count ? OSDynamicCast(OSNumber, entry->getObject(0)) : nullptr;
+                if (domain && domain->unsigned64BitValue() == 7)
+                    wifi = entry;
+            }
+            if (!wifi)
+                continue;
+            // The first package of the right size decides; a revision that doesn't match it is not read at all.
+            auto *flags = OSDynamicCast(OSNumber, wifi->getObject(1));
+            if (revision->unsigned64BitValue() == layout.rev && flags && (flags->unsigned64BitValue() & 1)) {
+                uint8_t sub[2][5] = {};
+                bool ok = true;
+                for (unsigned chain = 0; chain < layout.chains && ok; chain++)
+                    for (unsigned band = 0; band < layout.bands && ok; band++) {
+                        auto *number = OSDynamicCast(OSNumber, wifi->getObject(2 + chain * layout.bands + band));
+                        if (!number || number->unsigned64BitValue() > 255) {
+                            ok = false;
+                            break;
+                        }
+                        if (chain < 2 && band < 5)
+                            sub[chain][band] = uint8_t(number->unsigned64BitValue());
+                    }
+                if (ok)
+                    itlSarSetBios(sub);
+            }
+            break;
+        }
+    }
+    value->release();
+}
 #endif
 
 // #14: when start fails, the controller node goes away and the driver's messages (kprintf only) are
@@ -3810,6 +3864,7 @@ bool AirportItlwm::startDriver(IOService *provider)
 
 #ifdef AIRPORT_WCL
     itlMccProbeReadBios(pciNub);
+    itlSarReadBios(pciNub);
     // Wi-Fi 6 is on unless itlwm_he=0 is set.
     int he_enabled = 1;
     if (!PE_parse_boot_argn("itlwm_he", &he_enabled, sizeof(he_enabled)))

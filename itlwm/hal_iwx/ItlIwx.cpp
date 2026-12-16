@@ -181,6 +181,20 @@ static bool itlSpWaitWanted()
 }
 static bool itlSpStarted;
 static int itlSpIdent;
+
+// The channel the last association was on, kept over firmware restarts (a wake from sleep). A foreground scan lists it
+// first, so the access point is heard within the first moments of the scan; the rest follows. -itlwmnolastchan lists
+// the channels in order as before.
+static uint8_t itlLastJoinChannel;
+static bool itlLastChanWanted()
+{
+    static int cached = -1;
+    if (cached < 0) {
+        uint32_t dummy = 0;
+        cached = PE_parse_boot_argn("-itlwmnolastchan", &dummy, sizeof(dummy)) ? 0 : 1;
+    }
+    return cached == 1;
+}
 // What macOS asked for with the power save level (setPOWERSAVE): true until it says "disabled".
 static bool itlPsmAllowed = true;
 #include <WCLScanDiag.hpp>
@@ -8748,6 +8762,64 @@ static uint16_t mccEchoCountry;
 static uint8_t mccEchoSource;
 // Set before attach, from the card's ACPI WRDD method. The laptop maker's value.
 void itlMccSetBiosCountry(uint16_t country) { mccBiosCountry = country; }
+
+// The BIOS's SAR table (ACPI WRDS, read by the controller): per chain and sub-band, in 1/8 dBm, the most this card may
+// transmit. Set only when the table is there, valid and switched on by the BIOS.
+static bool itlSarValid;
+static uint8_t itlSarSub[2][5];
+void itlSarSetBios(const uint8_t sub[2][5])
+{
+    memcpy(itlSarSub, sub, sizeof(itlSarSub));
+    itlSarValid = true;
+}
+
+// TX_REDUCED_POWER_API_S_VER_5 with its common part and per-band part, as Linux's struct iwl_dev_tx_power_cmd_v3_v8.
+struct iwx_sar_cmd_v5 {
+    uint32_t set_mode;
+    uint32_t link_id;
+    uint16_t pwr_restriction;
+    uint16_t per_band[3];
+    uint16_t per_chain[2][5];
+    uint8_t enable_ack_reduction;
+    uint8_t per_chain_restriction_changed;
+    uint8_t reserved[2];
+    uint32_t timer_period;
+} __packed;
+#define IWX_TX_POWER_MODE_SET_CHAINS 2
+#define IWX_UCODE_TLV_API_REDUCE_TX_POWER_BIT 45
+
+int ItlIwx::
+iwx_send_sar_cmd(struct iwx_softc *sc)
+{
+    if (!itlSarValid)
+        return 0;
+    static int off = -1;
+    if (off < 0) {
+        uint32_t dummy = 0;
+        off = PE_parse_boot_argn("-itlwmnosar", &dummy, sizeof(dummy)) ? 1 : 0;
+    }
+    if (off)
+        return 0;
+    // Only the layout every firmware shipped here uses (version 5); a firmware that names another version is left alone.
+    if (iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_REDUCE_TX_POWER_CMD) != IWX_FW_CMD_VER_UNKNOWN ||
+        !isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_REDUCE_TX_POWER_BIT)) {
+        XYLog("%s: the BIOS has transmit power limits but this firmware's command is not the one known: not sent\n", DEVNAME(sc));
+        return 0;
+    }
+    struct iwx_sar_cmd_v5 cmd = {};
+    cmd.set_mode = htole32(IWX_TX_POWER_MODE_SET_CHAINS);
+    for (int chain = 0; chain < 2; chain++)
+        for (int band = 0; band < 5; band++)
+            cmd.per_chain[chain][band] = htole16(itlSarSub[chain][band]);
+    const int err = iwx_send_cmd_pdu(sc, IWX_REDUCE_TX_POWER_CMD, 0, sizeof(cmd), &cmd);
+    if (err)
+        XYLog("%s: could not send the BIOS transmit power limits (error %d)\n", DEVNAME(sc), err);
+    else
+        XYLog("%s: BIOS transmit power limits sent (1/8 dBm, chain A %u %u %u %u %u, chain B %u %u %u %u %u)\n", DEVNAME(sc),
+              itlSarSub[0][0], itlSarSub[0][1], itlSarSub[0][2], itlSarSub[0][3], itlSarSub[0][4],
+              itlSarSub[1][0], itlSarSub[1][1], itlSarSub[1][2], itlSarSub[1][3], itlSarSub[1][4]);
+    return err;
+}
 static ItlAWDL::MccSample mccSamples[96];
 static unsigned mccSampleCount;
 static ItlAWDL::MccNotice mccNotices[16];
@@ -17260,15 +17332,20 @@ iwx_umac_scan_fill_channels(struct iwx_softc *sc,
 {
     struct ieee80211com *ic = &sc->sc_ic;
     struct ieee80211_channel *c;
-    uint8_t nchan;
+    uint8_t nchan = 0;
+    // The last channel of an association first (not for a background scan, which only checks for a better access point).
+    const uint8_t firstChannel = (!bgscan && itlLastChanWanted()) ? itlLastJoinChannel : 0;
     
-    for (nchan = 0, c = &ic->ic_channels[1];
+    for (int pass = 0; pass < (firstChannel ? 2 : 1); pass++)
+    for (c = &ic->ic_channels[1];
          c <= &ic->ic_channels[IEEE80211_CHAN_MAX] &&
          nchan < sc->sc_capa_n_scan_channels;
          c++) {
         uint8_t channel_num;
         
         if (c->ic_flags == 0)
+            continue;
+        if (firstChannel && (pass == 0) != (ieee80211_chan2ieee(ic, c) == firstChannel))
             continue;
 #ifdef AIRPORT_WCL
         if (!AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels,
@@ -20027,6 +20104,9 @@ iwx_run(struct iwx_softc *sc)
     int chains = iwx_mimo_enabled(sc) ? 2 : 1;
     
     splassert(IPL_NET);
+    
+    if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_bss && ic->ic_bss->ni_chan)
+        itlLastJoinChannel = (uint8_t)ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan);
     
     if (ic->ic_opmode == IEEE80211_M_MONITOR) {
         /* Add a MAC context and a sniffing STA. */
@@ -24793,6 +24873,10 @@ iwx_init_hw(struct iwx_softc *sc)
         if (mccProbe && !timeout_pending(&mccProbeTimer))
             timeout_add_sec(&mccProbeTimer, 5);
     }
+    
+    // The transmit power limits the laptop's BIOS sets (SAR), as Linux sends them after the country. A failure is not
+    // worth Wi-Fi: the firmware stays at its default limits.
+    (void)iwx_send_sar_cmd(sc);
     
     err = iwx_config_umac_scan(sc);
     if (err) {
