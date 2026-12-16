@@ -32,11 +32,18 @@ take_body = extract("bool ItlAWDLInterface::takeUnicastMI(")
 umi_kick_body = extract("void itlAWDLUmiStatusKick()\n{")
 peer_kick_body = extract("void itlAWDLPeerCacheKick()\n{")
 
-# Verify releaseAll clears both timers under itlUmiTxLock before cancel/remove/release.
+# Verify releaseAll stops watchdogTimer BEFORE clearing itlUmiStatusTimer / itlPeerCacheTimer under itlUmiTxLock.
 release_all = extract("void AirportItlwm::releaseAll()\n{")
 assert "IOSimpleLockLock(lock);" in release_all
 assert "itlUmiStatusTimer = nullptr;" in release_all
 assert "itlPeerCacheTimer = nullptr;" in release_all
+assert release_all.index("watchdogTimer->cancelTimeout()") < release_all.index("itlUmiStatusTimer = nullptr;")
+assert release_all.index("watchdogTimer->cancelTimeout()") < release_all.index("itlPeerCacheTimer = nullptr;")
+# Verify watchdogAction publishes both timers under itlUmiTxLock.
+watchdog_action = extract("void AirportItlwm::watchdogAction(")
+assert watchdog_action.count("IOSimpleLockLock(lock);") >= 2
+assert "itlUmiStatusTimer = timer;" in watchdog_action
+assert "itlPeerCacheTimer = timer;" in watchdog_action
 
 # Verify itlAWDLUmiPending is written strictly inside configurationLock in both storeUnicastMI and takeUnicastMI.
 assert store_body.index("IOLockLock(configurationLock)") < store_body.index("itlAWDLUmiPending") < store_body.index("IOLockUnlock(configurationLock)")

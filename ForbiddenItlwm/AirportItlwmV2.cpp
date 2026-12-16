@@ -652,8 +652,16 @@ IOReturn ItlAWDLInterface::setMacAddress(ether_addr &address)
     IOLockLock(lock);
     memcpy(localFrameAddress, &address, sizeof(localFrameAddress));
     IOLockUnlock(lock);
-    if (companionLLW)
+    if (queueWorkLoop) {
+        queueWorkLoop->runAction([](OSObject *owner, void *arg, void*, void*, void*) -> IOReturn {
+            auto *self = static_cast<ItlAWDLInterface *>(owner);
+            if (self->companionLLW)
+                self->companionLLW->updateMacAddress(*static_cast<const ether_addr *>(arg));
+            return kIOReturnSuccess;
+        }, this, &address);
+    } else if (companionLLW) {
         companionLLW->updateMacAddress(address);
+    }
     setProperty("ItlwmAWDLAddressSetCalls", ++addressSetCalls, 32);
     return kIOReturnSuccess;
 }
@@ -2282,6 +2290,7 @@ void ItlLLWInterface::releaseNetworkResources()
     if (queueWorkLoop)
         queueWorkLoop->runAction([](OSObject *owner, void*, void*, void*, void*) -> IOReturn {
             auto *self = static_cast<ItlLLWInterface *>(owner);
+            self->nativeStarted = false;
             self->dataTransmitEnabled = false;
             if (self->addedQueues > 0 && self->packetQueues[0])
                 self->packetQueues[0]->disable();
@@ -2289,6 +2298,7 @@ void ItlLLWInterface::releaseNetworkResources()
             return kIOReturnSuccess;
         }, this);
     else {
+        nativeStarted = false;
         dataTransmitEnabled = false;
         if (addedQueues > 0 && packetQueues[0])
             packetQueues[0]->disable();
@@ -2516,8 +2526,17 @@ IOReturn ItlAWDLInterface::setCOMPANION_SKYWALK_IF_CREATE(apple80211_companion_s
         return err;
     }
     writeBsdName(llw);
-    companionLLW = llw;
-    __atomic_store_n(&itlAWDLLlwActive, 1U, __ATOMIC_SEQ_CST);
+    if (queueWorkLoop) {
+        queueWorkLoop->runAction([](OSObject *owner, void *arg, void*, void*, void*) -> IOReturn {
+            auto *self = static_cast<ItlAWDLInterface *>(owner);
+            self->companionLLW = static_cast<ItlLLWInterface *>(arg);
+            __atomic_store_n(&itlAWDLLlwActive, 1U, __ATOMIC_SEQ_CST);
+            return kIOReturnSuccess;
+        }, this, llw);
+    } else {
+        companionLLW = llw;
+        __atomic_store_n(&itlAWDLLlwActive, 1U, __ATOMIC_SEQ_CST);
+    }
     setProperty("ItlwmLLWActive", true);
     return kIOReturnSuccess;
 }
@@ -3060,6 +3079,15 @@ void AirportItlwm::releaseAll()
     // First, while the command gate the power calls use still exists.
     unregistPM();
     // The watchdog uses the HAL and the gate, both released below.
+    // Stop the watchdog first so watchdogAction cannot recreate itlUmiStatusTimer or itlPeerCacheTimer
+    // while they are being torn down below.
+    if (watchdogTimer) {
+        watchdogTimer->cancelTimeout();
+        if (fWatchdogWorkLoop)
+            fWatchdogWorkLoop->removeEventSource(watchdogTimer);
+        watchdogTimer->release();
+        watchdogTimer = NULL;
+    }
     if (itlAwStartTimer) {
         itlAwStartTimer->cancelTimeout();
         if (fWatchdogWorkLoop)
@@ -3097,13 +3125,6 @@ void AirportItlwm::releaseAll()
         }
     }
 #endif
-    if (watchdogTimer) {
-        watchdogTimer->cancelTimeout();
-        if (fWatchdogWorkLoop)
-            fWatchdogWorkLoop->removeEventSource(watchdogTimer);
-        watchdogTimer->release();
-        watchdogTimer = NULL;
-    }
     OSSafeReleaseNULL(fWatchdogWorkLoop);
     teardownAWDLInterface();
 #ifdef AIRPORT_WCL
@@ -3466,17 +3487,31 @@ void AirportItlwm::watchdogAction(IOTimerEventSource *timer)
         itlUmiTxLock = IOSimpleLockAlloc();
     if (!itlUmiStatusTimer && fWatchdogWorkLoop) {   // created once, from the watchdog
         IOTimerEventSource *timer = IOTimerEventSource::timerEventSource(this, itlUmiStatusFire);
-        if (timer && fWatchdogWorkLoop->addEventSource(timer) == kIOReturnSuccess)
-            itlUmiStatusTimer = timer;
-        else
+        if (timer && fWatchdogWorkLoop->addEventSource(timer) == kIOReturnSuccess) {
+            if (IOSimpleLock *lock = itlUmiTxLock) {
+                IOSimpleLockLock(lock);
+                itlUmiStatusTimer = timer;
+                IOSimpleLockUnlock(lock);
+            } else {
+                itlUmiStatusTimer = timer;
+            }
+        } else {
             OSSafeReleaseNULL(timer);
+        }
     }
     if (!itlPeerCacheTimer && fWatchdogWorkLoop) {   // created once, from the watchdog
         IOTimerEventSource *timer = IOTimerEventSource::timerEventSource(this, itlPeerCacheFire);
-        if (timer && fWatchdogWorkLoop->addEventSource(timer) == kIOReturnSuccess)
-            itlPeerCacheTimer = timer;
-        else
+        if (timer && fWatchdogWorkLoop->addEventSource(timer) == kIOReturnSuccess) {
+            if (IOSimpleLock *lock = itlUmiTxLock) {
+                IOSimpleLockLock(lock);
+                itlPeerCacheTimer = timer;
+                IOSimpleLockUnlock(lock);
+            } else {
+                itlPeerCacheTimer = timer;
+            }
+        } else {
             OSSafeReleaseNULL(timer);
+        }
     }
     postAWDLUmiStatus();   // fallback for a missed kick
 #endif

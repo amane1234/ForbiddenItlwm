@@ -32,7 +32,12 @@ bodies = "\n\n".join([
     extract("UInt32 ItlLLWInterface::acceptTransmit("),
     extract("void ItlLLWInterface::releaseNetworkResources()"),
     extract("void ItlAWDLInterface::destroyCompanionLLW()"),
+    extract("IOReturn ItlAWDLInterface::setMacAddress("),
 ])
+
+# Also verify setCOMPANION_SKYWALK_IF_CREATE publishes companionLLW inside queueWorkLoop->runAction.
+create_body = extract("IOReturn ItlAWDLInterface::setCOMPANION_SKYWALK_IF_CREATE(")
+assert "self->companionLLW = static_cast<ItlLLWInterface *>(arg);" in create_body
 
 harness = f'''
 #include <cassert>
@@ -47,6 +52,11 @@ using IOReturn = int;
 using UInt32 = uint32_t;
 static constexpr IOReturn kIOReturnSuccess = 0;
 static constexpr IOReturn kIOReturnNoResources = -1;
+static constexpr IOReturn kIOReturnNoMemory = -2;
+struct ether_addr {{ uint8_t octet[6]; }};
+struct IOLock {{ bool held = false; }};
+static void IOLockLock(IOLock *l) {{ l->held = true; }}
+static void IOLockUnlock(IOLock *l) {{ l->held = false; }}
 
 struct OSObject {{}};
 struct IOService : OSObject {{}};
@@ -148,7 +158,13 @@ struct ItlLLWInterface : OSObject {{
     uint32_t txOffered = 0, txAccepted = 0, txDropped = 0;
     unsigned drainCalls = 0, drainInGate = 0;
     unsigned setPropCalls = 0, lastErrProps = 0, txProps = 0;
+    unsigned macUpdates = 0, macUpdatesInGate = 0;
     IOService provider;
+
+    void updateMacAddress(const ether_addr &) {{
+        ++macUpdates;
+        if (queueWorkLoop && queueWorkLoop->inGate()) ++macUpdatesInGate;
+    }}
 
     IOService *getProvider() {{ return &provider; }}
     void stop(IOService *) {{ events.push_back("llwStop"); }}
@@ -173,9 +189,15 @@ struct ItlLLWInterface : OSObject {{
 struct ItlAWDLInterface : OSObject {{
     IOWorkLoop *queueWorkLoop = nullptr;
     ItlLLWInterface *companionLLW = nullptr;
+    IOLock cfgLock;
+    uint8_t localFrameAddress[6]{{}};
+    uint32_t addressSetCalls = 0;
+    IOLock *ensureConfigurationLock() {{ return &cfgLock; }}
     bool enqueueLowLatencyTransmit(const uint8_t *, size_t) {{ return mockEnqueueTxOk; }}
     void setProperty(const char *, bool) {{ events.push_back("awdlSetActiveFalse"); }}
+    void setProperty(const char *, uint32_t, unsigned) {{}}
     void destroyCompanionLLW();
+    IOReturn setMacAddress(ether_addr &address);
 }};
 
 {bodies}
@@ -187,11 +209,18 @@ int main() {{
     ItlSkywalkPoolView rxPoolView;
     IOSkywalkPacketBufferPool txPool;
 
-    // 1. destroyCompanionLLW clears companionLLW inside queueWorkLoop before stop/detach/release.
+    // 1. setMacAddress updates companionLLW strictly inside queueWorkLoop->runAction.
     ItlLLWInterface llw;
     ItlAWDLInterface awdl;
+    llw.queueWorkLoop = &wl;
     awdl.queueWorkLoop = &wl;
     awdl.companionLLW = &llw;
+    ether_addr newMac{{{{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}}}};
+    assert(awdl.setMacAddress(newMac) == kIOReturnSuccess);
+    assert(llw.macUpdates == 1 && llw.macUpdatesInGate == 1 && wl.runActions == 1);
+
+    // 1b. destroyCompanionLLW clears companionLLW inside queueWorkLoop before stop/detach/release.
+    wl.runActions = 0;
     events.clear();
     awdl.destroyCompanionLLW();
     assert(awdl.companionLLW == nullptr);
@@ -200,6 +229,9 @@ int main() {{
     assert(events.size() == 5);
     assert(events[0] == "setCompanionNull" && events[1] == "llwStop" &&
            events[2] == "llwDetach" && events[3] == "llwRelease" && events[4] == "awdlSetActiveFalse");
+    // setMacAddress after destroyCompanionLLW does not touch freed llw.
+    assert(awdl.setMacAddress(newMac) == kIOReturnSuccess);
+    assert(llw.macUpdates == 1);
 
     // 2. ItlLLWInterface::releaseNetworkResources disables packetQueues[0] and drains inside runAction.
     llw.queueWorkLoop = &wl;
@@ -207,6 +239,7 @@ int main() {{
     for (int i = 0; i < 4; ++i) llw.packetQueues[i] = &qs[i];
     llw.txPool = &txPool;
     llw.rxPool = reinterpret_cast<IOSkywalkPacketBufferPool *>(&rxPoolView);
+    llw.nativeStarted = true;
     llw.dataTransmitEnabled = true;
     llw.registrationAttempted = true;
     wl.runActions = 0;
@@ -214,7 +247,7 @@ int main() {{
     assert(wl.runActions == 1);
     assert(qs[0].disablesInGate == 1);
     assert(llw.drainCalls == 1 && llw.drainInGate == 1);
-    assert(!llw.dataTransmitEnabled && llw.addedQueues == 0 && llw.queueWorkLoop == nullptr);
+    assert(!llw.nativeStarted && !llw.dataTransmitEnabled && llw.addedQueues == 0 && llw.queueWorkLoop == nullptr);
 
     // 3. deliverDataFrame throttles ItlwmLLWRxLastError along with rxQueueFail.
     ItlLLWInterface llw2;
