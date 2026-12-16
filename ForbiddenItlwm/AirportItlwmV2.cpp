@@ -2196,9 +2196,10 @@ bool ItlLLWInterface::deliverDataFrame(const ItlAWDL::DataFrameView &view)
                 return true;
             }
             ++rxQueueFail;
-            if (rxQueueFail == 1 || !(rxQueueFail % 16))
+            if (rxQueueFail == 1 || !(rxQueueFail % 16)) {
                 setProperty("ItlwmLLWRxQueueFail", rxQueueFail, 32);
-            setProperty("ItlwmLLWRxLastError", delivered, 32);
+                setProperty("ItlwmLLWRxLastError", delivered, 32);
+            }
         }
         bzero(bytes, wanted);
     }
@@ -2210,6 +2211,7 @@ bool ItlLLWInterface::deliverDataFrame(const ItlAWDL::DataFrameView &view)
 
 UInt32 ItlLLWInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 count)
 {
+    const uint32_t prevAccepted = txAccepted;
     UInt32 accepted = 0;
     for (; accepted < count && transmitDoneCount < transmitDoneCapacity; ++accepted) {
         UInt32 length = 0;
@@ -2222,7 +2224,7 @@ UInt32 ItlLLWInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 c
         transmitDone[transmitDoneCount++] = packets[accepted];
     }
     txOffered += count;
-    if (txAccepted == 1 || !(txAccepted % 64)) {
+    if (txAccepted != prevAccepted && (txAccepted == 1 || !(txAccepted % 64))) {
         setProperty("ItlwmLLWTxOffered", txOffered, 32);
         setProperty("ItlwmLLWTxAccepted", txAccepted, 32);
         setProperty("ItlwmLLWTxDropped", txDropped, 32);
@@ -2276,10 +2278,22 @@ UInt32 ItlLLWInterface::handleReceiveSupply(OSObject *, IOSkywalkRxSubmissionQue
 
 void ItlLLWInterface::releaseNetworkResources()
 {
-    dataTransmitEnabled = false;
-    if (addedQueues > 0 && packetQueues[0])
-        packetQueues[0]->disable();
-    drainTransmitDone();
+    // In the queues' work loop, like serviceTransmit and handleTransmitSubmission, so the two never run at once.
+    if (queueWorkLoop)
+        queueWorkLoop->runAction([](OSObject *owner, void*, void*, void*, void*) -> IOReturn {
+            auto *self = static_cast<ItlLLWInterface *>(owner);
+            self->dataTransmitEnabled = false;
+            if (self->addedQueues > 0 && self->packetQueues[0])
+                self->packetQueues[0]->disable();
+            self->drainTransmitDone();
+            return kIOReturnSuccess;
+        }, this);
+    else {
+        dataTransmitEnabled = false;
+        if (addedQueues > 0 && packetQueues[0])
+            packetQueues[0]->disable();
+        drainTransmitDone();
+    }
     if (registrationAttempted) {
         registrationAttempted = false;
         deregisterEthernetInterface(0);
@@ -2429,11 +2443,22 @@ IOReturn ItlLLWInterface::initializeNetwork(IO80211Controller *controller,
 
 void ItlAWDLInterface::destroyCompanionLLW()
 {
-    if (!companionLLW)
+    ItlLLWInterface *llw = nullptr;
+    if (queueWorkLoop) {
+        queueWorkLoop->runAction([](OSObject *owner, void *out, void*, void*, void*) -> IOReturn {
+            auto *self = static_cast<ItlAWDLInterface *>(owner);
+            *static_cast<ItlLLWInterface **>(out) = self->companionLLW;
+            self->companionLLW = nullptr;
+            __atomic_store_n(&itlAWDLLlwActive, 0U, __ATOMIC_SEQ_CST);
+            return kIOReturnSuccess;
+        }, this, &llw);
+    } else {
+        llw = companionLLW;
+        companionLLW = nullptr;
+        __atomic_store_n(&itlAWDLLlwActive, 0U, __ATOMIC_SEQ_CST);
+    }
+    if (!llw)
         return;
-    ItlLLWInterface *llw = companionLLW;
-    companionLLW = nullptr;
-    __atomic_store_n(&itlAWDLLlwActive, 0U, __ATOMIC_SEQ_CST);
     itlVirtualSetCompanionLLW(this, nullptr);
     IOService *provider = llw->getProvider();
     llw->stop(provider);
