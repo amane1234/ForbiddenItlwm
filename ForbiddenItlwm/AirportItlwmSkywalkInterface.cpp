@@ -6,6 +6,7 @@
 //  Copyright © 2023 钟先耀. All rights reserved.
 //
 #include "ItlCountedCopy.hpp"
+#include <ItlChannelsInfo.hpp>
 #include "AirportItlwmV2.hpp"
 #include "AirportItlwmSkywalkInterface.hpp"
 #if defined(ITL_AWDL_NATIVE)
@@ -1066,6 +1067,57 @@ getSUPPORTED_CHANNELS(struct apple80211_sup_channel_data *ad)
     }
     return kIOReturnSuccess;
 }
+
+#ifndef AIRPORT_WCL
+IOReturn AirportItlwmSkywalkInterface::
+getCHANNELS_INFO(apple80211_channels_info *data)
+{
+    if (!data)
+        return kIOReturnBadArgument;
+    if (!fHalService || !instance)
+        return kIOReturnNotReady;
+    IOWorkLoop *workLoop = instance->getWorkLoop();
+    IOCommandGate *gate = instance->getCommandGate();
+    if (!workLoop || !gate)
+        return kIOReturnNotReady;
+    if (!workLoop->inGate()) {
+        return gate->runAction(
+            [](OSObject *, void *owner, void *input, void *, void *) -> IOReturn {
+                return static_cast<AirportItlwmSkywalkInterface *>(owner)->getCHANNELS_INFO(
+                    static_cast<apple80211_channels_info *>(input));
+            }, this, data);
+    }
+    struct ieee80211com *ic = fHalService->get80211Controller();
+    if (!ic)
+        return kIOReturnNotReady;
+    auto *info = reinterpret_cast<ItlChannelsInfo::NativeChannelInfo *>(data);
+    bzero(info, sizeof(*info));
+    for (unsigned i = 1; i <= IEEE80211_CHAN_MAX; ++i) {
+        const ieee80211_channel *channel = &ic->ic_channels[i];
+        if (!isset(ic->ic_chan_active, i) || !channel->ic_freq)
+            continue;
+        ItlChannelsInfo::appendChannel(*info, i, IEEE80211_IS_CHAN_5GHZ(channel),
+            channel->ic_flags & IEEE80211_CHAN_DFS,
+            channel->ic_flags & IEEE80211_CHAN_PASSIVE,
+            IEEE80211_IS_CHAN_HT40(channel) || IEEE80211_IS_CHAN_VHT40(channel),
+            IEEE80211_IS_CHAN_VHT80(channel));
+    }
+    apple80211_country_code_data country = {};
+    if (instance->getCOUNTRY_CODE(static_cast<OSObject *>(this), &country) == kIOReturnSuccess)
+        memcpy(info->country, country.cc, sizeof(country.cc));
+    static uint32_t queries;
+    char last[64];
+    auto state = [ic](unsigned ch) {
+        const ieee80211_channel &c = ic->ic_channels[ch];
+        if (!isset(ic->ic_chan_active, ch) || !c.ic_freq) return '-';
+        return (c.ic_flags & IEEE80211_CHAN_DFS) ? 'd' : (c.ic_flags & IEEE80211_CHAN_PASSIVE) ? 'p' : 'a';
+    };
+    snprintf(last, sizeof(last), "#%u %.2s 6=%c 36=%c 44=%c 149=%c", ++queries, info->country, state(6),
+             state(36), state(44), state(149));
+    instance->setProperty("ItlwmChannelsInfoLast", last);
+    return info->count ? kIOReturnSuccess : kIOReturnNotReady;
+}
+#endif
 
 IOReturn AirportItlwmSkywalkInterface::
 getLOCALE(struct apple80211_locale_data *ld)

@@ -144,6 +144,8 @@ assert 'keep_hidden_probe_tlv' in net_in, 'hidden beacon must not overwrite prob
 ventura_ioctl = (root / 'ForbiddenItlwm/AirportVenturaIOCTL.cpp').read_text()
 assert 'case 293:' in ventura_ioctl and 'setCOMPANION_SKYWALK_IF_CREATE' in ventura_ioctl, 'Ventura must route ioctl 293 for llw0'
 assert 'case 344:' in ventura_ioctl and 'setLLW_PARAMS' in ventura_ioctl and 'getLLW_PARAMS' in ventura_ioctl, 'Ventura must route ioctl 344 for LLW_PARAMS'
+assert 'case 207:' in ventura_ioctl and 'case 379:' in ventura_ioctl and 'getCHANNELS_INFO' in ventura_ioctl, 'Ventura must route ioctls 207/379 for CHANNELS_INFO'
+assert 'ItlChannelsInfo::appendChannel' in callback, 'Non-WCL Skywalk interface must populate NativeChannelInfo for getCHANNELS_INFO'
 assert 'case 129:' in ventura_ioctl and 'getAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE' in ventura_ioctl, 'Ventura AWDL gets must stay routed'
 v2_src = (root / 'ForbiddenItlwm/AirportItlwmV2.cpp').read_text()
 llw_init = v2_src[v2_src.index('ItlLLWInterface::initializeNetwork'):v2_src.index('void ItlAWDLInterface::destroyCompanionLLW')]

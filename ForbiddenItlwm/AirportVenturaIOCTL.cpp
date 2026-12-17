@@ -173,6 +173,9 @@ SInt32 AirportItlwm::itlVenturaStationRequest(UInt request, int cmd, IO80211Skyw
                 case 207:   // APPLE80211_IOC_CHANNELS_INFO; Ventura passes reqlen, 10016 bytes
                     if (!data) return kIOReturnBadArgument;
                     return ItlVenturaArg<apple80211_channels_info, 10016>::call(data, get, [&](apple80211_channels_info *p) { return sta->getCHANNELS_INFO(p); });
+                case 379:   // APPLE80211_IOC_COUNTRY_CHANNELS_INFO; 0x2720 bytes
+                    if (!data) return kIOReturnBadArgument;
+                    return ItlVenturaArg<apple80211_channels_info, 10016>::call(data, get, [&](apple80211_channels_info *p) { return sta->getCOUNTRY_CHANNELS_INFO(p); });
                 case 215:   // APPLE80211_IOC_BGSCAN_CACHE_RESULTS; Ventura passes reqlen, 2804 bytes
                     if (!data) return kIOReturnBadArgument;
                     return ItlVenturaArg<apple80211_bgscan_cached_network_data_list, 2804>::call(data, get, [&](apple80211_bgscan_cached_network_data_list *p) { return sta->getBGSCAN_CACHE_RESULTS(p); });
@@ -596,6 +599,11 @@ SInt32 AirportItlwm::itlVenturaVirtualRequest(UInt request, int cmd, IO80211Virt
                 return awdl->getAWDL_PRESENCE_MODE(reinterpret_cast<apple80211_awdl_presence_mode *>(data));
             case 205:   // APPLE80211_IOC_AWDL_SECONDARY_MASTER_CHANNEL
                 return awdl->getAWDL_SECONDARY_MASTER_CHANNEL(reinterpret_cast<apple80211_awdl_secondary_master_channel *>(data));
+            case 207:   // APPLE80211_IOC_CHANNELS_INFO; IO80211AWDLPeerManager::configureValidAWDLChannels (0x2720 bytes)
+            case 379:   // APPLE80211_IOC_COUNTRY_CHANNELS_INFO
+                if (!data || !fNetIf) return kIOReturnBadArgument;
+                return static_cast<AirportItlwmSkywalkInterface *>(fNetIf)->getCHANNELS_INFO(
+                    reinterpret_cast<apple80211_channels_info *>(data));
             case 208:   // APPLE80211_IOC_AWDL_AF_TX_MODE
                 return awdl->getAWDL_AF_TX_MODE(reinterpret_cast<apple80211_awdl_af_tx_mode *>(data));
             case 344:   // APPLE80211_IOC_LLW_PARAMS
