@@ -211,11 +211,13 @@ pub fn parse_body(data: &[u8], base: *const u8, rsn: &mut RsnParams) -> i32 {
 /// ieee80211_parse_rsn_body(): `rsn` is filled as far as the element goes
 #[no_mangle]
 pub unsafe extern "C" fn itl_rsn_parse_body(frm: *const u8, len: u32, rsn: *mut RsnParams) -> i32 {
-    let Some(rsn) = rsn.as_mut() else { return STATUS_IE_INVALID };
+    // SAFETY: the caller passes an initialised RsnParams that nothing else uses during the call
+    let Some(rsn) = (unsafe { rsn.as_mut() }) else { return STATUS_IE_INVALID };
     if frm.is_null() {
         return STATUS_IE_INVALID;
     }
-    parse_body(core::slice::from_raw_parts(frm, len as usize), frm, rsn)
+    // SAFETY: the caller passes `len` readable bytes at `frm`
+    parse_body(unsafe { core::slice::from_raw_parts(frm, len as usize) }, frm, rsn)
 }
 
 #[cfg(test)]

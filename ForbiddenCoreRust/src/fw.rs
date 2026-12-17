@@ -22,6 +22,28 @@ fn le32(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
+/// The `ver` field of a valid header, or None: a non-zero first word (the old v1/v2 header) or a wrong magic
+fn check_header(h: &[u8; HEADER_SIZE]) -> Option<u32> {
+    if le32(&h[0..]) != 0 || le32(&h[4..]) != TLV_MAGIC {
+        return None;
+    }
+    Some(le32(&h[72..]))
+}
+
+/// The type and length in a TLV header
+fn tlv_header(h: &[u8; TLV_HEADER]) -> (u32, usize) {
+    (le32(&h[0..]), le32(&h[4..]) as usize)
+}
+
+/// How far to move past a value of `tlv_len` bytes (padded to 4) with `len` bytes left, or None if it doesn't fit
+fn skip_length(tlv_len: usize, len: usize) -> Option<usize> {
+    let padded = tlv_len.checked_add(3)? & !3;
+    if padded > len {
+        return None;
+    }
+    Some(padded)
+}
+
 /// Checks the file header. Returns 0 and the `ver` field (major/minor/API) or EINVAL: an image shorter than the header, a
 /// non-zero first word (the old v1/v2 header) or a wrong magic. The body starts at HEADER_SIZE.
 #[no_mangle]
@@ -29,12 +51,16 @@ pub unsafe extern "C" fn itl_fw_check_header(raw: *const u8, size: usize, ver: *
     if raw.is_null() || ver.is_null() || size < HEADER_SIZE {
         return EINVAL;
     }
-    let h = core::slice::from_raw_parts(raw, HEADER_SIZE);
-    if le32(&h[0..]) != 0 || le32(&h[4..]) != TLV_MAGIC {
-        return EINVAL;
+    // SAFETY: the caller passes `size` (>= HEADER_SIZE) readable bytes at `raw`
+    let h = unsafe { &*raw.cast::<[u8; HEADER_SIZE]>() };
+    match check_header(h) {
+        Some(v) => {
+            // SAFETY: the caller passes a writable u32
+            unsafe { *ver = v };
+            0
+        }
+        None => EINVAL,
     }
-    *ver = le32(&h[72..]);
-    0
 }
 
 /// Reads the TLV header at `*data`. `*data` and `*len` then describe what follows the header (the value and the bytes
@@ -44,15 +70,22 @@ pub unsafe extern "C" fn itl_fw_tlv_read(data: *mut *const u8, len: *mut usize, 
     if data.is_null() || len.is_null() || tlv_type.is_null() || tlv_len.is_null() {
         return TLV_END;
     }
-    if *len < TLV_HEADER || (*data).is_null() {
+    // SAFETY: the caller passes the C loop's cursor: `*data` points to `*len` readable bytes
+    let (at, left) = unsafe { (*data, *len) };
+    if left < TLV_HEADER || at.is_null() {
         return TLV_END;
     }
-    let h = core::slice::from_raw_parts(*data, TLV_HEADER);
-    *tlv_type = le32(&h[0..]);
-    *tlv_len = le32(&h[4..]) as usize;
-    *len -= TLV_HEADER;
-    *data = (*data).add(TLV_HEADER);
-    if *len < *tlv_len {
+    // SAFETY: as above, and left >= TLV_HEADER
+    let (ty, length) = tlv_header(unsafe { &*at.cast::<[u8; TLV_HEADER]>() });
+    let left = left - TLV_HEADER;
+    // SAFETY: the four out pointers are writable; the cursor stays inside the image
+    unsafe {
+        *tlv_type = ty;
+        *tlv_len = length;
+        *len = left;
+        *data = at.add(TLV_HEADER);
+    }
+    if left < length {
         return TLV_TOO_SHORT;
     }
     TLV_OK
@@ -65,15 +98,14 @@ pub unsafe extern "C" fn itl_fw_tlv_skip(data: *mut *const u8, len: *mut usize, 
     if data.is_null() || len.is_null() {
         return false;
     }
-    let padded = match tlv_len.checked_add(3) {
-        Some(v) => v & !3,
-        None => return false,
-    };
-    if padded > *len {
-        return false;
+    // SAFETY: the caller passes the C loop's cursor
+    let left = unsafe { *len };
+    let Some(padded) = skip_length(tlv_len, left) else { return false };
+    // SAFETY: padded <= *len, so the cursor stays inside the image
+    unsafe {
+        *len = left - padded;
+        *data = (*data).add(padded);
     }
-    *len -= padded;
-    *data = (*data).add(padded);
     true
 }
 

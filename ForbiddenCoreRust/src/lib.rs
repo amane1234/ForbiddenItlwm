@@ -15,11 +15,13 @@
 
 #![cfg_attr(not(test), no_std)]
 #![allow(clippy::missing_safety_doc)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod amsdu;
 pub mod awdl;
 pub mod awdl_build;
 pub mod awdl_tlv;
+mod ffi;
 pub mod fw;
 pub mod ie;
 pub mod keydata;

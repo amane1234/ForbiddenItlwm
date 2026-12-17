@@ -28,4 +28,9 @@ Each has a differential test in `tests/` (`awdl_parser_diff`, `awdl_build_diff`,
 `net80211_parse_diff`, `fw_walk_diff`), run by `tools/test_awdl.py`: the Rust against the C++/C it replaced, on generated and
 damaged input under ASan/UBSan. `cargo test --lib` runs the unit tests.
 
+**Where the unsafe code is.** The crate denies `unsafe_op_in_unsafe_fn`. Each `itl_*` entry point checks its pointers,
+turns them into slices or references (`src/ffi.rs` for buffers) and calls a safe function that does the decoding or
+building; results go back through the out pointers at the end. A view that points into the input (`Ipv6PayloadView`,
+`DataFrameView`) is made from the input slice, so its addresses are those the C++ returned.
+
 Not tested on hardware: the kext builds, but receiving real AWDL frames needs a machine with an Intel card.

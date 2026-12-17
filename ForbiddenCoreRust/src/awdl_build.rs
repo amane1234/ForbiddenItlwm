@@ -85,11 +85,20 @@ fn write32(p: &mut [u8], v: u32) {
     }
 }
 
-unsafe fn input<'a>(p: *const u8, len: usize) -> &'a [u8] {
-    if p.is_null() || len == 0 {
-        &[]
-    } else {
-        core::slice::from_raw_parts(p, len)
+use crate::ffi::{bytes as input, bytes_mut};
+
+/// Finishes a builder: READY with `*written` set, or the refusal with nothing written
+///
+/// # Safety
+/// `written` is writable.
+unsafe fn finish(result: Result<usize, u32>, written: *mut usize) -> u32 {
+    match result {
+        Ok(n) => {
+            // SAFETY: the caller's contract above
+            unsafe { *written = n };
+            READY
+        }
+        Err(code) => code,
     }
 }
 
@@ -99,16 +108,19 @@ pub unsafe extern "C" fn itl_awdl_build_transport_probe(source: *const u8, time:
     if source.is_null() || output.is_null() || written.is_null() {
         return INVALID;
     }
-    let mut local = [0u8; 6];
-    local.copy_from_slice(core::slice::from_raw_parts(source, 6));
+    // SAFETY: the caller passes 6 readable bytes at `source`, `available` writable bytes at `output` and `written`
+    unsafe { finish(build_transport_probe(*source.cast::<[u8; 6]>(), time, bytes_mut(output, available)), written) }
+}
+
+fn build_transport_probe(local: [u8; 6], time: u32, out: &mut [u8]) -> Result<usize, u32> {
     let nonzero = local.iter().any(|&b| b != 0);
     if !nonzero || local[0] & 1 != 0 {
-        return INVALID;
+        return Err(INVALID);
     }
-    if available < 40 {
-        return NO_SPACE;
+    if out.len() < 40 {
+        return Err(NO_SPACE);
     }
-    let out = core::slice::from_raw_parts_mut(output, 40);
+    let out = &mut out[..40];
     out.fill(0);
     out[0] = 0xd0;
     for i in 0..6 {
@@ -124,17 +136,28 @@ pub unsafe extern "C" fn itl_awdl_build_transport_probe(source: *const u8, time:
     out[30] = 3;
     write32(&mut out[32..], time);
     write32(&mut out[36..], time);
-    *written = 40;
-    READY
+    Ok(40)
 }
 
 /// buildLocalFrame()
 #[no_mangle]
 pub unsafe extern "C" fn itl_awdl_build_local_frame(p: *const LocalFrame, output: *mut u8, available: usize, written: *mut usize) -> u32 {
-    let Some(p) = p.as_ref() else { return INVALID };
+    // SAFETY: the caller passes a readable LocalFrame or null
+    let Some(p) = (unsafe { p.as_ref() }) else { return INVALID };
+    if !local_frame_valid(p) || output.is_null() || written.is_null() {
+        return INVALID;
+    }
+    // SAFETY: the frame's buffers hold their lengths; `available` writable bytes at `output`, apart from them
+    unsafe {
+        let (sync, tlvs) = (input(p.sync, p.sync_length), input(p.static_tlvs, p.static_length));
+        finish(build_local_frame(p, sync, tlvs, bytes_mut(output, available)), written)
+    }
+}
+
+fn local_frame_valid(p: &LocalFrame) -> bool {
     let nonzero = p.source.iter().any(|&b| b != 0);
     let receiver_set = p.receiver.iter().any(|&b| b != 0);
-    if !nonzero
+    !(!nonzero
         || !receiver_set
         || p.source[0] & 1 != 0
         || p.sequence > 4095
@@ -143,32 +166,28 @@ pub unsafe extern "C" fn itl_awdl_build_local_frame(p: *const LocalFrame, output
         || p.sync_length < 27
         || p.sync_length > 255
         || p.static_length > 1828
-        || (p.static_length != 0 && p.static_tlvs.is_null())
-        || output.is_null()
-        || written.is_null()
-    {
-        return INVALID;
-    }
-    let sync = input(p.sync, p.sync_length);
-    let tlvs = input(p.static_tlvs, p.static_length);
+        || (p.static_length != 0 && p.static_tlvs.is_null()))
+}
+
+fn build_local_frame(p: &LocalFrame, sync: &[u8], tlvs: &[u8], out: &mut [u8]) -> Result<usize, u32> {
     // The dedicated synchronization payload is inserted once. Refuse malformed or duplicate synchronization TLVs in
     // the native static-template stream.
     let mut offset = 0;
     while offset < tlvs.len() {
         if tlvs.len() - offset < 3 {
-            return INVALID;
+            return Err(INVALID);
         }
         let length = usize::from(read16(&tlvs[offset + 1..]));
         if tlvs[offset] == 4 || length > tlvs.len() - offset - 3 {
-            return INVALID;
+            return Err(INVALID);
         }
         offset += 3 + length;
     }
     let required = 43 + sync.len() + tlvs.len();
-    if available < required {
-        return NO_SPACE;
+    if out.len() < required {
+        return Err(NO_SPACE);
     }
-    let out = core::slice::from_raw_parts_mut(output, required);
+    let out = &mut out[..required];
     out.fill(0);
     out[0] = 0xd0;
     for i in 0..6 {
@@ -189,8 +208,7 @@ pub unsafe extern "C" fn itl_awdl_build_local_frame(p: *const LocalFrame, output
     write16(&mut out[41..], sync.len() as u16);
     out[43..43 + sync.len()].copy_from_slice(sync);
     out[43 + sync.len()..].copy_from_slice(tlvs);
-    *written = required;
-    READY
+    Ok(required)
 }
 
 /// setSyncFrameChannel(): the channel a sync frame goes out on, as tx and master channel of its sync TLV
@@ -199,7 +217,12 @@ pub unsafe extern "C" fn itl_awdl_set_sync_frame_channel(frame: *mut u8, length:
     if frame.is_null() || channel == 0 || length < 47 {
         return false;
     }
-    let f = core::slice::from_raw_parts_mut(frame, length);
+    // SAFETY: the caller passes `length` writable bytes at `frame`
+    set_sync_frame_channel(unsafe { bytes_mut(frame, length) }, channel)
+}
+
+/// `f` is at least 47 bytes
+fn set_sync_frame_channel(f: &mut [u8], channel: u8) -> bool {
     if f[0] != 0xd0 || f[24] != 0x7f || f[40] != 4 || usize::from(read16(&f[41..])) < 4 {
         return false;
     }
@@ -214,7 +237,12 @@ pub unsafe extern "C" fn itl_awdl_set_sync_frame_phy_time(frame: *mut u8, length
     if frame.is_null() || length < 40 {
         return false;
     }
-    let f = core::slice::from_raw_parts_mut(frame, length);
+    // SAFETY: the caller passes `length` writable bytes at `frame`
+    set_sync_frame_phy_time(unsafe { bytes_mut(frame, length) }, phy_time)
+}
+
+/// `f` is at least 40 bytes
+fn set_sync_frame_phy_time(f: &mut [u8], phy_time: u32) -> bool {
     if f[0] != 0xd0 || f[24] != 0x7f {
         return false;
     }
@@ -225,15 +253,24 @@ pub unsafe extern "C" fn itl_awdl_set_sync_frame_phy_time(frame: *mut u8, length
 /// buildSyncPrefix(): the known 27-byte synchronization prefix
 #[no_mangle]
 pub unsafe extern "C" fn itl_awdl_build_sync_prefix(p: *const SyncPrefix, output: *mut u8, available: usize, written: *mut usize) -> u32 {
-    let Some(p) = p.as_ref() else { return INVALID };
-    let master_set = p.master.iter().any(|&b| b != 0);
-    if output.is_null() || written.is_null() || !master_set || p.master[0] & 1 != 0 || p.next_channel == 0 || p.master_channel == 0 || p.aw_period == 0 || p.af_period == 0 {
+    // SAFETY: the caller passes a readable SyncPrefix or null
+    let Some(p) = (unsafe { p.as_ref() }) else { return INVALID };
+    if output.is_null() || written.is_null() {
         return INVALID;
     }
-    if available < 27 {
-        return NO_SPACE;
+    // SAFETY: `available` writable bytes at `output`, and `written`
+    unsafe { finish(build_sync_prefix(p, bytes_mut(output, available)), written) }
+}
+
+fn build_sync_prefix(p: &SyncPrefix, out: &mut [u8]) -> Result<usize, u32> {
+    let master_set = p.master.iter().any(|&b| b != 0);
+    if !master_set || p.master[0] & 1 != 0 || p.next_channel == 0 || p.master_channel == 0 || p.aw_period == 0 || p.af_period == 0 {
+        return Err(INVALID);
     }
-    let out = core::slice::from_raw_parts_mut(output, 27);
+    if out.len() < 27 {
+        return Err(NO_SPACE);
+    }
+    let out = &mut out[..27];
     out[0] = p.next_channel;
     write16(&mut out[1..], p.tx_down_counter);
     out[3] = p.master_channel;
@@ -249,8 +286,7 @@ pub unsafe extern "C" fn itl_awdl_build_sync_prefix(p: *const SyncPrefix, output
     out[19] = p.unicast_extension;
     out[20] = p.action_extension;
     out[21..27].copy_from_slice(&p.master);
-    *written = 27;
-    READY
+    Ok(27)
 }
 
 fn valid_ipv6(p: &[u8]) -> bool {
@@ -262,43 +298,58 @@ fn valid_ipv6(p: &[u8]) -> bool {
 /// validIPv6Payload()
 #[no_mangle]
 pub unsafe extern "C" fn itl_awdl_valid_ipv6_payload(p: *const u8, n: usize) -> bool {
-    !p.is_null() && valid_ipv6(input(p, n))
+    // SAFETY: the caller passes `n` readable bytes at `p`
+    !p.is_null() && valid_ipv6(unsafe { input(p, n) })
 }
 
 /// buildIPv6DataPayload(): the LLC/AWDL header (16 bytes) and the IPv6 packet
 #[no_mangle]
 pub unsafe extern "C" fn itl_awdl_build_ipv6_data_payload(ip: *const u8, length: usize, sequence: u16, output: *mut u8, available: usize, written: *mut usize) -> u32 {
-    if output.is_null() || written.is_null() || ip.is_null() || !valid_ipv6(input(ip, length)) {
+    if output.is_null() || written.is_null() || ip.is_null() {
         return INVALID;
     }
-    if available < length + 16 {
-        return NO_SPACE;
+    // SAFETY: `length` readable bytes at `ip`, `available` writable bytes at `output` (not overlapping), and `written`
+    unsafe { finish(build_ipv6_data_payload(input(ip, length), sequence, bytes_mut(output, available)), written) }
+}
+
+fn build_ipv6_data_payload(ip: &[u8], sequence: u16, out: &mut [u8]) -> Result<usize, u32> {
+    if !valid_ipv6(ip) {
+        return Err(INVALID);
+    }
+    if out.len() < ip.len() + 16 {
+        return Err(NO_SPACE);
     }
     // 3 and 4: the values macOS sends with its default settings.
     const PREFIX: [u8; 16] = [0xaa, 0xaa, 3, 0, 0x17, 0xf2, 8, 0, 3, 4, 0, 0, 0, 0, 0x86, 0xdd];
-    let out = core::slice::from_raw_parts_mut(output, length + 16);
+    let out = &mut out[..ip.len() + 16];
     out[..16].copy_from_slice(&PREFIX);
     write16(&mut out[10..], sequence);
-    out[16..].copy_from_slice(input(ip, length));
-    *written = 16 + length;
-    READY
+    out[16..].copy_from_slice(ip);
+    Ok(16 + ip.len())
 }
 
 /// buildPlainIPv6DataPayload(): plain RFC 1042 LLC/SNAP (8 bytes) and the IPv6 packet
 #[no_mangle]
 pub unsafe extern "C" fn itl_awdl_build_plain_ipv6_data_payload(ip: *const u8, length: usize, output: *mut u8, available: usize, written: *mut usize) -> u32 {
-    if output.is_null() || written.is_null() || ip.is_null() || !valid_ipv6(input(ip, length)) {
+    if output.is_null() || written.is_null() || ip.is_null() {
         return INVALID;
     }
-    if available < length + 8 {
-        return NO_SPACE;
+    // SAFETY: `length` readable bytes at `ip`, `available` writable bytes at `output` (not overlapping), and `written`
+    unsafe { finish(build_plain_ipv6_data_payload(input(ip, length), bytes_mut(output, available)), written) }
+}
+
+fn build_plain_ipv6_data_payload(ip: &[u8], out: &mut [u8]) -> Result<usize, u32> {
+    if !valid_ipv6(ip) {
+        return Err(INVALID);
+    }
+    if out.len() < ip.len() + 8 {
+        return Err(NO_SPACE);
     }
     const PREFIX: [u8; 8] = [0xaa, 0xaa, 3, 0, 0, 0, 0x86, 0xdd];
-    let out = core::slice::from_raw_parts_mut(output, length + 8);
+    let out = &mut out[..ip.len() + 8];
     out[..8].copy_from_slice(&PREFIX);
-    out[8..].copy_from_slice(input(ip, length));
-    *written = 8 + length;
-    READY
+    out[8..].copy_from_slice(ip);
+    Ok(8 + ip.len())
 }
 
 fn has_outer_data_header(f: &[u8]) -> bool {
@@ -308,7 +359,8 @@ fn has_outer_data_header(f: &[u8]) -> bool {
 /// hasOuterDataHeader()
 #[no_mangle]
 pub unsafe extern "C" fn itl_awdl_has_outer_data_header(frame: *const u8, length: usize) -> bool {
-    !frame.is_null() && has_outer_data_header(input(frame, length))
+    // SAFETY: the caller passes `length` readable bytes at `frame`
+    !frame.is_null() && has_outer_data_header(unsafe { input(frame, length) })
 }
 
 /// parseIPv6DataPayload(): a ParseResult; `output` is written only for VALID
@@ -317,61 +369,79 @@ pub unsafe extern "C" fn itl_awdl_parse_ipv6_data_payload(frame: *const u8, leng
     if frame.is_null() || output.is_null() || length < 8 {
         return MALFORMED;
     }
-    let mut base = frame;
-    let mut f = input(frame, length);
+    // SAFETY: the caller passes `length` readable bytes at `frame`
+    match parse_ipv6_data_payload(unsafe { input(frame, length) }) {
+        Ok(view) => {
+            // SAFETY: the caller passes a writable view
+            unsafe { output.write(view) };
+            VALID
+        }
+        Err(result) => result,
+    }
+}
+
+/// The view points into `f`. `f` is at least 8 bytes.
+fn parse_ipv6_data_payload(mut f: &[u8]) -> Result<Ipv6PayloadView, u32> {
     if has_outer_data_header(f) {
         // Plain RFC 1042 IPv6 (llw0 / Continuity Camera): ethertype 0x86dd directly.
         if f[6] == 0x86 && f[7] == 0xdd {
             if !valid_ipv6(&f[8..]) {
-                return MALFORMED;
+                return Err(MALFORMED);
             }
-            *output = Ipv6PayloadView { bytes: base.add(8), length: f.len() - 8, sequence: 0, min_extension: 0, presence: 0, low_latency: true };
-            return VALID;
+            return Ok(Ipv6PayloadView { bytes: f[8..].as_ptr(), length: f.len() - 8, sequence: 0, min_extension: 0, presence: 0, low_latency: true });
         }
         // A different length could mean several packets in one frame, which isn't handled.
         if ((usize::from(f[6]) << 8) | usize::from(f[7])) != f.len() - 8 {
-            return UNSUPPORTED;
+            return Err(UNSUPPORTED);
         }
-        base = base.add(8);
         f = &f[8..];
     }
     if f.len() < 16 {
-        return MALFORMED;
+        return Err(MALFORMED);
     }
     const LLC: [u8; 8] = [0xaa, 0xaa, 3, 0, 0x17, 0xf2, 8, 0];
     if f[..8] != LLC {
-        return NOT_AWDL;
+        return Err(NOT_AWDL);
     }
     if read16(&f[12..]) != 0 || f[14] != 0x86 || f[15] != 0xdd {
-        return UNSUPPORTED;
+        return Err(UNSUPPORTED);
     }
     if !valid_ipv6(&f[16..]) {
-        return MALFORMED;
+        return Err(MALFORMED);
     }
-    *output = Ipv6PayloadView { bytes: base.add(16), length: f.len() - 16, sequence: read16(&f[10..]), min_extension: f[8], presence: f[9], low_latency: false };
-    VALID
+    Ok(Ipv6PayloadView { bytes: f[16..].as_ptr(), length: f.len() - 16, sequence: read16(&f[10..]), min_extension: f[8], presence: f[9], low_latency: false })
 }
 
 /// copyDataEthernet(): the Ethernet frame (destination, source, ethertype, packet) of a decoded data frame
 #[no_mangle]
 pub unsafe extern "C" fn itl_awdl_copy_data_ethernet(p: *const DataFrameView, out: *mut u8, capacity: usize, written: *mut usize) -> u32 {
-    let Some(p) = p.as_ref() else { return INVALID };
-    if out.is_null() || written.is_null() || p.source.is_null() || p.destination.is_null() || p.ip.bytes.is_null() || !valid_ipv6(input(p.ip.bytes, p.ip.length)) {
+    // SAFETY: the caller passes a readable view or null
+    let Some(p) = (unsafe { p.as_ref() }) else { return INVALID };
+    if out.is_null() || written.is_null() || p.source.is_null() || p.destination.is_null() || p.ip.bytes.is_null() {
         return INVALID;
     }
-    if capacity < 14 + p.ip.length {
-        return NO_SPACE;
+    // SAFETY: the view's addresses are 6 bytes and its packet `ip.length` bytes; `capacity` writable bytes at `out`
+    // (not overlapping them), and `written`
+    unsafe {
+        let (dst, src) = (*p.destination.cast::<[u8; 6]>(), *p.source.cast::<[u8; 6]>());
+        finish(copy_data_ethernet(&dst, &src, input(p.ip.bytes, p.ip.length), bytes_mut(out, capacity)), written)
     }
-    let dst = core::slice::from_raw_parts(p.destination, 6);
-    let src = core::slice::from_raw_parts(p.source, 6);
-    let o = core::slice::from_raw_parts_mut(out, 14 + p.ip.length);
+}
+
+fn copy_data_ethernet(dst: &[u8; 6], src: &[u8; 6], ip: &[u8], o: &mut [u8]) -> Result<usize, u32> {
+    if !valid_ipv6(ip) {
+        return Err(INVALID);
+    }
+    if o.len() < 14 + ip.len() {
+        return Err(NO_SPACE);
+    }
+    let o = &mut o[..14 + ip.len()];
     o[..6].copy_from_slice(dst);
     o[6..12].copy_from_slice(src);
     o[12] = 0x86;
     o[13] = 0xdd;
-    o[14..].copy_from_slice(input(p.ip.bytes, p.ip.length));
-    *written = 14 + p.ip.length;
-    READY
+    o[14..].copy_from_slice(ip);
+    Ok(14 + ip.len())
 }
 
 /// parseDataFrame(): a ParseResult; `out` is written only for VALID. Input excludes radiotap; FCS presence is explicit.
@@ -380,36 +450,48 @@ pub unsafe extern "C" fn itl_awdl_parse_data_frame(f: *const u8, captured: usize
     if f.is_null() || out.is_null() || captured < if includes_fcs { 28 } else { 24 } {
         return MALFORMED;
     }
-    let length = captured - if includes_fcs { 4 } else { 0 };
-    let fr = input(f, captured);
+    // SAFETY: the caller passes `captured` readable bytes at `f`
+    match parse_data_frame(unsafe { input(f, captured) }, includes_fcs) {
+        Ok(view) => {
+            // SAFETY: the caller passes a writable view
+            unsafe { out.write(view) };
+            VALID
+        }
+        Err(result) => result,
+    }
+}
+
+/// The view points into `fr`, which is at least 24 bytes (28 with the FCS)
+fn parse_data_frame(fr: &[u8], includes_fcs: bool) -> Result<DataFrameView, u32> {
+    let length = fr.len() - if includes_fcs { 4 } else { 0 };
     if fr[0] != 0x08 && fr[0] != 0x88 {
-        return NOT_AWDL;
+        return Err(NOT_AWDL);
     }
     if fr[16..22] != AWDL_ADDRESS {
-        return NOT_AWDL;
+        return Err(NOT_AWDL);
     }
     if (fr[1] & 0xc7) != 0 || (fr[22] & 15) != 0 {
-        return UNSUPPORTED;
+        return Err(UNSUPPORTED);
     }
     let src = fr[10..16].iter().any(|&b| b != 0);
     let dst = fr[4..10].iter().any(|&b| b != 0);
     if !src || !dst || (fr[10] & 1) != 0 {
-        return MALFORMED;
+        return Err(MALFORMED);
     }
     let header = if fr[0] == 0x88 { 26 } else { 24 };
     if length < header {
-        return MALFORMED;
+        return Err(MALFORMED);
     }
     if header == 26 && (fr[24] & 0x80) != 0 {
-        return UNSUPPORTED;
+        return Err(UNSUPPORTED);
     }
-    let mut ip = Ipv6PayloadView { bytes: core::ptr::null(), length: 0, sequence: 0, min_extension: 0, presence: 0, low_latency: false };
-    let result = itl_awdl_parse_ipv6_data_payload(f.add(header), length - header, &mut ip);
-    if result != VALID {
-        return result;
+    // As itl_awdl_parse_ipv6_data_payload() on the body: under 8 bytes is malformed
+    let body = &fr[header..length];
+    if body.len() < 8 {
+        return Err(MALFORMED);
     }
-    *out = DataFrameView { ip, source: f.add(10), destination: f.add(4), wifi_sequence: read16(&fr[22..]) >> 4 };
-    VALID
+    let ip = parse_ipv6_data_payload(body)?;
+    Ok(DataFrameView { ip, source: fr[10..].as_ptr(), destination: fr[4..].as_ptr(), wifi_sequence: read16(&fr[22..]) >> 4 })
 }
 
 #[cfg(test)]

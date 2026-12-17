@@ -172,9 +172,11 @@ pub fn scan(data: &[u8], beacon: bool, chan: u8) -> IeScan {
 /// itl_ie_collect(): see struct itl_ie_scan
 #[no_mangle]
 pub unsafe extern "C" fn itl_ie_collect(data: *const u8, len: usize, beacon: bool, chan: u8, out: *mut IeScan) {
-    let Some(out) = out.as_mut() else { return };
-    let bytes: &[u8] = if data.is_null() || len == 0 { &[] } else { core::slice::from_raw_parts(data, len) };
-    *out = scan(bytes, beacon, chan);
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: the caller passes `len` readable bytes at `data` and a writable result
+    unsafe { out.write(scan(crate::ffi::bytes(data, len), beacon, chan)) }
 }
 
 #[cfg(test)]

@@ -88,9 +88,11 @@ pub fn scan(data: &[u8], allow_rsn: bool, allow_wpa: bool, mfp: bool) -> KeyData
 /// itl_keydata_scan(): see struct itl_keydata
 #[no_mangle]
 pub unsafe extern "C" fn itl_keydata_scan(data: *const u8, len: usize, allow_rsn: bool, allow_wpa: bool, mfp: bool, out: *mut KeyData) {
-    let Some(out) = out.as_mut() else { return };
-    let bytes: &[u8] = if data.is_null() || len == 0 { &[] } else { core::slice::from_raw_parts(data, len) };
-    *out = scan(bytes, allow_rsn, allow_wpa, mfp);
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: the caller passes `len` readable bytes at `data` and a writable result
+    unsafe { out.write(scan(crate::ffi::bytes(data, len), allow_rsn, allow_wpa, mfp)) }
 }
 
 #[cfg(test)]

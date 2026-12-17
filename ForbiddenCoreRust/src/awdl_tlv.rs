@@ -8,9 +8,7 @@ fn tlv16(f: &[u8], at: usize) -> usize {
     usize::from(f[at]) | (usize::from(f[at + 1]) << 8)
 }
 
-unsafe fn frame<'a>(p: *const u8, len: usize) -> &'a [u8] {
-    core::slice::from_raw_parts(p, len)
-}
+use crate::ffi::bytes;
 
 /// countActionTLVs(): `counts` has 256 entries, one per TLV type. Stops quietly at the first TLV that doesn't fit.
 #[no_mangle]
@@ -18,15 +16,21 @@ pub unsafe extern "C" fn itl_awdl_count_action_tlvs(counts: *mut u32, f: *const 
     if counts.is_null() || f.is_null() || length < FIRST_TLV {
         return;
     }
-    let f = frame(f, length);
+    // SAFETY: the caller passes `length` readable bytes at `f` and 256 counters at `counts`
+    let (f, counts) = unsafe { (bytes(f, length), &mut *counts.cast::<[u32; 256]>()) };
+    count_action_tlvs(counts, f);
+}
+
+fn count_action_tlvs(counts: &mut [u32; 256], f: &[u8]) {
+    let length = f.len();
     let mut offset = FIRST_TLV;
     while length - offset >= 3 {
         let count = tlv16(f, offset + 1);
         if count > length - offset - 3 {
             return;
         }
-        let c = counts.add(usize::from(f[offset]));
-        *c = (*c).wrapping_add(1);
+        let c = &mut counts[usize::from(f[offset])];
+        *c = c.wrapping_add(1);
         offset += 3 + count;
     }
 }
@@ -37,7 +41,19 @@ pub unsafe extern "C" fn itl_awdl_digest_action_tlvs(f: *const u8, length: usize
     if f.is_null() || digest.is_null() || bytes.is_null() || length < FIRST_TLV {
         return 0;
     }
-    let f = frame(f, length);
+    // SAFETY: the caller passes `length` readable bytes at `f`
+    let (n, d, total) = digest_action_tlvs(unsafe { crate::ffi::bytes(f, length) }, ty);
+    // SAFETY: the caller passes two writable u32
+    unsafe {
+        *digest = d;
+        *bytes = total;
+    }
+    n
+}
+
+/// (count, digest, total length) of the TLVs of type `ty`
+fn digest_action_tlvs(f: &[u8], ty: u8) -> (u32, u32, u32) {
+    let length = f.len();
     let (mut n, mut h, mut total) = (0u32, 2_166_136_261u32, 0u32);
     let mut offset = FIRST_TLV;
     while length - offset >= 3 {
@@ -55,9 +71,7 @@ pub unsafe extern "C" fn itl_awdl_digest_action_tlvs(f: *const u8, length: usize
         }
         offset += 3 + count;
     }
-    *digest = if n != 0 { h } else { 0 };
-    *bytes = total;
-    n
+    (n, if n != 0 { h } else { 0 }, total)
 }
 
 /// struct PeerSlots in AWDLObservation.hpp
@@ -77,16 +91,28 @@ pub unsafe extern "C" fn itl_awdl_peer_slots_from_action(f: *const u8, length: u
     if f.is_null() || out.is_null() || length < FIRST_TLV {
         return false;
     }
-    let f = frame(f, length);
+    // SAFETY: the caller passes `length` readable bytes at `f`
+    match peer_slots_from_action(unsafe { bytes(f, length) }) {
+        Some(s) => {
+            // SAFETY: the caller passes a writable PeerSlots
+            unsafe { out.write(s) };
+            true
+        }
+        None => false,
+    }
+}
+
+fn peer_slots_from_action(f: &[u8]) -> Option<PeerSlots> {
+    let length = f.len();
     let mut i = FIRST_TLV;
     while i + 3 <= length {
         let value = tlv16(f, i + 1);
         if i + 3 + value > length {
-            return false;
+            return None;
         }
         if f[i] == 18 {
             if value < 6 + 32 {
-                return false;
+                return None;
             }
             let mut s = PeerSlots { channel6: 0, channel149: 0, channel44: 0, channel36: 0, off: 0, other: 0 };
             for n in 0..16 {
@@ -99,12 +125,11 @@ pub unsafe extern "C" fn itl_awdl_peer_slots_from_action(f: *const u8, length: u
                     _ => s.other += 1,
                 }
             }
-            *out = s;
-            return true;
+            return Some(s);
         }
         i += 3 + value;
     }
-    false
+    None
 }
 
 const SEQ_ENTRIES: usize = 16;
@@ -125,23 +150,40 @@ pub struct PeerSyncInfo {
 /// unexpected is refused and `out` is untouched. `bad_sequence` (may be null) says a TLV 18 was seen and not accepted.
 #[no_mangle]
 pub unsafe extern "C" fn itl_awdl_peer_sync_from_action(f: *const u8, length: usize, out: *mut PeerSyncInfo, bad_sequence: *mut bool) -> bool {
+    let (info, bad) = if f.is_null() || out.is_null() || length < FIRST_TLV {
+        (None, false)
+    } else {
+        // SAFETY: the caller passes `length` readable bytes at `f`
+        peer_sync_from_action(unsafe { bytes(f, length) })
+    };
     if !bad_sequence.is_null() {
-        *bad_sequence = false;
+        // SAFETY: the caller passes a writable bool or null
+        unsafe { *bad_sequence = bad };
     }
-    if f.is_null() || out.is_null() || length < FIRST_TLV {
-        return false;
+    match info {
+        Some(info) => {
+            // SAFETY: the caller passes a writable PeerSyncInfo
+            unsafe { out.write(info) };
+            true
+        }
+        None => false,
     }
-    let f = frame(f, length);
+}
+
+/// The schedule, and whether a TLV 18 was seen and not accepted (what `bad_sequence` ends up as)
+fn peer_sync_from_action(f: &[u8]) -> (Option<PeerSyncInfo>, bool) {
+    let length = f.len();
+    let mut bad_sequence = false;
     let mut info = PeerSyncInfo { aw_counter: 0, down_counter_tu: 0, aw_period_tu: 0, channels: [0; SEQ_ENTRIES], aw_ext_tu: 0, aw_common_tu: 0, presence_mode: 0 };
     let (mut have_sync, mut have_seq) = (false, false);
     let mut i = FIRST_TLV;
     while i + 3 <= length {
         let n = tlv16(f, i + 1);
-        if f[i] == 18 && !bad_sequence.is_null() {
-            *bad_sequence = true;
+        if f[i] == 18 {
+            bad_sequence = true;
         }
         if i + 3 + n > length {
-            return false;
+            return (None, bad_sequence);
         }
         let v = &f[i + 3..i + 3 + n];
         let v16 = |at: usize| u16::from(v[at]) | (u16::from(v[at + 1]) << 8);
@@ -156,7 +198,7 @@ pub unsafe extern "C" fn itl_awdl_peer_sync_from_action(f: *const u8, length: us
         } else if f[i] == 18 {
             // Accept the two-byte layouts used by the local and captured schedules.
             if have_seq || n < 6 + 2 * SEQ_ENTRIES || v[0] != (SEQ_ENTRIES - 1) as u8 || (v[1] != 1 && v[1] != 3) || v[2] != 0 || v[3] != 3 || v[4] != 0xff || v[5] != 0xff {
-                return false;
+                return (None, bad_sequence);
             }
             for k in 0..SEQ_ENTRIES {
                 let (first, second) = (v[6 + 2 * k], v[7 + 2 * k]);
@@ -168,23 +210,20 @@ pub unsafe extern "C" fn itl_awdl_peer_sync_from_action(f: *const u8, length: us
                 if channel != 0 {
                     let class_ok = if channel <= 14 { (81..=84).contains(&op_class) } else { (115..=130).contains(&op_class) };
                     if channel > 177 || (v[1] == 3 && !class_ok) {
-                        return false;
+                        return (None, bad_sequence);
                     }
                 }
                 info.channels[k] = channel;
             }
             have_seq = true;
-            if !bad_sequence.is_null() {
-                *bad_sequence = false;
-            }
+            bad_sequence = false;
         }
         i += 3 + n;
     }
     if !have_sync || !have_seq {
-        return false;
+        return (None, bad_sequence);
     }
-    core::ptr::write(out, info);
-    true
+    (Some(info), bad_sequence)
 }
 
 /// masterIndicationWellFormed(): a complete run of TLVs ending exactly at `length` that holds an election v2 TLV (type 24,
@@ -194,7 +233,12 @@ pub unsafe extern "C" fn itl_awdl_master_indication_well_formed(source: *const u
     if source.is_null() || length == 0 {
         return false;
     }
-    let f = frame(source, length);
+    // SAFETY: the caller passes `length` readable bytes at `source`
+    master_indication_well_formed(unsafe { bytes(source, length) })
+}
+
+fn master_indication_well_formed(f: &[u8]) -> bool {
+    let length = f.len();
     let mut election = false;
     let mut offset = 0;
     while offset < length {

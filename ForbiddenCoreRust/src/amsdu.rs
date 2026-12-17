@@ -22,6 +22,10 @@ pub struct AmsduLimits {
     pub tx_buffer: usize,
 }
 
+/// The `count` lengths at `lengths`, or None for a null pointer with a non-zero count
+///
+/// # Safety
+/// Unless `count` is 0 or `lengths` is null, `lengths` points to `count` readable values.
 unsafe fn lengths_of<'a>(lengths: *const usize, count: u32) -> Option<&'a [usize]> {
     if count == 0 {
         return Some(&[]);
@@ -29,7 +33,8 @@ unsafe fn lengths_of<'a>(lengths: *const usize, count: u32) -> Option<&'a [usize
     if lengths.is_null() {
         return None;
     }
-    Some(core::slice::from_raw_parts(lengths, count as usize))
+    // SAFETY: the caller's contract above
+    Some(unsafe { core::slice::from_raw_parts(lengths, count as usize) })
 }
 
 fn mpdu_length(lengths: &[usize]) -> usize {
@@ -51,7 +56,8 @@ fn mpdu_length(lengths: &[usize]) -> usize {
 /// amsduMpduLength(): the MPDU length (FCS included) of an A-MSDU of frames with these lengths, 0 if any is too short
 #[no_mangle]
 pub unsafe extern "C" fn itl_amsdu_mpdu_length(lengths: *const usize, count: u32) -> usize {
-    match lengths_of(lengths, count) {
+    // SAFETY: the caller passes `count` lengths
+    match unsafe { lengths_of(lengths, count) } {
         Some(l) => mpdu_length(l),
         None => 0,
     }
@@ -64,11 +70,17 @@ fn may_use(l: &AmsduLimits, tid: u8) -> bool {
 /// amsduAllowed()
 #[no_mangle]
 pub unsafe extern "C" fn itl_amsdu_allowed(l: *const AmsduLimits, tid: u8, lengths: *const usize, count: u32) -> bool {
-    let Some(l) = l.as_ref() else { return false };
+    // SAFETY: the caller passes readable limits or null
+    let Some(l) = (unsafe { l.as_ref() }) else { return false };
     if count < 2 || count > MAX_SUBFRAMES || !may_use(l, tid) {
         return false;
     }
-    let Some(lengths) = lengths_of(lengths, count) else { return false };
+    // SAFETY: the caller passes `count` lengths
+    let Some(lengths) = (unsafe { lengths_of(lengths, count) }) else { return false };
+    allowed(l, lengths)
+}
+
+fn allowed(l: &AmsduLimits, lengths: &[usize]) -> bool {
     let mpdu = mpdu_length(lengths);
     if mpdu == 0 {
         return false;
@@ -80,11 +92,18 @@ pub unsafe extern "C" fn itl_amsdu_allowed(l: *const AmsduLimits, tid: u8, lengt
 /// amsduRoomForNext(): the longest next frame (24-byte header included) that may still join, or 0
 #[no_mangle]
 pub unsafe extern "C" fn itl_amsdu_room_for_next(l: *const AmsduLimits, tid: u8, lengths: *const usize, count: u32) -> usize {
-    let Some(l) = l.as_ref() else { return 0 };
+    // SAFETY: the caller passes readable limits or null
+    let Some(l) = (unsafe { l.as_ref() }) else { return 0 };
     if count < 1 || count + 1 > MAX_SUBFRAMES || !may_use(l, tid) {
         return 0;
     }
-    let Some(lengths) = lengths_of(lengths, count) else { return 0 };
+    // SAFETY: the caller passes `count` lengths
+    let Some(lengths) = (unsafe { lengths_of(lengths, count) }) else { return 0 };
+    room_for_next(l, lengths)
+}
+
+/// `lengths` is not empty
+fn room_for_next(l: &AmsduLimits, lengths: &[usize]) -> usize {
     let now = mpdu_length(lengths);
     if now == 0 {
         return 0;
@@ -117,7 +136,13 @@ pub unsafe extern "C" fn itl_amsdu_well_formed(f: *const u8, length: usize, max_
     if f.is_null() || length < QOS_HEADER + SUB_HEADER + 1 {
         return false;
     }
-    let f = core::slice::from_raw_parts(f, length);
+    // SAFETY: the caller passes `length` readable bytes at `f`
+    well_formed(unsafe { core::slice::from_raw_parts(f, length) }, max_subframes)
+}
+
+/// `f` is at least QOS_HEADER + SUB_HEADER + 1 bytes
+fn well_formed(f: &[u8], max_subframes: u32) -> bool {
+    let length = f.len();
     if f[0] != 0x88 || (f[1] & 0x03) != 0 || (f[24] & 0x80) == 0 || (f[4] & 1) != 0 {
         return false;
     }
@@ -153,16 +178,25 @@ pub unsafe extern "C" fn itl_amsdu_build(frames: *const *const u8, lengths: *con
     if frames.is_null() || lengths.is_null() || out.is_null() || count < 1 || count > 8 || tid >= 8 {
         return 0;
     }
-    let ptrs = core::slice::from_raw_parts(frames, count as usize);
-    let lens = core::slice::from_raw_parts(lengths, count as usize);
+    // SAFETY: the caller passes `count` frame pointers and `count` lengths
+    let (ptrs, lens) = unsafe { (core::slice::from_raw_parts(frames, count as usize), core::slice::from_raw_parts(lengths, count as usize)) };
+    let mut frames: [&[u8]; 8] = [&[]; 8];
     for i in 0..count as usize {
         if ptrs[i].is_null() || lens[i] <= DATA_HEADER {
             return 0;
         }
+        // SAFETY: frame i has lens[i] readable bytes
+        frames[i] = unsafe { core::slice::from_raw_parts(ptrs[i], lens[i]) };
     }
-    let first = core::slice::from_raw_parts(ptrs[0], lens[0]);
-    for i in 0..count as usize {
-        let f = core::slice::from_raw_parts(ptrs[i], lens[i]);
+    // SAFETY: the caller passes `capacity` writable bytes at `out`, apart from the frames
+    let out = unsafe { core::slice::from_raw_parts_mut(out, capacity) };
+    build(&frames[..count as usize], lens, tid, sequence, out)
+}
+
+/// `frames` holds 1 to 8 frames, each longer than DATA_HEADER, and `lens` their lengths. Writes nothing when it returns 0.
+fn build(frames: &[&[u8]], lens: &[usize], tid: u8, sequence: u16, out: &mut [u8]) -> usize {
+    let first = frames[0];
+    for f in frames {
         // plain no-DS unicast data
         if f[0] != 0x08 || (f[1] & 0x03) != 0 || (f[4] & 1) != 0 {
             return 0;
@@ -173,10 +207,10 @@ pub unsafe extern "C" fn itl_amsdu_build(frames: *const *const u8, lengths: *con
         }
     }
     let mpdu = mpdu_length(lens);
-    if mpdu == 0 || mpdu - FCS > capacity {
+    if mpdu == 0 || mpdu - FCS > out.len() {
         return 0;
     }
-    let o = core::slice::from_raw_parts_mut(out, mpdu - FCS);
+    let o = &mut out[..mpdu - FCS];
     o[..DATA_HEADER].copy_from_slice(&first[..DATA_HEADER]);
     o[0] = 0x88;
     let seq_ctl = (sequence & 0xfff) << 4;
@@ -185,16 +219,15 @@ pub unsafe extern "C" fn itl_amsdu_build(frames: *const *const u8, lengths: *con
     o[24] = (tid & 7) | 0x80;
     o[25] = 0;
     let mut at = QOS_HEADER;
-    for i in 0..count as usize {
-        let f = core::slice::from_raw_parts(ptrs[i], lens[i]);
-        let body = lens[i] - DATA_HEADER;
+    for (i, f) in frames.iter().enumerate() {
+        let body = f.len() - DATA_HEADER;
         o[at..at + 6].copy_from_slice(&f[4..10]); // DA = addr1 (no-DS)
         o[at + 6..at + 12].copy_from_slice(&f[10..16]); // SA = addr2
         o[at + 12] = (body >> 8) as u8;
         o[at + 13] = body as u8;
         o[at + SUB_HEADER..at + SUB_HEADER + body].copy_from_slice(&f[DATA_HEADER..]);
         at += SUB_HEADER + body;
-        if i + 1 < count as usize {
+        if i + 1 < frames.len() {
             let p = pad(SUB_HEADER + body);
             for b in &mut o[at..at + p] {
                 *b = 0;

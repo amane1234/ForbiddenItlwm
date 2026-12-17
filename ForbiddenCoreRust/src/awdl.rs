@@ -136,13 +136,7 @@ pub fn trim_zero_padding(frame: &[u8]) -> usize {
     }
 }
 
-unsafe fn bytes<'a>(p: *const u8, len: usize) -> &'a [u8] {
-    if p.is_null() || len == 0 {
-        &[]
-    } else {
-        core::slice::from_raw_parts(p, len)
-    }
-}
+use crate::ffi::bytes;
 
 /// ItlAWDL::parseAction(): a ParseResult; `out` is written only for VALID
 #[no_mangle]
@@ -150,9 +144,12 @@ pub unsafe extern "C" fn itl_awdl_parse_action(frame: *const u8, length: usize, 
     if frame.is_null() || out.is_null() {
         return NOT_AWDL;
     }
-    match parse_action(bytes(frame, length)) {
+    // SAFETY: the caller passes `length` readable bytes at `frame`
+    let frame = unsafe { bytes(frame, length) };
+    match parse_action(frame) {
         Ok(decoded) => {
-            *out = decoded;
+            // SAFETY: the caller passes a writable ActionFrame
+            unsafe { out.write(decoded) };
             VALID
         }
         Err(result) => result,
@@ -165,7 +162,8 @@ pub unsafe extern "C" fn itl_awdl_trim_zero_padding(frame: *const u8, length: us
     if frame.is_null() {
         return length;
     }
-    trim_zero_padding(bytes(frame, length))
+    // SAFETY: the caller passes `length` readable bytes at `frame`
+    trim_zero_padding(unsafe { bytes(frame, length) })
 }
 
 #[cfg(test)]
