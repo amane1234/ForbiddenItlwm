@@ -544,6 +544,9 @@ SInt32 AirportItlwm::itlVenturaStationRequest(UInt request, int cmd, IO80211Skyw
                 case 157:   // APPLE80211_IOC_GET_DEBUG_INFO; Ventura passes reqlen, 245192 bytes
                     if (!data) return kIOReturnBadArgument;
                     return ItlVenturaArg<apple80211_debug_command, 245192>::call(data, get, [&](apple80211_debug_command *p) { return setGET_DEBUG_INFO(interface, p); });
+                case 293:   // APPLE80211_IOC_COMPANION_SKYWALK_IF_CREATE; Ventura passes reqlen, 24 bytes
+                    if (!data) return kIOReturnBadArgument;
+                    return ItlVenturaArg<apple80211_companion_skywalk_if_create, 24>::call(data, get, [&](apple80211_companion_skywalk_if_create *p) { return awdl->setCOMPANION_SKYWALK_IF_CREATE(p); });
                 default:
                     return kIOReturnUnsupported;
             }

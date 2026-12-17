@@ -13304,6 +13304,8 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
         (ic->ic_state == IEEE80211_S_SCAN || (ic->ic_flags & IEEE80211_F_BGSCAN)
 #ifdef AIRPORT_WCL
          || ic->ic_wcl_scan_requested
+#else
+         || ic->ic_native_scan_active
 #endif
         );
 #ifdef AIRPORT_WCL
@@ -19091,6 +19093,7 @@ int ItlIwx::submitNativeScan()
     nativeScan.submitted = true;
     const bool connected = sc->sc_ic.ic_state == IEEE80211_S_RUN;
     sc->sc_flags |= connected ? IWX_FLAG_BGSCAN : IWX_FLAG_SCANNING;
+    sc->sc_ic.ic_native_scan_active = true;
     // bgscan controls the firmware's off-channel budget. Names and active/passive
     // policy come from the native request, independently of association state.
     nativeScanSubmitting = true;
@@ -19102,6 +19105,7 @@ int ItlIwx::submitNativeScan()
         nativeScan.submitted = false;
         nativeScan.finish(error);
         sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
+        sc->sc_ic.ic_native_scan_active = false;
     }
     return error;
 }
@@ -19119,6 +19123,7 @@ IOReturn ItlIwx::pollNativeScan(bool cancel)
         const uint32_t uid = nativeScan.uid;
         const bool submitted = nativeScan.submitted;
         nativeScan.cancel(ETIMEDOUT);
+        sc->sc_ic.ic_native_scan_active = false;
         if (submitted) {
             struct iwx_umac_scan_abort command = {};
             command.uid = htole32(uid);
@@ -25423,6 +25428,7 @@ iwx_stop(struct _ifnet *ifp)
     
 #ifndef AIRPORT_WCL
     nativeScan.reset(ECANCELED);
+    ic->ic_native_scan_active = false;
     nativeNormalScanInFlight = nativeScanSubmitting = nativeDeferredState = false;
 #endif
     sc->sc_flags |= IWX_FLAG_SHUTDOWN; /* Disallow new tasks. */
@@ -26287,6 +26293,7 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                     if (nativeScan.pending)
                         nativeScan.finish(notif->status == IWX_SCAN_OFFLOAD_COMPLETED ? 0 : ECANCELED);
                     nativeScan.draining = nativeScan.submitted = false;
+                    sc->sc_ic.ic_native_scan_active = false;
                     sc->sc_flags &= ~(IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN);
                     if (nativeDeferredState) {
                         nativeDeferredState = false;

@@ -185,4 +185,7 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # tests/awdl_scan_visibility.py runs it).
 # ITLAWDLTimeline: an AWDL action frame from an added peer is also counted (awdlTimelinePeerAction), for the
 # per-second timeline (a loop over the peer slots and one counter; every receive check and the hand-off are unchanged).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='dfeb2a193ea7da074ac8b4b62e46252ef7cd8463e27e713f3f24a061b6a1c188'
+# The MLD listener's link counts as hearing everything on its channel (awdlCoexHearsAll), and each unicast data frame
+# is timed for its BSSID rule (iwx_mld_awdl.h).
+# Non-WCL (Sonoma/Ventura): nativeScan sets ic_native_scan_active so directed scan beacons/probe responses pass ch6/coex isolation (WCL path unchanged).
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='753d0b39c6d781a4ddf478932ed04f70bb2ca25c638b2dbef926fb38e8833d05'

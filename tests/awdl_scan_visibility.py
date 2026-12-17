@@ -51,6 +51,8 @@ struct ieee80211com {
 #ifdef AIRPORT_WCL
     bool ic_wcl_scan_requested;
     bool ic_wcl_scan_active;   // the request's type; left set after a scan (#119)
+#else
+    bool ic_native_scan_active;
 #endif
 };
 struct Packet { uint8_t *data; size_t length; bool freed = false; };
@@ -90,6 +92,8 @@ int main() {
 #ifdef AIRPORT_WCL
         ic.ic_wcl_scan_requested = false;
         ic.ic_wcl_scan_active = false;
+#else
+        ic.ic_native_scan_active = false;
 #endif
         stationChannel.number = 36;
         awdlSchedCh6 = awdlSchedCh6Added = true;
@@ -118,12 +122,7 @@ int main() {
         return !packet.freed;
     };
 
-    const unsigned scanModes =
-#ifdef AIRPORT_WCL
-        4;
-#else
-        3;
-#endif
+    const unsigned scanModes = 4;
     for (unsigned mode = 0; mode < scanModes; ++mode) {
         for (unsigned channel : {6U, 44U, 149U}) {
             for (unsigned subtype : {0x80U, 0x50U, 0x40U, 0xd0U, 0x08U, 0x88U}) {
@@ -140,6 +139,9 @@ int main() {
                     // An active scan that has finished leaves ic_wcl_scan_active set: no exception from it (#119).
                     if (mode == 0)
                         ic.ic_wcl_scan_active = true;
+#else
+                    if (mode == 3)
+                        ic.ic_native_scan_active = true;
 #endif
                     const bool expected = mode != 0 && length >= 24 &&
                         (subtype == 0x80 || subtype == 0x50);
