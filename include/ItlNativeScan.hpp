@@ -34,10 +34,8 @@ inline bool decode(const void *buffer, size_t length, Request &out) {
     Request candidate = {};
     candidate.active = type != 2 && type != 3;
     candidate.restricted = count != 0;
-    if (type == 9) {
-        if (length < NativeSize) return false;
-        const uint32_t names = read32(p + ListCountOffset);
-        if (!names || names > 10) return false;
+    auto decodeList = [&](uint32_t names) -> bool {
+        if (names > 10) return false;
         for (uint32_t i = 0; i < names; ++i) {
             const uint8_t *entry = p + ListOffset + size_t(i) * ListStride;
             const uint32_t size = read32(entry + 4);
@@ -46,10 +44,21 @@ inline bool decode(const void *buffer, size_t length, Request &out) {
             memcpy(candidate.ssids[i].bytes, entry + 8, size);
         }
         candidate.count = uint8_t(names);
+        return true;
+    };
+    if (type == 9) {
+        if (length < NativeSize) return false;
+        const uint32_t names = read32(p + ListCountOffset);
+        if (!names || !decodeList(names)) return false;
     } else if (singleLength) {
         candidate.count = 1;
         candidate.ssids[0].length = uint8_t(singleLength);
         memcpy(candidate.ssids[0].bytes, p + 0x14, singleLength);
+    } else if (candidate.active && length >= NativeSize) {
+        // Ventura 22H730 (and Sonoma) airportd Instant Hotspot scans pass scan_type=1
+        // (ACTIVE) with singleLength=0 and the target SSID(s) in the list at +0x1314.
+        const uint32_t names = read32(p + ListCountOffset);
+        if (names && !decodeList(names)) return false;
     }
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t *entry = p + 0x48 + size_t(i) * 12;

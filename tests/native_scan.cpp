@@ -40,6 +40,16 @@ int main() {
     put(raw, 0x34, 2); assert(decode(raw.data(), 0x48, request) && !ssidMask(request));
     put(raw, 0x34, 1); put(raw, 0x10, 0);
     assert(decode(raw.data(), 0x48, request) && ssidMask(request) == 1); // wildcard probe
+    // Ventura Instant Hotspot: scan_type=1 (ACTIVE), singleLength=0, SSID list at +0x1314.
+    put(raw, ListCountOffset, 1);
+    put(raw, ListOffset, 1); put(raw, ListOffset + 4, 6);
+    memcpy(&raw[ListOffset + 8], "HotAP!", 6);
+    assert(decode(raw.data(), raw.size(), request) && request.active && request.count == 1);
+    assert(request.ssids[0].length == 6 && memcmp(request.ssids[0].bytes, "HotAP!", 6) == 0);
+    put(raw, ListCountOffset, 11);
+    assert(!decode(raw.data(), raw.size(), request));
+    put(raw, ListCountOffset, 0);
+    assert(decode(raw.data(), raw.size(), request) && request.active && request.count == 0);
     // The inherited declaration holds 128 channels; the native allocation holds 400.
     put(raw, 0x44, 400);
     put(raw, 0x48 + 399 * 12 + 4, 149);

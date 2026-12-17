@@ -598,6 +598,8 @@ SInt32 AirportItlwm::itlVenturaVirtualRequest(UInt request, int cmd, IO80211Virt
                 return awdl->getAWDL_SECONDARY_MASTER_CHANNEL(reinterpret_cast<apple80211_awdl_secondary_master_channel *>(data));
             case 208:   // APPLE80211_IOC_AWDL_AF_TX_MODE
                 return awdl->getAWDL_AF_TX_MODE(reinterpret_cast<apple80211_awdl_af_tx_mode *>(data));
+            case 344:   // APPLE80211_IOC_LLW_PARAMS
+                return awdl->getLLW_PARAMS(reinterpret_cast<apple80211_llw_params *>(data));
             default:
                 return kIOReturnUnsupported;
         }
@@ -652,6 +654,8 @@ SInt32 AirportItlwm::itlVenturaVirtualRequest(UInt request, int cmd, IO80211Virt
                 return awdl->setAWDL_DFSP_UCSA_CONFIG(reinterpret_cast<apple80211_awdl_dfsp_ucsa_config *>(data));
             case 342:   // APPLE80211_IOC_AWDL_OOB_SEC_PAYLOAD_REQUEST; Sonoma-identical caller buffer
                 return awdl->setAWDL_OOB_SEC_PAYLOAD_REQUEST(reinterpret_cast<apple80211_awdl_af_sec_payload_request *>(data));
+            case 344:   // APPLE80211_IOC_LLW_PARAMS; IO80211AWDLPeerManager::setLLWParams
+                return awdl->setLLW_PARAMS(reinterpret_cast<apple80211_llw_params *>(data));
             case 418:   // APPLE80211_IOC_PSF_DWELL; Sonoma-identical caller buffer
                 return awdl->setPSF_DWELL(reinterpret_cast<apple80211_awdl_psf_dwell_params *>(data));
             default:

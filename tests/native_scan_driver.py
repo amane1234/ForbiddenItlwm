@@ -143,7 +143,11 @@ assert 'ic->ic_native_scan_active' in net_in, 'ieee80211_recv_probe_resp must ho
 assert 'keep_hidden_probe_tlv' in net_in, 'hidden beacon must not overwrite probe-response ni_rsnie_tlv'
 ventura_ioctl = (root / 'ForbiddenItlwm/AirportVenturaIOCTL.cpp').read_text()
 assert 'case 293:' in ventura_ioctl and 'setCOMPANION_SKYWALK_IF_CREATE' in ventura_ioctl, 'Ventura must route ioctl 293 for llw0'
+assert 'case 344:' in ventura_ioctl and 'setLLW_PARAMS' in ventura_ioctl and 'getLLW_PARAMS' in ventura_ioctl, 'Ventura must route ioctl 344 for LLW_PARAMS'
 assert 'case 129:' in ventura_ioctl and 'getAWDL_SYNCHRONIZATION_CHANNEL_SEQUENCE' in ventura_ioctl, 'Ventura AWDL gets must stay routed'
+v2_src = (root / 'ForbiddenItlwm/AirportItlwmV2.cpp').read_text()
+llw_init = v2_src[v2_src.index('ItlLLWInterface::initializeNetwork'):v2_src.index('void ItlAWDLInterface::destroyCompanionLLW')]
+assert 'defined(ITL_VENTURA)' in llw_init, 'ItlLLWInterface must use packet poolType=1 on Ventura'
 with tempfile.TemporaryDirectory(prefix='native-scan-driver-') as directory:
     p = Path(directory)
     (p / 'test.cpp').write_text(program)

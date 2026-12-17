@@ -2407,7 +2407,7 @@ IOReturn ItlLLWInterface::initializeNetwork(IO80211Controller *controller,
     const IOSkywalkPacketBufferPool::PoolOptions rxOptions = {
         1024, 1024, kItlAWDLPacketBufferSize, 1, 4096, 0, 0
     };
-#if __IO80211_TARGET == __MAC_15_2 || __IO80211_TARGET == __MAC_14_4
+#if __IO80211_TARGET == __MAC_15_2 || __IO80211_TARGET == __MAC_14_4 || defined(ITL_VENTURA)
     UInt32 poolType = 1;
 #else
     UInt32 poolType = 0;
