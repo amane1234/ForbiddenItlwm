@@ -10240,15 +10240,15 @@ static void awdlStopTimers()
     task_del(systq, &awdlRxTaskEntry);
 }
 
-// ITLAWDLTimeline (with -itlawdlcoexprobe): the last 64 s, one entry per wall-clock second (UTC), of AWDL action frames
+// ITLAWDLCoexTimeline (with -itlawdlcoexprobe): the last 64 s, one entry per wall-clock second (UTC), of AWDL action frames
 // from an added peer, all AWDL action frames, frames handed to macOS, AWDL data frames, and our action frames
 // submitted / acked / failed, with S while RTG share held and A while the listener was added (AWDLTimeline.hpp).
 // Sampled from the coex TX task (at most every 113 ms), so a second with nothing received still shows as zeros.
-static ItlAWDL::Timeline awdlTimeline;
+static ItlAWDL::Timeline awdlCoexTimeline;
 static uint32_t awdlTimelinePeerAction;
-static char awdlTimelineText[ItlAWDL::kTimelineBuckets * 84];
+static char awdlCoexTimelineText[ItlAWDL::kTimelineBuckets * 84];
 
-static void awdlTimelineTick()
+static void awdlCoexTimelineTick()
 {
     if (!awdlCoexProbe)
         return;
@@ -10259,9 +10259,9 @@ static void awdlTimelineTick()
                                       awdlCoexTxSubmitted, awdlCoexTxOK, awdlCoexTxFailed};
     const uint8_t flags = uint8_t((awdlCoexPhyShared ? ItlAWDL::kTimelineShared : 0) |
                                   (awdlCoexAdded ? ItlAWDL::kTimelineAdded : 0));
-    if (awdlTimeline.tick(uint32_t(sec), c, flags)) {
-        awdlTimeline.format(awdlTimelineText, sizeof(awdlTimelineText));
-        IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLTimeline", awdlTimelineText);
+    if (awdlCoexTimeline.tick(uint32_t(sec), c, flags)) {
+        awdlCoexTimeline.format(awdlCoexTimelineText, sizeof(awdlCoexTimelineText));
+        IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLCoexTimeline", awdlCoexTimelineText);
     }
 }
 
@@ -10297,7 +10297,7 @@ awdlCoexTxTask(void *arg)
     struct ieee80211com *ic = &sc->sc_ic;
     const bool running = (IC2IFP(ic)->if_flags & IFF_RUNNING) && ic->ic_state == IEEE80211_S_RUN &&
         ic->ic_opmode == IEEE80211_M_STA && !(sc->sc_flags & (IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL));
-    awdlTimelineTick();
+    awdlCoexTimelineTick();
     // The firmware's notice is the only thing that moves the listener off channel 6, and it may never come: none in
     // the 2 h after the 2026-11-21 10:21 boot (ITLAWDLCoexCountryNotices 0), so AWDL stayed on 6 at 20 MHz and
     // macOS called the phone "discovered on 2.4GHz only ... outside bubble". Linux doesn't wait for it: it reads
