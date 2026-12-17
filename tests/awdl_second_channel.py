@@ -49,7 +49,7 @@ enum { IEEE80211_CHAN_DFS = 1, IEEE80211_CHAN_PASSIVE = 2, IEEE80211_CHAN_NOADHO
        IWX_PHY_VHT_CHANNEL_MODE20 = 0, IWX_PHY_VHT_CHANNEL_MODE80 = 2,
        IWX_FW_CTXT_ACTION_MODIFY = 2, kAwdlCoexPhyId = 1 };
 struct ieee80211_channel { unsigned ic_freq = 0, ic_flags = 0; };
-enum { IEEE80211_S_RUN = 4, IWX_FLAG_HW_ERR = 1, IWX_FLAG_SHUTDOWN = 2, IWX_FLAG_RFKILL = 4, kAwdlSchedCh6MacId = 4 };
+enum { IEEE80211_S_SCAN = 1, IEEE80211_S_RUN = 4, IWX_FLAG_HW_ERR = 1, IWX_FLAG_SHUTDOWN = 2, IWX_FLAG_RFKILL = 4, kAwdlSchedCh6MacId = 4 };
 struct ieee80211_node { ieee80211_channel *ni_chan = nullptr; };
 struct ieee80211com {
     int ic_state = IEEE80211_S_RUN;
@@ -101,7 +101,10 @@ static void awdlSchedSpPublish() {}
 static unsigned commands;
 static int commandError, mutation;
 static int iwx_phy_ctxt_cmd(iwx_softc *sc, iwx_phy_ctxt *, int, int, int, int);
-static bool awdlStopping, awdlSchedPaused;
+static bool awdlStopping, awdlSchedPaused, awdlUnassoc = false;
+static inline bool awdlCoexStateReady(const ieee80211com *ic) {
+    return ic->ic_state == IEEE80211_S_RUN || (awdlUnassoc && ic->ic_state == IEEE80211_S_SCAN);
+}
 static bool awdlSchedAwdlOff() { return false; }
 static int awdlSchedFollowArmedGen;
 static uint32_t awdlSchedFollowArmedToken, awdlSchedFollowArmedPlan, awdlSchedFollowArmedMac;

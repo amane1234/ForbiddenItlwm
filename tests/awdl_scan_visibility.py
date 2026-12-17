@@ -70,7 +70,7 @@ static size_t mbuf_len(Packet *m) { return m->length; }
 static void mbuf_freem(Packet *m) { assert(!m->freed); m->freed = true; }
 static unsigned ieee80211_chan2ieee(ieee80211com *, ieee80211_channel *c) { return c->number; }
 
-static bool awdlSchedCh6, awdlSchedCh6Added, awdlCoexProbe;
+static bool awdlSchedCh6, awdlSchedCh6Added, awdlCoexProbe, awdlUnassoc;
 static bool awdlCoexPromiscLive, awdlCoexPromiscUncertain, awdlRxMacMaskValid;
 static unsigned awdlRxMacMask, awdlCoexChannel;
 static unsigned awdlScanFramesPassed, awdlSchedCh6Dropped;

@@ -67,6 +67,7 @@ enum {
     IWX_FW_CMD_VER_UNKNOWN = 255,
     IWX_FLAG_SHUTDOWN = 1 << 0,
     IWX_FLAG_HW_ERR = 1 << 1,
+    IWX_FLAG_STA_ACTIVE = 1 << 2,
     IWX_MGMT_TID = 15,
     IWX_DEFAULT_QUEUE_SIZE = 256,
     IWX_STA_GENERAL_PURPOSE = 1,
@@ -78,6 +79,7 @@ enum {
     IWX_ADD_STA_STATUS_MASK = 255,
     IEEE80211_M_STA = 1,
     IEEE80211_M_MONITOR = 2,
+    IEEE80211_S_SCAN = 1,
     IEEE80211_S_RUN = 5,
 };
 
@@ -166,7 +168,10 @@ namespace ItlAWDL {
 static bool isPeerStation(unsigned s) { return s >= 3 && s <= 11; }
 }
 
-static bool awdlCoexTx = true, awdlCoexData = false, awdlStopping = false;
+static bool awdlCoexTx = true, awdlCoexData = false, awdlStopping = false, awdlUnassoc = false;
+static inline bool awdlCoexStateReady(const ieee80211com *ic) {
+    return ic->ic_state == IEEE80211_S_RUN || (awdlUnassoc && ic->ic_state == IEEE80211_S_SCAN);
+}
 static bool awdlSchedCh6Added = true, awdlCh6TxStaAdded = false, awdlCh6TxOff = false;
 static int awdlSchedCh6Gen = 1, awdlCh6TxGen = 1, awdlCh6TxQueue = -1;
 static uint32_t awdlCh6TxSetups = 0, awdlCh6TxErr = 0;
@@ -387,6 +392,28 @@ int main()
     ret = driver.awdlCh6TxSetup(&sc);
     assert(ret == EIO);
     assert(saw("flush:15:0xffff") && !saw("sta-remove:15"));
+
+    // 6. iwx_tvqm_enable_txq: fwqid 1 succeeds unassociated (awdlUnassoc, cmdver 12, !STA_ACTIVE)
+    //    even if first_data_qid == 1, and is rejected as queue-owned when STA_ACTIVE is set or awdlUnassoc is off.
+    resetEnv(sc, dma);
+    useRealTvqm = true;
+    awdlUnassoc = true;
+    cmdAssignQid = 1;
+    ret = driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, IWX_MONITOR_STA_ID);
+    assert(ret == 1);
+    resetEnv(sc, dma);
+    useRealTvqm = true;
+    awdlUnassoc = false;
+    cmdAssignQid = 1;
+    ret = driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, IWX_MONITOR_STA_ID);
+    assert(ret == -EIO && std::string(awdlCoexQueueStage) == "queue-owned");
+    resetEnv(sc, dma);
+    useRealTvqm = true;
+    awdlUnassoc = true;
+    sc.sc_flags = IWX_FLAG_STA_ACTIVE;
+    cmdAssignQid = 1;
+    ret = driver.iwx_tvqm_enable_txq(&sc, IWX_MGMT_TID, 0, IWX_DEFAULT_QUEUE_SIZE, IWX_MONITOR_STA_ID);
+    assert(ret == -EIO && std::string(awdlCoexQueueStage) == "queue-owned");
 
     std::puts("TVQM fail-path disable and awdlCh6TxSetup flush-before-REMOVE_STA: passed (host mocks only)");
     return 0;

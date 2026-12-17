@@ -59,7 +59,8 @@ struct iwx_phy_ctxt { int id = 0, color = 0; ieee80211_channel *channel = nullpt
 struct ieee80211_node {};
 struct iwx_node : ieee80211_node { iwx_phy_ctxt *in_phyctxt = nullptr; int in_id = 0, in_color = 0; };
 struct ieee80211com { ieee80211_state ic_state = IEEE80211_S_RUN;
-    ieee80211_node *ic_bss = nullptr; ieee80211_channel ic_channels[256]; };
+    ieee80211_node *ic_bss = nullptr; ieee80211_channel ic_channels[256];
+    bool ic_wcl_scan_in_progress = false; };
 struct Ring {};
 struct iwx_softc { ieee80211com sc_ic; int sc_generation = 7, sc_flags = 0;
     ieee80211_state ns_nstate = IEEE80211_S_AUTH; int ns_arg = 0, init_task = 0;
@@ -87,7 +88,11 @@ static bool awdlCoexAdded, awdlCoexTxStaAdded, awdlCoexInFlight, awdlCoexAddrApp
     awdlCoexMulti, awdlCoexMultiActive, awdlCoexMovePending, awdlCoexPromiscLive,
     awdlCoexPromiscUncertain,
     awdlCoexBaFilterOff, awdlCoexRemoveRequested, awdlStopping, awdlCoexLowLatency,
-    awdlCoexAddrKnown, awdlCoexTx, awdlCoexTxHalted;
+    awdlCoexAddrKnown, awdlCoexTx, awdlCoexTxHalted,
+    awdlUnassoc, awdlSchedSpActive, awdlSchedSpAwaitStart;
+static inline bool awdlCoexStateReady(const ieee80211com *ic) {
+    return ic->ic_state == IEEE80211_S_RUN || (awdlUnassoc && ic->ic_state == IEEE80211_S_SCAN);
+}
 // The unicast MI status hand-off (ItlIwx.cpp): counted only; its event posting isn't part of these tests.
 static unsigned awdlUmiInFlightDoneCalls;
 static void awdlUmiInFlightDone(bool) { ++awdlUmiInFlightDoneCalls; }
@@ -344,6 +349,23 @@ int main(int argc, char **argv) {
             assert(awdlCoexBrokenGeneration == sc.sc_generation);
             assert(driver->awdlCoexListener(&sc, true) == EIO);
         }
+        return 0;
+    }
+    if (scenario == "scan-auth-teardown") {
+        awdlUnassoc = true;
+        awdlCoexMulti = true;
+        awdlCoexMultiActive = true;
+        awdlCoexTxStaAdded = true;
+        awdlCoexQueue = 1;
+        node.in_phyctxt = nullptr;
+        sc.sc_ic.ic_state = IEEE80211_S_SCAN;
+        sc.ns_nstate = IEEE80211_S_AUTH;
+        ItlIwx::iwx_newstate_task(&sc);
+        before("sta-remove", "binding");
+        before("binding", "mac-remove");
+        before("mac-remove", "auth");
+        assert(!saw("run-stop") && !awdlCoexAdded && !awdlCoexMultiActive && !awdlCoexTxStaAdded);
+        assert(sc.sc_ic.ic_state == IEEE80211_S_AUTH && restarts == 0);
         return 0;
     }
     std::thread add;

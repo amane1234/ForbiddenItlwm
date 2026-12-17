@@ -453,6 +453,9 @@ struct ieee80211com {
     /* WCL: the system asked to join an access point already heard; end the full scan under way so it is chosen now. */
     void            (*ic_scan_abort)(struct ieee80211com *);
     bool ic_hw_rfkill;    // -itlwmrfkillpower: hardware RF-kill asserted, reported to macOS as radio power off
+    bool ic_awdl_unassoc_idle_scan; // -itlawdlunassoc: pause infinite S_SCAN loop when idle to yield radio to AWDL
+    bool ic_wcl_scan_in_progress;   // true while firmware scan is actually active in S_SCAN
+    bool ic_awdl_data_busy;         // true while unassociated AWDL data/bulk transfer is active
 #ifdef AIRPORT_WCL
     bool ic_wcl_mac_reconfig;
     bool ic_wcl_enterprise;
