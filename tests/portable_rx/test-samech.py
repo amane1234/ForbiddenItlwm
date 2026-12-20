@@ -194,4 +194,6 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # ITLAWDLTimeline: an AWDL action frame from an added peer is also counted (awdlTimelinePeerAction), for the
 # per-second timeline (a loop over the peer slots and one counter; every receive check and the hand-off are unchanged).
 # Non-WCL (Sonoma/Ventura): nativeScan sets ic_native_scan_active so directed scan beacons/probe responses pass ch6/coex isolation (WCL path unchanged).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='0578bd54cf961b69fc10ecde48a9428ac6d7193295280f937b0088c9b85ec0b6'
+# ITLAWDLCoexDataRxTids: each unicast data frame to this Mac is counted by its TID (one counter before the checks;
+# every receive check and the hand-off are unchanged).
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='b891ff3132eacc593d918185dc1310d26712a7de8390b16f5ff91836a31a1edf'
