@@ -9484,6 +9484,24 @@ static bool awdlSchedSyncTxGated()
         awdlSchedSp && !awdlSchedSpOff && !awdlSchedSharedChannel && !awdlSchedPaused;
 }
 
+// Ported from upstream 9596331e (without its timeline columns). -itlschedkeepalive (-itlschedkeepaliveoff turns it
+// off): Apple's peer code judges a peer by the RSSI of its action frames and stops routing to one below its edge for
+// about 12 s. An iPhone in its Idle schedule is on our channel in few entries, so our sync frames, held to the
+// follower's sessions, missed it and it removed the Mac mid-send. Each sync frame sent while the peer's schedule has
+// it on our channel is noted; after kAwdlKeepaliveGapUS without one, the next start of its AW there gets a sync
+// frame even outside a session.
+static bool awdlSchedKeepalive;
+static uint64_t awdlKeepaliveLastPresentUS;
+constexpr uint64_t kAwdlKeepaliveGapUS = 250000;
+// whether the schedule peer's sequence has it on our channel at `t` (offset 0 assumed until calibrated).
+static bool awdlPeerOnOurChannel(uint64_t t)
+{
+    if (!awdlCoexScheduleCurrent() || !awdlCoexPeerSchedule.timingUsable(t, true))
+        return false;
+    uint64_t into = 0;
+    return awdlCoexPeerSchedule.presentForTiming(awdlCoexPeerSchedule.eawAt(t, &into));
+}
+
 // whether macOS's MI bitmap allows the slot we are in (one bit per slot, either of the two 16-slot sequences).
 static bool awdlMiSlotAllowed(uint64_t nowUS)
 {
@@ -10033,10 +10051,18 @@ awdlCoexTxTask(void *arg)
                 awdlSyncFirstHoldMaxUS = held;
             awdlSyncFirstHoldSinceUS = 0;
         }
+        const bool keepaliveDue = awdlSchedKeepalive && awdlSchedSyncTxGated() && awdlCoexData &&
+            sinceSync >= kAwdlAwSyncMinGapUS && taskNowUS - awdlKeepaliveLastPresentUS >= kAwdlKeepaliveGapUS &&
+            awdlCoexScheduleCurrent() &&
+            awdlCoexPeerSchedule.inPresentAwStart(taskNowUS, kAwdlAwSyncWindowUS, true);
+        const bool inTxWindow = awdlSchedFollowTxWindow(taskNowUS);
         if (!syncHold && awdlCoexTxStaAdded && !awdlCoexInFlight && !awdlCoexTxHalted && !awdlStopping && awdlCoexAdded &&
-            taskNowUS >= awdlCoexTxPauseUntilUS && syncDue && awdlSchedFollowTxWindow(taskNowUS)) {
+            taskNowUS >= awdlCoexTxPauseUntilUS && (syncDue || keepaliveDue) && (keepaliveDue || inTxWindow)) {
             awdlCoexLastSyncUS = taskNowUS;
-            if (awdlSchedSyncTxGated())
+            if (awdlPeerOnOurChannel(taskNowUS))
+                awdlKeepaliveLastPresentUS = taskNowUS;
+            // upstream e3656687: not for out-of-session keepalives
+            if (awdlSchedSyncTxGated() && inTxWindow)
                 ++awdlSchedSyncTxInSession;
             if (awTimed)
                 ++awdlCoexAwSyncFrames;
@@ -10119,6 +10145,14 @@ awdlCoexTxTask(void *arg)
             !dataActive && awdlCoexScheduleCurrent()) {
             // Wake for the phone's next AW on our channel, not just every 20 ms.
             const uint64_t untilAW = awdlCoexPeerSchedule.usUntilPresentAw(timerNowUS, awdlCoexAwSyncAssume);
+            if (untilAW)
+                nextMS = MIN(nextMS, MAX(1U, unsigned(untilAW / 1000)));
+        }
+        if (awdlSchedKeepalive && running && awdlCoexGeneration == sc->sc_generation && awdlCoexData &&
+            awdlSchedSyncTxGated() && awdlCoexScheduleCurrent() &&
+            timerNowUS - awdlKeepaliveLastPresentUS + 20000 >= kAwdlKeepaliveGapUS) {
+            // a keepalive is (nearly) due: wake for the iPhone's next AW on our channel.
+            const uint64_t untilAW = awdlCoexPeerSchedule.usUntilPresentAw(timerNowUS, true);
             if (untilAW)
                 nextMS = MIN(nextMS, MAX(1U, unsigned(untilAW / 1000)));
         }
@@ -28668,6 +28702,8 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
             }
             awdlSchedSkew = itlResFlag("-itlschedskew", kItlResDiag);
             awdlSchedSyncTx = itlResFlag("-itlschedsynctx", kItlResWork);
+            awdlSchedKeepalive = awdlSchedSyncTx && itlResFlag("-itlschedkeepalive", kItlResWork) &&
+                !PE_parse_boot_argn("-itlschedkeepaliveoff", &dummy, sizeof(dummy));
             awdlSyncFirst = awdlSchedSyncTx && PE_parse_boot_argn("-itlschedsyncfirst", &dummy, sizeof(dummy));
             awdlSchedSafe = itlResFlag("-itlschedsafe", kItlResWork);
             {   // itlschedstartdelay=N s (0-60), default 3
