@@ -2,7 +2,7 @@
 //! Mach-O load commands read from memory that is not ours, so every address and size is checked before it is read.
 //! The memory comes from a callback (the kernel's own KC in the kext, a mapped KC file in the tests).
 
-use crate::ffi::{bytes, cstr};
+use crate::ffi::{bytes, cstr, slice, Out};
 use core::ffi::c_void;
 
 /// `len` readable bytes at `addr`, or null
@@ -42,15 +42,11 @@ struct Reader {
 
 impl Reader {
     /// `len` bytes at `addr`, or None
-    fn get<'a>(&self, addr: u64, len: u64) -> Option<&'a [u8]> {
-        // SAFETY: the callback's contract: null, or `len` readable bytes at the address that stay mapped meanwhile
-        let p = unsafe { (self.read)(self.ctx, addr, len) };
-        if p.is_null() {
-            return None;
-        }
-        let len = usize::try_from(len).ok()?;
-        // SAFETY: as above
-        Some(unsafe { bytes(p, len) })
+    fn get(&self, addr: u64, len: u64) -> Option<&[u8]> {
+        let n = usize::try_from(len).ok()?;
+        // SAFETY: the callback's contract: null, or `len` readable bytes at the address that stay mapped while this
+        // reader is used
+        unsafe { slice((self.read)(self.ctx, addr, len), n) }
     }
 }
 
@@ -82,7 +78,7 @@ fn each_command<'a>(c: &Commands<'a>, mut f: impl FnMut(u32, &'a [u8]) -> bool) 
 }
 
 /// the load commands of the Mach-O at `addr` with the given file type, all well formed
-fn commands<'a>(r: &Reader, addr: u64, filetype: u32) -> Option<Commands<'a>> {
+fn commands(r: &Reader, addr: u64, filetype: u32) -> Option<Commands<'_>> {
     let h = r.get(addr, 32)?;
     if rd32(h, 0) != MAGIC64 || rd32(h, 12) != filetype {
         return None;
@@ -223,18 +219,17 @@ pub unsafe extern "C" fn itl_btle_kc_find_symbol(
     kc_header: u64,
     entry_id: *const u8,
     symbol: *const u8,
-    value: *mut u64,
+    value: Option<Out<u64>>,
 ) -> u32 {
-    let (Some(read), false, false, false) = (read, entry_id.is_null(), symbol.is_null(), value.is_null()) else {
+    let (Some(read), false, false, Some(value)) = (read, entry_id.is_null(), symbol.is_null(), value) else {
         return NO_HEADER;
     };
-    // SAFETY: the caller passes writable `value`, NUL-terminated strings, and a reader that keeps its contract
+    // SAFETY: the caller passes NUL-terminated strings (and a reader that keeps its contract, see Reader::get)
     let (id, name) = unsafe { (cstr(entry_id), cstr(symbol)) };
-    unsafe { value.write(0) };
+    value.write(0);
     match find_symbol(&Reader { ctx, read }, kc_header, id, name) {
         Ok(v) => {
-            // SAFETY: as above
-            unsafe { value.write(v) };
+            value.write(v);
             FOUND
         }
         Err(why) => why,
@@ -245,21 +240,21 @@ pub unsafe extern "C" fn itl_btle_kc_find_symbol(
 #[no_mangle]
 pub unsafe extern "C" fn itl_btle_route_by_address_would_panic(code: *const u8) -> bool {
     // SAFETY: the caller passes the function's code: 1 readable byte, and 6 when the first is 0xff
-    let first = unsafe { bytes(code, 1) };
-    match first.first() {
-        Some(0xe9) => true,
-        Some(0xff) => {
-            // SAFETY: as above
-            let c = unsafe { bytes(code, 6) };
-            c[1] == 0x25 && u32::from_le_bytes([c[2], c[3], c[4], c[5]]) != 0
+    let code = unsafe {
+        match bytes(code, 1) {
+            [0xff] => bytes(code, 6),
+            first => first,
         }
+    };
+    match *code {
+        [0xe9, ..] => true,
+        [0xff, 0x25, a, b, c, d] => u32::from_le_bytes([a, b, c, d]) != 0,
         _ => false,
     }
 }
 
 /// multiRouteWouldPanic(): a short jump (E9) already at the function
 #[no_mangle]
-pub unsafe extern "C" fn itl_btle_multi_route_would_panic(code: *const u8) -> bool {
-    // SAFETY: the caller passes the function's code: 1 readable byte
-    unsafe { bytes(code, 1) }.first() == Some(&0xe9)
+pub extern "C" fn itl_btle_multi_route_would_panic(code: Option<&u8>) -> bool {
+    code == Some(&0xe9)
 }

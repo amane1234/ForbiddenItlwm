@@ -3,7 +3,7 @@
 //! step. HCI commands are opcode (little-endian), a length byte and the parameters; events are code, length, then the
 //! parameters.
 
-use crate::ffi::{bytes, bytes_mut};
+use crate::ffi::{bytes, slice_mut, Out};
 
 const OP_VENDOR_LE_META: u16 = 0xfce9;
 const OP_RESOLVING_ADD: u16 = 0x2027;
@@ -101,12 +101,11 @@ fn translate_irk_command(cmd: &[u8]) -> IrkTranslation {
 
 /// translateIrkCommand(): `out` is always written (all zero when the command is none of ours)
 #[no_mangle]
-pub unsafe extern "C" fn itl_btle_translate_irk_command(cmd: *const u8, len: usize, out: *mut IrkTranslation) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: the caller passes `len` readable bytes at `cmd` and a writable struct at `out`
-    unsafe { out.write(translate_irk_command(bytes(cmd, len))) };
+pub unsafe extern "C" fn itl_btle_translate_irk_command(cmd: *const u8, len: usize, out: Option<Out<IrkTranslation>>) {
+    let Some(out) = out else { return };
+    // SAFETY: the caller passes `len` readable bytes at `cmd`
+    let cmd = unsafe { bytes(cmd, len) };
+    out.write(translate_irk_command(cmd));
 }
 
 /// irkCompletionStatus(): the status of a Command Complete for `op`, or -1
@@ -189,14 +188,11 @@ fn extract_adv_rpas(event: &[u8], rpas: &mut [[u8; 6]]) -> usize {
 
 /// extractAdvRpas(): `rpas` has room for `max_rpas` 6-byte addresses; returns how many were written
 #[no_mangle]
-pub unsafe extern "C" fn itl_btle_extract_adv_rpas(event: *const u8, size: usize, rpas: *mut u8, max_rpas: usize) -> usize {
-    if event.is_null() || rpas.is_null() || max_rpas == 0 {
+pub unsafe extern "C" fn itl_btle_extract_adv_rpas(event: *const u8, size: usize, rpas: *mut [u8; 6], max_rpas: usize) -> usize {
+    if max_rpas.checked_mul(6).is_none() {
         return 0;
     }
-    let Some(total) = max_rpas.checked_mul(6) else { return 0 };
     // SAFETY: the caller passes `size` readable bytes at `event` and room for `max_rpas` addresses at `rpas`
-    let (event, out) = unsafe { (bytes(event, size), bytes_mut(rpas, total)) };
-    // SAFETY: `out` is `max_rpas` * 6 bytes, and [u8; 6] has the alignment of u8
-    let out = unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<[u8; 6]>(), max_rpas) };
-    extract_adv_rpas(event, out)
+    let (event, rpas) = unsafe { (bytes(event, size), slice_mut(rpas, max_rpas)) };
+    rpas.map_or(0, |rpas| extract_adv_rpas(event, rpas))
 }

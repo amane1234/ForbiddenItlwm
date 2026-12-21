@@ -6,6 +6,8 @@
 //! One walk returns the offsets of everything those three handlers look for (the last of each kind, as the C
 //! loops did; the first two for RSN elements), and each handler uses the ones it needs.
 
+use crate::ffi::{bytes, Out};
+
 /// IEEE80211_ELEMID_*
 const ELEMID_VENDOR: u8 = 221;
 const ELEMID_RSN: u8 = 48;
@@ -87,12 +89,11 @@ pub fn scan(data: &[u8], allow_rsn: bool, allow_wpa: bool, mfp: bool) -> KeyData
 
 /// itl_keydata_scan(): see struct itl_keydata
 #[no_mangle]
-pub unsafe extern "C" fn itl_keydata_scan(data: *const u8, len: usize, allow_rsn: bool, allow_wpa: bool, mfp: bool, out: *mut KeyData) {
-    if out.is_null() {
-        return;
-    }
-    // SAFETY: the caller passes `len` readable bytes at `data` and a writable result
-    unsafe { out.write(scan(crate::ffi::bytes(data, len), allow_rsn, allow_wpa, mfp)) }
+pub unsafe extern "C" fn itl_keydata_scan(data: *const u8, len: usize, allow_rsn: bool, allow_wpa: bool, mfp: bool, out: Option<Out<KeyData>>) {
+    let Some(out) = out else { return };
+    // SAFETY: the caller passes `len` readable bytes at `data`
+    let data = unsafe { bytes(data, len) };
+    out.write(scan(data, allow_rsn, allow_wpa, mfp));
 }
 
 #[cfg(test)]

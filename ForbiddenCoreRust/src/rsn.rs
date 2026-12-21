@@ -90,9 +90,8 @@ pub fn akm(selector: &[u8]) -> u32 {
     AKM_NONE
 }
 
-/// ieee80211_parse_rsn_body(): an IEEE80211_STATUS_* value; `base` is where `data` starts in memory, for
-/// rsn_pmkids
-pub fn parse_body(data: &[u8], base: *const u8, rsn: &mut RsnParams) -> i32 {
+/// ieee80211_parse_rsn_body(): an IEEE80211_STATUS_* value; rsn_pmkids points into `data`
+pub fn parse_body(data: &[u8], rsn: &mut RsnParams) -> i32 {
     let len = data.len();
     if len < 2 {
         return STATUS_IE_INVALID;
@@ -193,7 +192,7 @@ pub fn parse_body(data: &[u8], base: *const u8, rsn: &mut RsnParams) -> i32 {
     }
     rsn.rsn_npmkids = s as u8;
     if s != 0 {
-        rsn.rsn_pmkids = base.wrapping_add(pos);
+        rsn.rsn_pmkids = data[pos..].as_ptr();
         pos += s * PMKID_LEN;
     }
 
@@ -210,14 +209,10 @@ pub fn parse_body(data: &[u8], base: *const u8, rsn: &mut RsnParams) -> i32 {
 
 /// ieee80211_parse_rsn_body(): `rsn` is filled as far as the element goes
 #[no_mangle]
-pub unsafe extern "C" fn itl_rsn_parse_body(frm: *const u8, len: u32, rsn: *mut RsnParams) -> i32 {
-    // SAFETY: the caller passes an initialised RsnParams that nothing else uses during the call
-    let Some(rsn) = (unsafe { rsn.as_mut() }) else { return STATUS_IE_INVALID };
-    if frm.is_null() {
-        return STATUS_IE_INVALID;
-    }
-    // SAFETY: the caller passes `len` readable bytes at `frm`
-    parse_body(unsafe { core::slice::from_raw_parts(frm, len as usize) }, frm, rsn)
+pub unsafe extern "C" fn itl_rsn_parse_body(frm: *const u8, len: u32, rsn: Option<&mut RsnParams>) -> i32 {
+    let Some(rsn) = rsn else { return STATUS_IE_INVALID };
+    // SAFETY: the caller passes `len` readable bytes at `frm`; a null `frm` is an element too short to be valid
+    parse_body(unsafe { crate::ffi::bytes(frm, len as usize) }, rsn)
 }
 
 #[cfg(test)]
@@ -244,7 +239,7 @@ mod tests {
         // version 1, CCMP group, one CCMP pairwise, one PSK, caps 0
         let e = [1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0];
         let mut r = params();
-        assert_eq!(parse_body(&e, e.as_ptr(), &mut r), STATUS_SUCCESS);
+        assert_eq!(parse_body(&e, &mut r), STATUS_SUCCESS);
         assert_eq!((r.rsn_groupcipher, r.rsn_ciphers, r.rsn_akms, r.rsn_caps), (CIPHER_CCMP, CIPHER_CCMP, AKM_PSK, 0));
         assert_eq!(r.rsnxe_caps, 0x5a);
     }
@@ -255,14 +250,14 @@ mod tests {
         let mut e = vec![1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0, 1, 1];
         e.extend_from_slice(&[7u8; 16]);
         let mut r = params();
-        assert_eq!(parse_body(&e, e.as_ptr(), &mut r), STATUS_IE_INVALID);
+        assert_eq!(parse_body(&e, &mut r), STATUS_IE_INVALID);
         assert_eq!(r.rsn_npmkids, 0);
         // a count that fits is still read
         let n = e.len();
         e[20] = 1;
         e[21] = 0;
         let mut r = params();
-        assert_eq!(parse_body(&e[..n], e.as_ptr(), &mut r), STATUS_SUCCESS);
+        assert_eq!(parse_body(&e[..n], &mut r), STATUS_SUCCESS);
         assert_eq!(r.rsn_npmkids, 1);
     }
 
@@ -271,7 +266,7 @@ mod tests {
         let e = [1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0x00, 0x0f, 0xac, 6];
         for n in 0..=e.len() {
             let mut r = params();
-            let _ = parse_body(&e[..n], e.as_ptr(), &mut r);
+            let _ = parse_body(&e[..n], &mut r);
         }
     }
 }

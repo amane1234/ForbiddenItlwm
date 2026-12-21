@@ -3,7 +3,7 @@
 //! including which refusal leaves the caller's output untouched. The frames are 802.11 management frames
 //! (0xd0 in byte 0, receiver at 4, transmitter at 10, BSSID at 16), category 3 (Block Ack) at byte 24.
 
-use crate::ffi::bytes;
+use crate::ffi::{bytes, Out};
 
 const BA_WINDOW_MAX: u16 = 64;
 const ADDBA_LENGTH: usize = 33;
@@ -38,11 +38,11 @@ fn le16(f: &[u8], at: usize) -> u16 {
 }
 
 /// a management action frame of category 3 and `action`, to `own`, at least `min` bytes long
-fn is_ba_action(f: &[u8], own: &[u8], min: usize, action: u8) -> bool {
-    f.len() >= min && own.len() >= 6 && f[0] == 0xd0 && f[4..10] == own[..6] && f[24] == 3 && f[25] == action
+fn is_ba_action(f: &[u8], own: &[u8; 6], min: usize, action: u8) -> bool {
+    f.len() >= min && f[0] == 0xd0 && f[4..10] == *own && f[24] == 3 && f[25] == action
 }
 
-fn parse_addba_request(f: &[u8], own: &[u8]) -> Option<AddbaRequest> {
+fn parse_addba_request(f: &[u8], own: &[u8; 6]) -> Option<AddbaRequest> {
     if !is_ba_action(f, own, 33, 0) {
         return None;
     }
@@ -64,7 +64,7 @@ fn parse_addba_request(f: &[u8], own: &[u8]) -> Option<AddbaRequest> {
     })
 }
 
-fn parse_addba_answer(f: &[u8], own: &[u8]) -> Option<AddbaAnswer> {
+fn parse_addba_answer(f: &[u8], own: &[u8; 6]) -> Option<AddbaAnswer> {
     if !is_ba_action(f, own, 33, 1) {
         return None;
     }
@@ -79,7 +79,7 @@ fn parse_addba_answer(f: &[u8], own: &[u8]) -> Option<AddbaAnswer> {
     })
 }
 
-fn parse_delba(f: &[u8], own: &[u8]) -> Option<(bool, u8)> {
+fn parse_delba(f: &[u8], own: &[u8; 6]) -> Option<(bool, u8)> {
     if !is_ba_action(f, own, 28, 2) {
         return None;
     }
@@ -89,16 +89,13 @@ fn parse_delba(f: &[u8], own: &[u8]) -> Option<(bool, u8)> {
 
 /// parseAddbaRequest(): `own` is the 6-byte address the frame must be sent to; `out` is written only on success
 #[no_mangle]
-pub unsafe extern "C" fn itl_ba_parse_addba_request(f: *const u8, length: usize, own: *const u8, out: *mut AddbaRequest) -> bool {
-    if f.is_null() || own.is_null() || out.is_null() {
-        return false;
-    }
-    // SAFETY: the caller passes `length` readable bytes at `f`, 6 at `own` and a writable struct at `out`
-    let (f, own) = unsafe { (bytes(f, length), bytes(own, 6)) };
+pub unsafe extern "C" fn itl_ba_parse_addba_request(f: *const u8, length: usize, own: Option<&[u8; 6]>, out: Option<Out<AddbaRequest>>) -> bool {
+    let (Some(own), Some(out)) = (own, out) else { return false };
+    // SAFETY: the caller passes `length` readable bytes at `f`
+    let f = unsafe { bytes(f, length) };
     match parse_addba_request(f, own) {
         Some(r) => {
-            // SAFETY: as above
-            unsafe { out.write(r) };
+            out.write(r);
             true
         }
         None => false,
@@ -107,16 +104,13 @@ pub unsafe extern "C" fn itl_ba_parse_addba_request(f: *const u8, length: usize,
 
 /// parseAddbaAnswer(): as above
 #[no_mangle]
-pub unsafe extern "C" fn itl_ba_parse_addba_answer(f: *const u8, length: usize, own: *const u8, out: *mut AddbaAnswer) -> bool {
-    if f.is_null() || own.is_null() || out.is_null() {
-        return false;
-    }
+pub unsafe extern "C" fn itl_ba_parse_addba_answer(f: *const u8, length: usize, own: Option<&[u8; 6]>, out: Option<Out<AddbaAnswer>>) -> bool {
+    let (Some(own), Some(out)) = (own, out) else { return false };
     // SAFETY: as itl_ba_parse_addba_request
-    let (f, own) = unsafe { (bytes(f, length), bytes(own, 6)) };
+    let f = unsafe { bytes(f, length) };
     match parse_addba_answer(f, own) {
         Some(r) => {
-            // SAFETY: as above
-            unsafe { out.write(r) };
+            out.write(r);
             true
         }
         None => false,
@@ -128,22 +122,17 @@ pub unsafe extern "C" fn itl_ba_parse_addba_answer(f: *const u8, length: usize, 
 pub unsafe extern "C" fn itl_ba_parse_delba(
     f: *const u8,
     length: usize,
-    own: *const u8,
-    peer_was_sender: *mut bool,
-    tid: *mut u8,
+    own: Option<&[u8; 6]>,
+    peer_was_sender: Option<Out<bool>>,
+    tid: Option<Out<u8>>,
 ) -> bool {
-    if f.is_null() || own.is_null() || peer_was_sender.is_null() || tid.is_null() {
-        return false;
-    }
-    // SAFETY: as itl_ba_parse_addba_request; the two outputs are writable
-    let (f, own) = unsafe { (bytes(f, length), bytes(own, 6)) };
+    let (Some(own), Some(peer_was_sender), Some(tid)) = (own, peer_was_sender, tid) else { return false };
+    // SAFETY: as itl_ba_parse_addba_request
+    let f = unsafe { bytes(f, length) };
     match parse_delba(f, own) {
         Some((sender, t)) => {
-            // SAFETY: as above
-            unsafe {
-                peer_was_sender.write(sender);
-                tid.write(t);
-            }
+            peer_was_sender.write(sender);
+            tid.write(t);
             true
         }
         None => false,

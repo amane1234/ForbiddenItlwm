@@ -2,6 +2,8 @@
 // Built into the kext when ITL_RUST is defined (tools/build.py; `--no-rust` builds the C++ originals, which stay
 // in the headers under #else). Every function is the same as the C++ one it replaces, step for step;
 // tests/awdl_parser_diff.cpp compares them.
+// A null pointer is refused or read as an empty buffer. Rust takes the others as references, so they must be aligned, and
+// what a function writes through one pointer must not overlap what another one points to.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
