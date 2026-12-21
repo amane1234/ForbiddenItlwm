@@ -22,7 +22,7 @@ constexpr size_t kServiceMergeFrameMax = 1500;
 // start of the TLV, header included).
 inline bool readServiceUpdateIndicator(const uint8_t *f, size_t length, uint16_t *sui) {
 #if defined(ITL_RUST)
-    return itl_awdl_read_service_update_indicator(f, length, sui);
+    return itl_awdl_read_service_update_indicator({f, length}, sui);
 #else
     if (!f || !sui || length < kActionTlvStart) return false;
     size_t offset = kActionTlvStart;

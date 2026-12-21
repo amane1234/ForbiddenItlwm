@@ -80,7 +80,7 @@ static void compare(const uint8_t *data, size_t length) {
     memset(&b, 0x5a, sizeof(b));
     ItlAWDLRef::ActionFrame sentinel = a;
     auto ra = ItlAWDLRef::parseAction(data, length, &a);
-    auto rb = itl_awdl_parse_action(data, length, reinterpret_cast<itl_awdl_action_frame *>(&b));
+    auto rb = itl_awdl_parse_action({data, length}, reinterpret_cast<itl_awdl_action_frame *>(&b));
     assert(uint32_t(ra) == rb);
     if (ra == ItlAWDLRef::ParseResult::Valid) {
         // padding bytes are not part of the result
@@ -97,7 +97,7 @@ static void compare(const uint8_t *data, size_t length) {
         else ++notawdl;
     }
     size_t ta = ItlAWDLRef::trimZeroPadding(data, length);
-    size_t tb = itl_awdl_trim_zero_padding(data, length);
+    size_t tb = itl_awdl_trim_zero_padding({data, length});
     assert(ta == tb);
     if (ta != length) ++trimmed;
     ++checks;
@@ -107,11 +107,11 @@ int main(int argc, char **argv) {
     unsigned long cases = argc > 1 ? strtoul(argv[1], nullptr, 10) : 300000;
     // null pointers and empty frames
     ItlAWDLRef::ActionFrame o;
-    assert(uint32_t(ItlAWDLRef::parseAction(nullptr, 100, &o)) == itl_awdl_parse_action(nullptr, 100, (itl_awdl_action_frame *)&o));
+    assert(uint32_t(ItlAWDLRef::parseAction(nullptr, 100, &o)) == itl_awdl_parse_action({nullptr, 100}, (itl_awdl_action_frame *)&o));
     uint8_t one = 0;
-    assert(uint32_t(ItlAWDLRef::parseAction(&one, 0, &o)) == itl_awdl_parse_action(&one, 0, (itl_awdl_action_frame *)&o));
-    assert(uint32_t(ItlAWDLRef::parseAction(&one, 1, nullptr)) == itl_awdl_parse_action(&one, 1, nullptr));
-    assert(ItlAWDLRef::trimZeroPadding(nullptr, 64) == itl_awdl_trim_zero_padding(nullptr, 64));
+    assert(uint32_t(ItlAWDLRef::parseAction(&one, 0, &o)) == itl_awdl_parse_action({&one, 0}, (itl_awdl_action_frame *)&o));
+    assert(uint32_t(ItlAWDLRef::parseAction(&one, 1, nullptr)) == itl_awdl_parse_action({&one, 1}, nullptr));
+    assert(ItlAWDLRef::trimZeroPadding(nullptr, 64) == itl_awdl_trim_zero_padding({nullptr, 64}));
     for (unsigned long i = 0; i < cases; ++i) {
         auto f = randomFrame();
         // an exact-size heap copy, so the sanitizer sees any read past the end

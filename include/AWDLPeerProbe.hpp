@@ -146,7 +146,7 @@ inline bool extendWithPeerTLVs(uint8_t *tlvs, size_t *length, size_t capacity, c
 // to be stored and broadcast. It doesn't make a wrong pointer safe to read.
 inline bool masterIndicationWellFormed(const uint8_t *source, size_t length) {
 #if defined(ITL_RUST)
-    return itl_awdl_master_indication_well_formed(source, length);
+    return itl_awdl_master_indication_well_formed({source, length});
 #else
     if (!source || !length) return false;
     bool election = false;

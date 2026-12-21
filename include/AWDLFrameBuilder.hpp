@@ -50,7 +50,7 @@ inline BuildResult buildTransportProbe(const uint8_t *source, uint32_t time,
                                       uint8_t *output, size_t available, size_t *written)
 {
 #if defined(ITL_RUST)
-    return BuildResult(itl_awdl_build_transport_probe(source, time, output, available, written));
+    return BuildResult(itl_awdl_build_transport_probe(source, time, {output, available}, written));
 #else
     if (!source || !output || !written) return BuildResult::Invalid;
     uint8_t local[6];
@@ -81,7 +81,7 @@ inline BuildResult buildLocalFrame(const LocalFrame &p, uint8_t *output,
                                   size_t available, size_t *written)
 {
 #if defined(ITL_RUST)
-    return BuildResult(itl_awdl_build_local_frame(reinterpret_cast<const itl_awdl_local_frame *>(&p), output, available, written));
+    return BuildResult(itl_awdl_build_local_frame(reinterpret_cast<const itl_awdl_local_frame *>(&p), {output, available}, written));
 #else
     bool nonzero = false, receiverSet = false;
     for (unsigned i = 0; i < 6; ++i) {
@@ -131,7 +131,7 @@ inline BuildResult buildLocalFrame(const LocalFrame &p, uint8_t *output,
 // Broadcom card's frames on channel 6 say 6/6 (frame parity report, fix 2). Only a frame from buildLocalFrame.
 inline bool setSyncFrameChannel(uint8_t *frame, size_t length, uint8_t channel) {
 #if defined(ITL_RUST)
-    return itl_awdl_set_sync_frame_channel(frame, length, channel);
+    return itl_awdl_set_sync_frame_channel({frame, length}, channel);
 #else
     if (!frame || !channel || length < 47 || frame[0] != 0xd0 || frame[24] != 0x7f || frame[40] != 4 ||
         size_t(frame[41] | (frame[42] << 8)) < 4)
@@ -145,7 +145,7 @@ inline bool setSyncFrameChannel(uint8_t *frame, size_t length, uint8_t channel) 
 // stamps it as the frame leaves, 46 to 5112 us after the target time (frame parity report, fix 3).
 inline bool setSyncFramePhyTime(uint8_t *frame, size_t length, uint32_t phyTime) {
 #if defined(ITL_RUST)
-    return itl_awdl_set_sync_frame_phy_time(frame, length, phyTime);
+    return itl_awdl_set_sync_frame_phy_time({frame, length}, phyTime);
 #else
     if (!frame || length < 40 || frame[0] != 0xd0 || frame[24] != 0x7f) return false;
     write32(frame+32, phyTime);

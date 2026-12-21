@@ -13,6 +13,18 @@
 extern "C" {
 #endif
 
+// A buffer and its length, always passed together: `length` (`count`) readable or writable elements, or null, which counts
+// as empty or is refused. ForbiddenCoreRust reads these structs as its Slice and SliceMut (src/ffi.rs).
+struct itl_bytes { const uint8_t *data; size_t length; };
+struct itl_bytes_mut { uint8_t *data; size_t length; };
+struct itl_sizes { const size_t *data; size_t count; };
+struct itl_addresses_mut { uint8_t *data; size_t count; }; // `count` 6-byte addresses
+// the bytes of a NUL-terminated string, without the NUL
+static inline struct itl_bytes itl_cstring(const char *s) {
+    struct itl_bytes b = { (const uint8_t *)s, s ? __builtin_strlen(s) : 0 };
+    return b;
+}
+
 // ItlAWDL::ActionFrame (AWDLFrameParser.hpp); the header checks that the layout is the same
 struct itl_awdl_action_frame {
     uint8_t subtype;
@@ -29,9 +41,9 @@ struct itl_awdl_action_frame {
 };
 
 // ItlAWDL::ParseResult: 0 NotAWDL, 1 Malformed, 2 Unsupported, 3 Valid. `out` is written only for Valid.
-uint32_t itl_awdl_parse_action(const uint8_t *frame, size_t length, struct itl_awdl_action_frame *out);
+uint32_t itl_awdl_parse_action(struct itl_bytes frame, struct itl_awdl_action_frame *out);
 // ItlAWDL::trimZeroPadding()
-size_t itl_awdl_trim_zero_padding(const uint8_t *frame, size_t length);
+size_t itl_awdl_trim_zero_padding(struct itl_bytes frame);
 
 // Readers for the TLVs of received AWDL action frames (AWDLObservation.hpp, AWDLPeerSchedule.hpp, AWDLPeerProbe.hpp). The
 // frame is a validated action frame; its TLVs start at byte 40. counts has 256 entries, one per TLV type.
@@ -44,11 +56,11 @@ struct itl_awdl_peer_sync {
     uint16_t aw_ext_tu, aw_common_tu;
     uint8_t presence_mode;
 };
-void itl_awdl_count_action_tlvs(uint32_t *counts, const uint8_t *frame, size_t length);
-uint32_t itl_awdl_digest_action_tlvs(const uint8_t *frame, size_t length, uint8_t type, uint32_t *digest, uint32_t *bytes);
-bool itl_awdl_peer_slots_from_action(const uint8_t *frame, size_t length, struct itl_awdl_peer_slots *out);
-bool itl_awdl_peer_sync_from_action(const uint8_t *frame, size_t length, struct itl_awdl_peer_sync *out, bool *bad_sequence);
-bool itl_awdl_master_indication_well_formed(const uint8_t *source, size_t length);
+void itl_awdl_count_action_tlvs(uint32_t *counts, struct itl_bytes frame);
+uint32_t itl_awdl_digest_action_tlvs(struct itl_bytes frame, uint8_t type, uint32_t *digest, uint32_t *bytes);
+bool itl_awdl_peer_slots_from_action(struct itl_bytes frame, struct itl_awdl_peer_slots *out);
+bool itl_awdl_peer_sync_from_action(struct itl_bytes frame, struct itl_awdl_peer_sync *out, bool *bad_sequence);
+bool itl_awdl_master_indication_well_formed(struct itl_bytes source);
 
 // A-MSDU packing for AWDL data (AWDLAmsdu.hpp). Lengths include each frame's 24-byte header. A length that would overflow
 // gives 0 (refused). struct itl_amsdu_limits is struct AmsduLimits.
@@ -59,24 +71,24 @@ struct itl_amsdu_limits {
     size_t max_mpdu;
     size_t tx_buffer;
 };
-size_t itl_amsdu_mpdu_length(const size_t *lengths, unsigned count);
-bool itl_amsdu_allowed(const struct itl_amsdu_limits *l, uint8_t tid, const size_t *lengths, unsigned count);
-size_t itl_amsdu_room_for_next(const struct itl_amsdu_limits *l, uint8_t tid, const size_t *lengths, unsigned count);
-bool itl_amsdu_well_formed(const uint8_t *f, size_t length, unsigned max_subframes);
-size_t itl_amsdu_build(const uint8_t *const *frames, const size_t *lengths, unsigned count, uint8_t tid, uint16_t sequence, uint8_t *out, size_t capacity);
+size_t itl_amsdu_mpdu_length(struct itl_sizes lengths);
+bool itl_amsdu_allowed(const struct itl_amsdu_limits *l, uint8_t tid, struct itl_sizes lengths);
+size_t itl_amsdu_room_for_next(const struct itl_amsdu_limits *l, uint8_t tid, struct itl_sizes lengths);
+bool itl_amsdu_well_formed(struct itl_bytes f, unsigned max_subframes);
+size_t itl_amsdu_build(const uint8_t *const *frames, struct itl_sizes lengths, uint8_t tid, uint16_t sequence, struct itl_bytes_mut out);
 
 // The framing of the TLV firmware image read by iwx_read_firmware(): header check (0 or EINVAL; ver is the header's ver
-// field) and the walk. itl_fw_tlv_read() takes a TLV header from *data (*len bytes left), returns ITL_FW_TLV_OK, _END
-// (less than a header left) or _TOO_SHORT (the value doesn't fit), and moves *data/*len to the value. itl_fw_tlv_skip()
+// field) and the walk. itl_fw_tlv_read() takes a TLV header from the bytes left at *cursor, returns ITL_FW_TLV_OK, _END
+// (less than a header left) or _TOO_SHORT (the value doesn't fit), and moves *cursor to the value. itl_fw_tlv_skip()
 // moves past the value (padded to 4) and returns false when the walk is over. ITL_FW_HEADER_SIZE is
 // sizeof(struct iwx_tlv_ucode_header).
 #define ITL_FW_HEADER_SIZE 88
 #define ITL_FW_TLV_OK 0
 #define ITL_FW_TLV_END 1
 #define ITL_FW_TLV_TOO_SHORT 2
-int itl_fw_check_header(const uint8_t *raw, size_t size, uint32_t *ver);
-int itl_fw_tlv_read(const uint8_t **data, size_t *len, uint32_t *type, size_t *tlv_len);
-bool itl_fw_tlv_skip(const uint8_t **data, size_t *len, size_t tlv_len);
+int itl_fw_check_header(struct itl_bytes raw, uint32_t *ver);
+int itl_fw_tlv_read(struct itl_bytes *cursor, uint32_t *type, size_t *tlv_len);
+bool itl_fw_tlv_skip(struct itl_bytes *cursor, size_t tlv_len);
 
 // AWDL frame construction and the IPv6 data payload codec (AWDLFrameBuilder.hpp, AWDLSyncPrefix.hpp,
 // AWDLDataPayload.hpp, AWDLDataFrame.hpp). The structs are those of the C++ headers; they check the layout.
@@ -113,18 +125,18 @@ struct itl_awdl_data_frame_view {
     const uint8_t *destination;
     uint16_t wifi_sequence;
 };
-uint32_t itl_awdl_build_transport_probe(const uint8_t *source, uint32_t time, uint8_t *output, size_t available, size_t *written);
-uint32_t itl_awdl_build_local_frame(const struct itl_awdl_local_frame *p, uint8_t *output, size_t available, size_t *written);
-bool itl_awdl_set_sync_frame_channel(uint8_t *frame, size_t length, uint8_t channel);
-bool itl_awdl_set_sync_frame_phy_time(uint8_t *frame, size_t length, uint32_t phy_time);
-uint32_t itl_awdl_build_sync_prefix(const struct itl_awdl_sync_prefix *p, uint8_t *output, size_t available, size_t *written);
-bool itl_awdl_valid_ipv6_payload(const uint8_t *p, size_t n);
-uint32_t itl_awdl_build_ipv6_data_payload(const uint8_t *ip, size_t length, uint16_t sequence, uint8_t *output, size_t available, size_t *written);
-uint32_t itl_awdl_build_plain_ipv6_data_payload(const uint8_t *ip, size_t length, uint8_t *output, size_t available, size_t *written);
-bool itl_awdl_has_outer_data_header(const uint8_t *frame, size_t length);
-uint32_t itl_awdl_parse_ipv6_data_payload(const uint8_t *frame, size_t length, struct itl_awdl_ipv6_view *output);
-uint32_t itl_awdl_copy_data_ethernet(const struct itl_awdl_data_frame_view *p, uint8_t *out, size_t capacity, size_t *written);
-uint32_t itl_awdl_parse_data_frame(const uint8_t *f, size_t captured, bool includes_fcs, struct itl_awdl_data_frame_view *out);
+uint32_t itl_awdl_build_transport_probe(const uint8_t *source, uint32_t time, struct itl_bytes_mut output, size_t *written);
+uint32_t itl_awdl_build_local_frame(const struct itl_awdl_local_frame *p, struct itl_bytes_mut output, size_t *written);
+bool itl_awdl_set_sync_frame_channel(struct itl_bytes_mut frame, uint8_t channel);
+bool itl_awdl_set_sync_frame_phy_time(struct itl_bytes_mut frame, uint32_t phy_time);
+uint32_t itl_awdl_build_sync_prefix(const struct itl_awdl_sync_prefix *p, struct itl_bytes_mut output, size_t *written);
+bool itl_awdl_valid_ipv6_payload(struct itl_bytes p);
+uint32_t itl_awdl_build_ipv6_data_payload(struct itl_bytes ip, uint16_t sequence, struct itl_bytes_mut output, size_t *written);
+uint32_t itl_awdl_build_plain_ipv6_data_payload(struct itl_bytes ip, struct itl_bytes_mut output, size_t *written);
+bool itl_awdl_has_outer_data_header(struct itl_bytes frame);
+uint32_t itl_awdl_parse_ipv6_data_payload(struct itl_bytes frame, struct itl_awdl_ipv6_view *output);
+uint32_t itl_awdl_copy_data_ethernet(const struct itl_awdl_data_frame_view *p, struct itl_bytes_mut out, size_t *written);
+uint32_t itl_awdl_parse_data_frame(struct itl_bytes f, bool includes_fcs, struct itl_awdl_data_frame_view *out);
 
 // struct ieee80211_rsnparams (ieee80211_priv.h); input.c checks that the layout is the same. The enums are 32-bit.
 struct itl_rsn_params {
@@ -141,7 +153,7 @@ struct itl_rsn_params {
 };
 
 // ieee80211_parse_rsn_body(): an IEEE80211_STATUS_* value. `rsn` is filled as far as the element goes.
-int32_t itl_rsn_parse_body(const uint8_t *frm, uint32_t len, struct itl_rsn_params *rsn);
+int32_t itl_rsn_parse_body(struct itl_bytes frm, struct itl_rsn_params *rsn);
 
 // The offsets of the elements of an EAPOL-Key frame's key data that the handshake handlers look for, or
 // ITL_KEYDATA_NONE: the PMKID KDE, the first and second RSN element (or the WPA element when allow_wpa), the RSNXE,
@@ -150,7 +162,7 @@ int32_t itl_rsn_parse_body(const uint8_t *frm, uint32_t len, struct itl_rsn_para
 struct itl_keydata {
     uint32_t pmkid, rsnie1, rsnie2, rsnxe, gtk, igtk;
 };
-void itl_keydata_scan(const uint8_t *data, size_t len, bool allow_rsn, bool allow_wpa, bool mfp, struct itl_keydata *out);
+void itl_keydata_scan(struct itl_bytes data, bool allow_rsn, bool allow_wpa, bool mfp, struct itl_keydata *out);
 
 // The element collectors of ieee80211_recv_probe_resp() (beacon = true) and ieee80211_recv_assoc_resp(): the offsets
 // of the elements in the frame body (of the first byte of the element; of the 13 bytes after the extension id for
@@ -163,7 +175,7 @@ struct itl_ie_scan {
     uint8_t chan, erp, dtim_count, dtim_period;
     uint32_t toosmall;
 };
-void itl_ie_collect(const uint8_t *data, size_t len, bool beacon, uint8_t chan, struct itl_ie_scan *out);
+void itl_ie_collect(struct itl_bytes data, bool beacon, uint8_t chan, struct itl_ie_scan *out);
 
 // ADDBA and DELBA frames received from a peer (AWDLBlockAck.hpp). `own` is the 6-byte address the frame must be sent
 // to. The outputs are written only when the function returns true. struct itl_ba_addba_request is AddbaRequest, struct
@@ -181,14 +193,14 @@ struct itl_ba_addba_answer {
     bool immediate;
     bool amsdu;
 };
-bool itl_ba_parse_addba_request(const uint8_t *f, size_t length, const uint8_t *own, struct itl_ba_addba_request *out);
-bool itl_ba_parse_addba_answer(const uint8_t *f, size_t length, const uint8_t *own, struct itl_ba_addba_answer *out);
-bool itl_ba_parse_delba(const uint8_t *f, size_t length, const uint8_t *own, bool *peer_was_sender, uint8_t *tid);
-bool itl_ba_is_addba_frame(const uint8_t *f, size_t length);
-bool itl_ba_is_delba_frame(const uint8_t *f, size_t length);
+bool itl_ba_parse_addba_request(struct itl_bytes f, const uint8_t *own, struct itl_ba_addba_request *out);
+bool itl_ba_parse_addba_answer(struct itl_bytes f, const uint8_t *own, struct itl_ba_addba_answer *out);
+bool itl_ba_parse_delba(struct itl_bytes f, const uint8_t *own, bool *peer_was_sender, uint8_t *tid);
+bool itl_ba_is_addba_frame(struct itl_bytes f);
+bool itl_ba_is_delba_frame(struct itl_bytes f);
 
 // readServiceUpdateIndicator() (AWDLServiceMerge.hpp); `sui` is written only when it returns true
-bool itl_awdl_read_service_update_indicator(const uint8_t *f, size_t length, uint16_t *sui);
+bool itl_awdl_read_service_update_indicator(struct itl_bytes f, uint16_t *sui);
 
 // BTLEAdvFixup: the readers of HCI traffic and of the Boot kernel collection (BTLEAdvIrk.hpp, BTLEAdvSwIrk.hpp,
 // BTLEAdvKcSymbol.hpp). struct itl_btle_irk_translation is BTLEAdv::IrkTranslation; kind 0 none, 1 add, 2 remove,
@@ -200,16 +212,17 @@ struct itl_btle_irk_translation {
     uint8_t privacy_command[3 + 8];
     size_t privacy_length;
 };
-void itl_btle_translate_irk_command(const uint8_t *cmd, size_t len, struct itl_btle_irk_translation *out);
-int32_t itl_btle_irk_completion_status(const uint8_t *event, size_t length, uint16_t opcode);
-// `rpas` has room for max_rpas 6-byte addresses; returns how many were written
-size_t itl_btle_extract_adv_rpas(const uint8_t *event, size_t size, uint8_t *rpas, size_t max_rpas);
+void itl_btle_translate_irk_command(struct itl_bytes cmd, struct itl_btle_irk_translation *out);
+int32_t itl_btle_irk_completion_status(struct itl_bytes event, uint16_t opcode);
+// returns how many addresses were written to `rpas`
+size_t itl_btle_extract_adv_rpas(struct itl_bytes event, struct itl_addresses_mut rpas);
 // BTLEAdv::KcReader; returns len readable bytes at addr, or NULL
 typedef const uint8_t *(*itl_btle_kc_reader)(void *ctx, uint64_t addr, uint64_t len);
 // BTLEAdv::kcFindSymbol(): 1 found, 2 no header, 3 no entry, 4 bad entry, 5 no symtab, 6 bad symtab, 7 no symbol,
-// 8 bad symbol. *value is 0 unless found.
-uint32_t itl_btle_kc_find_symbol(void *ctx, itl_btle_kc_reader read, uint64_t kc_header, const char *entry_id,
-                                 const char *symbol, uint64_t *value);
+// 8 bad symbol. *value is 0 unless found. The two names come without their NUL: itl_cstring().
+uint32_t itl_btle_kc_find_symbol(void *ctx, itl_btle_kc_reader read, uint64_t kc_header, struct itl_bytes entry_id,
+                                 struct itl_bytes symbol, uint64_t *value);
+// `code`: the function's first 6 bytes
 bool itl_btle_route_by_address_would_panic(const uint8_t *code);
 bool itl_btle_multi_route_would_panic(const uint8_t *code);
 

@@ -98,7 +98,7 @@ inline uint32_t kcFindSymbol(void *ctx, KcReader read, uint64_t kcHeader, const 
                              uint64_t &value) {
 #if defined(ITL_RUST)
     value = 0;
-    return itl_btle_kc_find_symbol(ctx, read, kcHeader, entryId, symbol, &value);
+    return itl_btle_kc_find_symbol(ctx, read, kcHeader, itl_cstring(entryId), itl_cstring(symbol), &value);
 #else
     using namespace kcdetail;
     value = 0;

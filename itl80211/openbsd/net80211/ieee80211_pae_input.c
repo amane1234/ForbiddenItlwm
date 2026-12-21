@@ -251,7 +251,7 @@ ieee80211_recv_4way_msg1(struct ieee80211com *ic,
 #if defined(ITL_RUST)
     {
         struct itl_keydata kd;
-        itl_keydata_scan(frm, efrm - frm, false, false, false, &kd);
+        itl_keydata_scan({frm, size_t(efrm - frm)}, false, false, false, &kd);
         if (kd.pmkid != ITL_KEYDATA_NONE)
             pmkid = frm + kd.pmkid;
     }
@@ -480,7 +480,7 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
 #if defined(ITL_RUST)
     {
         struct itl_keydata kd;
-        itl_keydata_scan(frm, efrm - frm, ni->ni_rsnprotos == IEEE80211_PROTO_RSN,
+        itl_keydata_scan({frm, size_t(efrm - frm)}, ni->ni_rsnprotos == IEEE80211_PROTO_RSN,
                          ni->ni_rsnprotos == IEEE80211_PROTO_WPA,
                          (ni->ni_flags & IEEE80211_NODE_MFP) != 0, &kd);
         if (kd.rsnie1 != ITL_KEYDATA_NONE) rsnie1 = frm + kd.rsnie1;
@@ -946,7 +946,7 @@ ieee80211_recv_rsn_group_msg1(struct ieee80211com *ic,
 #if defined(ITL_RUST)
     {
         struct itl_keydata kd;
-        itl_keydata_scan(frm, efrm - frm, false, false, (ni->ni_flags & IEEE80211_NODE_MFP) != 0, &kd);
+        itl_keydata_scan({frm, size_t(efrm - frm)}, false, false, (ni->ni_flags & IEEE80211_NODE_MFP) != 0, &kd);
         if (kd.gtk != ITL_KEYDATA_NONE) gtk = frm + kd.gtk;
         if (kd.igtk != ITL_KEYDATA_NONE) igtk = frm + kd.igtk;
     }

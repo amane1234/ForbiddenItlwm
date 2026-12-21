@@ -56,7 +56,7 @@ static_assert(sizeof(PeerSyncInfo) == sizeof(itl_awdl_peer_sync) &&
 #endif
 inline bool peerSyncFromAction(const uint8_t *f, size_t length, PeerSyncInfo *out, bool *badSequence = nullptr) {
 #if defined(ITL_RUST)
-    return itl_awdl_peer_sync_from_action(f, length, reinterpret_cast<itl_awdl_peer_sync *>(out), badSequence);
+    return itl_awdl_peer_sync_from_action({f, length}, reinterpret_cast<itl_awdl_peer_sync *>(out), badSequence);
 #else
     if (badSequence) *badSequence = false;
     if (!f || !out || length < 40) return false;

@@ -8,14 +8,13 @@ fn tlv16(f: &[u8], at: usize) -> usize {
     usize::from(f[at]) | (usize::from(f[at + 1]) << 8)
 }
 
-use crate::ffi::{bytes, Out};
+use crate::ffi::{Bytes, Out};
 
 /// countActionTLVs(): `counts` has 256 entries, one per TLV type. Stops quietly at the first TLV that doesn't fit.
 #[no_mangle]
-pub unsafe extern "C" fn itl_awdl_count_action_tlvs(counts: Option<&mut [u32; 256]>, f: *const u8, length: usize) {
+pub extern "C" fn itl_awdl_count_action_tlvs(counts: Option<&mut [u32; 256]>, f: Bytes) {
     let Some(counts) = counts else { return };
-    // SAFETY: the caller passes `length` readable bytes at `f`
-    count_action_tlvs(counts, unsafe { bytes(f, length) });
+    count_action_tlvs(counts, f.or_empty());
 }
 
 fn count_action_tlvs(counts: &mut [u32; 256], f: &[u8]) {
@@ -34,10 +33,9 @@ fn count_action_tlvs(counts: &mut [u32; 256], f: &[u8]) {
 
 /// digestActionTLVs(): how many TLVs of `ty` there are, a hash of their values and their total length.
 #[no_mangle]
-pub unsafe extern "C" fn itl_awdl_digest_action_tlvs(f: *const u8, length: usize, ty: u8, digest: Option<Out<u32>>, total: Option<Out<u32>>) -> u32 {
+pub extern "C" fn itl_awdl_digest_action_tlvs(f: Bytes, ty: u8, digest: Option<Out<u32>>, total: Option<Out<u32>>) -> u32 {
     let (Some(digest), Some(total)) = (digest, total) else { return 0 };
-    // SAFETY: the caller passes `length` readable bytes at `f`
-    let f = unsafe { bytes(f, length) };
+    let f = f.or_empty();
     if f.len() < FIRST_TLV {
         return 0;
     }
@@ -83,10 +81,9 @@ pub struct PeerSlots {
 
 /// peerSlotsFromAction(): how a peer divides its 16 slots, from TLV 18. `out` is written only when true.
 #[no_mangle]
-pub unsafe extern "C" fn itl_awdl_peer_slots_from_action(f: *const u8, length: usize, out: Option<Out<PeerSlots>>) -> bool {
+pub extern "C" fn itl_awdl_peer_slots_from_action(f: Bytes, out: Option<Out<PeerSlots>>) -> bool {
     let Some(out) = out else { return false };
-    // SAFETY: the caller passes `length` readable bytes at `f`
-    match peer_slots_from_action(unsafe { bytes(f, length) }) {
+    match peer_slots_from_action(f.or_empty()) {
         Some(s) => {
             out.write(s);
             true
@@ -142,10 +139,9 @@ pub struct PeerSyncInfo {
 /// peerSyncFromAction(): the AW counter, down counter and period from TLV 4 and the 16 channels from TLV 18. Anything
 /// unexpected is refused and `out` is untouched. `bad_sequence` (may be null) says a TLV 18 was seen and not accepted.
 #[no_mangle]
-pub unsafe extern "C" fn itl_awdl_peer_sync_from_action(f: *const u8, length: usize, out: Option<Out<PeerSyncInfo>>, bad_sequence: Option<Out<bool>>) -> bool {
+pub extern "C" fn itl_awdl_peer_sync_from_action(f: Bytes, out: Option<Out<PeerSyncInfo>>, bad_sequence: Option<Out<bool>>) -> bool {
     let (info, bad) = match out {
-        // SAFETY: the caller passes `length` readable bytes at `f`
-        Some(_) => peer_sync_from_action(unsafe { bytes(f, length) }),
+        Some(_) => peer_sync_from_action(f.or_empty()),
         None => (None, false),
     };
     if let Some(bad_sequence) = bad_sequence {
@@ -219,9 +215,8 @@ fn peer_sync_from_action(f: &[u8]) -> (Option<PeerSyncInfo>, bool) {
 /// masterIndicationWellFormed(): a complete run of TLVs ending exactly at `length` that holds an election v2 TLV (type 24,
 /// at least 28 bytes).
 #[no_mangle]
-pub unsafe extern "C" fn itl_awdl_master_indication_well_formed(source: *const u8, length: usize) -> bool {
-    // SAFETY: the caller passes `length` readable bytes at `source`; an empty run holds no election TLV
-    master_indication_well_formed(unsafe { bytes(source, length) })
+pub extern "C" fn itl_awdl_master_indication_well_formed(source: Bytes) -> bool {
+    master_indication_well_formed(source.or_empty())
 }
 
 fn master_indication_well_formed(f: &[u8]) -> bool {
@@ -287,10 +282,9 @@ mod tests {
 /// readServiceUpdateIndicator() (AWDLServiceMerge.hpp): bytes 3 and 4 of TLV 6's value, little-endian. False when a
 /// TLV before it doesn't fit, or there is none; `sui` is written only on success.
 #[no_mangle]
-pub unsafe extern "C" fn itl_awdl_read_service_update_indicator(f: *const u8, length: usize, sui: Option<Out<u16>>) -> bool {
+pub extern "C" fn itl_awdl_read_service_update_indicator(f: Bytes, sui: Option<Out<u16>>) -> bool {
     let Some(sui) = sui else { return false };
-    // SAFETY: the caller passes `length` readable bytes at `f`
-    let f = unsafe { bytes(f, length) };
+    let f = f.or_empty();
     match service_update_indicator(f) {
         Some(v) => {
             sui.write(v);

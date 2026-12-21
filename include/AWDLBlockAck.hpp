@@ -76,7 +76,7 @@ private:
 // A management action frame to `own`: category 3 (Block Ack), action 0 (ADDBA request).
 inline bool parseAddbaRequest(const uint8_t *f, size_t length, const uint8_t *own, AddbaRequest *out) {
 #if defined(ITL_RUST)
-    return itl_ba_parse_addba_request(f, length, own, reinterpret_cast<itl_ba_addba_request *>(out));
+    return itl_ba_parse_addba_request({f, length}, own, reinterpret_cast<itl_ba_addba_request *>(out));
 #else
     if (!f || !own || !out || length < 33 || f[0] != 0xd0 || memcmp(f + 4, own, 6) || f[24] != 3 || f[25] != 0)
         return false;
@@ -101,7 +101,7 @@ inline bool parseAddbaRequest(const uint8_t *f, size_t length, const uint8_t *ow
 // Exactly the frames written here, an answer or a request, for the send path's check on monitor frames.
 inline bool isAddbaFrame(const uint8_t *f, size_t length) {
 #if defined(ITL_RUST)
-    return itl_ba_is_addba_frame(f, length);
+    return itl_ba_is_addba_frame({f, length});
 #else
     return f && length == kAddbaResponseLength && f[0] == 0xd0 && f[24] == 3 && (f[25] == 0 || f[25] == 1);
 #endif
@@ -151,7 +151,7 @@ static_assert(sizeof(AddbaAnswer) == sizeof(itl_ba_addba_answer) && offsetof(Add
 // The peer's answer to our request: category 3, action 1, to `own`.
 inline bool parseAddbaAnswer(const uint8_t *f, size_t length, const uint8_t *own, AddbaAnswer *out) {
 #if defined(ITL_RUST)
-    return itl_ba_parse_addba_answer(f, length, own, reinterpret_cast<itl_ba_addba_answer *>(out));
+    return itl_ba_parse_addba_answer({f, length}, own, reinterpret_cast<itl_ba_addba_answer *>(out));
 #else
     if (!f || !own || !out || length < 33 || f[0] != 0xd0 || memcmp(f + 4, own, 6) || f[24] != 3 || f[25] != 1)
         return false;
@@ -169,7 +169,7 @@ inline bool parseAddbaAnswer(const uint8_t *f, size_t length, const uint8_t *own
 // session for sending to us, false is ours for sending to it.
 inline bool parseDelba(const uint8_t *f, size_t length, const uint8_t *own, bool *peerWasSender, uint8_t *tid) {
 #if defined(ITL_RUST)
-    return itl_ba_parse_delba(f, length, own, peerWasSender, tid);
+    return itl_ba_parse_delba({f, length}, own, peerWasSender, tid);
 #else
     if (!f || !own || !peerWasSender || !tid || length < 28 || f[0] != 0xd0 || memcmp(f + 4, own, 6) ||
         f[24] != 3 || f[25] != 2)
@@ -233,7 +233,7 @@ inline int reclaimStatusSlot(int tail, int freed, int n, uint8_t headerIndex) {
 }
 inline bool isDelbaFrame(const uint8_t *f, size_t length) {
 #if defined(ITL_RUST)
-    return itl_ba_is_delba_frame(f, length);
+    return itl_ba_is_delba_frame({f, length});
 #else
     return f && length == kDelbaLength && f[0] == 0xd0 && f[24] == 3 && f[25] == 2;
 #endif

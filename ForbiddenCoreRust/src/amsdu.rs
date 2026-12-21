@@ -2,13 +2,13 @@
 //! before it goes to the firmware, and the builder. The C++ these replace is the reference; the one difference is that a
 //! length that would overflow makes a result 0 (refused) instead of wrapping around.
 
-use crate::ffi::{bytes, slice, slice_mut};
+use crate::ffi::{Bytes, BytesMut, Slice};
 
 const SUB_HEADER: usize = 14; // DA, SA, length (big-endian)
 const QOS_HEADER: usize = 26; // 802.11 data header + QoS control
 const FCS: usize = 4;
 const DATA_HEADER: usize = 24;
-const MAX_SUBFRAMES: u32 = 2;
+const MAX_SUBFRAMES: usize = 2;
 
 fn pad(sub: usize) -> usize {
     (4 - (sub & 3)) & 3
@@ -24,16 +24,12 @@ pub struct AmsduLimits {
     pub tx_buffer: usize,
 }
 
-/// The `count` lengths at `lengths`, or None for a null pointer with a non-zero count
-///
-/// # Safety
-/// As `slice()`: unless `count` is 0 or `lengths` is null, `lengths` points to `count` readable values.
-unsafe fn lengths_of<'a>(lengths: *const usize, count: u32) -> Option<&'a [usize]> {
-    if count == 0 {
+/// The lengths, or None for a null pointer with a non-zero count
+fn lengths_of(lengths: Slice<'_, usize>) -> Option<&[usize]> {
+    if lengths.len() == 0 {
         return Some(&[]);
     }
-    // SAFETY: the caller's contract above
-    unsafe { slice(lengths, count as usize) }
+    lengths.get()
 }
 
 fn mpdu_length(lengths: &[usize]) -> usize {
@@ -54,9 +50,8 @@ fn mpdu_length(lengths: &[usize]) -> usize {
 
 /// amsduMpduLength(): the MPDU length (FCS included) of an A-MSDU of frames with these lengths, 0 if any is too short
 #[no_mangle]
-pub unsafe extern "C" fn itl_amsdu_mpdu_length(lengths: *const usize, count: u32) -> usize {
-    // SAFETY: the caller passes `count` lengths
-    unsafe { lengths_of(lengths, count) }.map_or(0, mpdu_length)
+pub extern "C" fn itl_amsdu_mpdu_length(lengths: Slice<usize>) -> usize {
+    lengths_of(lengths).map_or(0, mpdu_length)
 }
 
 fn may_use(l: &AmsduLimits, tid: u8) -> bool {
@@ -65,13 +60,12 @@ fn may_use(l: &AmsduLimits, tid: u8) -> bool {
 
 /// amsduAllowed()
 #[no_mangle]
-pub unsafe extern "C" fn itl_amsdu_allowed(l: Option<&AmsduLimits>, tid: u8, lengths: *const usize, count: u32) -> bool {
+pub extern "C" fn itl_amsdu_allowed(l: Option<&AmsduLimits>, tid: u8, lengths: Slice<usize>) -> bool {
     let Some(l) = l else { return false };
-    if count < 2 || count > MAX_SUBFRAMES || !may_use(l, tid) {
+    if lengths.len() < 2 || lengths.len() > MAX_SUBFRAMES || !may_use(l, tid) {
         return false;
     }
-    // SAFETY: the caller passes `count` lengths
-    let Some(lengths) = (unsafe { lengths_of(lengths, count) }) else { return false };
+    let Some(lengths) = lengths_of(lengths) else { return false };
     allowed(l, lengths)
 }
 
@@ -86,13 +80,12 @@ fn allowed(l: &AmsduLimits, lengths: &[usize]) -> bool {
 
 /// amsduRoomForNext(): the longest next frame (24-byte header included) that may still join, or 0
 #[no_mangle]
-pub unsafe extern "C" fn itl_amsdu_room_for_next(l: Option<&AmsduLimits>, tid: u8, lengths: *const usize, count: u32) -> usize {
+pub extern "C" fn itl_amsdu_room_for_next(l: Option<&AmsduLimits>, tid: u8, lengths: Slice<usize>) -> usize {
     let Some(l) = l else { return 0 };
-    if count < 1 || count + 1 > MAX_SUBFRAMES || !may_use(l, tid) {
+    if lengths.len() < 1 || lengths.len() >= MAX_SUBFRAMES || !may_use(l, tid) {
         return 0;
     }
-    // SAFETY: the caller passes `count` lengths
-    let Some(lengths) = (unsafe { lengths_of(lengths, count) }) else { return 0 };
+    let Some(lengths) = lengths_of(lengths) else { return 0 };
     room_for_next(l, lengths)
 }
 
@@ -126,9 +119,8 @@ fn room_for_next(l: &AmsduLimits, lengths: &[usize]) -> usize {
 /// amsduWellFormed(): `f` is an A-MSDU we built: QoS data with the A-MSDU bit, 2..max_subframes subframes that exactly
 /// fill it, each addressed as the MPDU, non-empty, padded between.
 #[no_mangle]
-pub unsafe extern "C" fn itl_amsdu_well_formed(f: *const u8, length: usize, max_subframes: u32) -> bool {
-    // SAFETY: the caller passes `length` readable bytes at `f`
-    well_formed(unsafe { bytes(f, length) }, max_subframes)
+pub extern "C" fn itl_amsdu_well_formed(f: Bytes, max_subframes: u32) -> bool {
+    well_formed(f.or_empty(), max_subframes)
 }
 
 fn well_formed(f: &[u8], max_subframes: u32) -> bool {
@@ -166,26 +158,25 @@ fn well_formed(f: &[u8], max_subframes: u32) -> bool {
 
 /// buildAmsdu(): one QoS data MPDU carrying `count` frames as A-MSDU subframes. Returns its length without FCS, or 0 with
 /// nothing written if a frame isn't a candidate, the headers differ or it doesn't fit `capacity`.
+///
+/// # Safety
+/// `frames` is null or points to as many frame pointers as there are lengths, and frame i to lengths[i] readable bytes.
 #[no_mangle]
-pub unsafe extern "C" fn itl_amsdu_build(frames: *const *const u8, lengths: *const usize, count: u32, tid: u8, sequence: u16, out: *mut u8, capacity: usize) -> usize {
-    if count < 1 || count > 8 || tid >= 8 {
+pub unsafe extern "C" fn itl_amsdu_build(frames: *const *const u8, lengths: Slice<usize>, tid: u8, sequence: u16, out: BytesMut) -> usize {
+    let count = lengths.len();
+    if frames.is_null() || count < 1 || count > 8 || tid >= 8 {
         return 0;
     }
-    let count = count as usize;
-    // SAFETY: the caller passes `count` frame pointers, `count` lengths, and `capacity` writable bytes at `out`, apart from
-    // the frames
-    let (Some(ptrs), Some(lens), Some(out)) = (unsafe { (slice(frames, count), slice(lengths, count), slice_mut(out, capacity)) }) else {
-        return 0;
-    };
-    let mut frames: [&[u8]; 8] = [&[]; 8];
-    for ((frame, &p), &len) in frames.iter_mut().zip(ptrs).zip(lens) {
-        // SAFETY: frame i has lens[i] readable bytes
-        *frame = unsafe { bytes(p, len) };
-        if frame.len() <= DATA_HEADER {
+    let (Some(lens), Some(out)) = (lengths.get(), out.get()) else { return 0 };
+    let mut slices: [&[u8]; 8] = [&[]; 8];
+    for (i, (slice, &len)) in slices.iter_mut().zip(lens).enumerate() {
+        // SAFETY: the contract above; i < count
+        *slice = unsafe { Slice::from_raw(*frames.add(i), len) }.or_empty();
+        if slice.len() <= DATA_HEADER {
             return 0;
         }
     }
-    build(&frames[..count], lens, tid, sequence, out)
+    build(&slices[..count], lens, tid, sequence, out)
 }
 
 /// `frames` holds 1 to 8 frames, each longer than DATA_HEADER, and `lens` their lengths. Writes nothing when it returns 0.

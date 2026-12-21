@@ -6,7 +6,7 @@
 
 **Rust**
 - ADDBA/DELBA frame readers, the AWDL service update indicator reader and BTLEAdvFixup's HCI readers (IRK vendor command translation, command completion status, advertising report RPAs) and Boot KC symbol lookup are now in ForbiddenCoreRust, each with a differential test against the C++ it replaces. `tools/build_btleadv.py` links the Rust object like `tools/build.py` does (`--no-rust` builds the C++ originals).
-- Less `unsafe` in ForbiddenCoreRust: pointers to single objects and results are now `Option` references in the entry points' signatures, so only buffers with a separate length (and the Boot KC reader) still need it. The C ABI and the results are the same.
+- Less `unsafe` in ForbiddenCoreRust: 5 blocks are left of 78. Pointers to single objects and results are `Option` references in the entry points' signatures, and a buffer goes through the C ABI as one struct with its length (`struct itl_bytes` in `ItlCore.h`), so only `ffi.rs`, the Boot KC reader callback, the A-MSDU builder's frame pointers and the panic handler still need it. The results are the same.
 - `tools/build.py` and `tools/build_btleadv.py` no longer fall back to the C++ originals on a machine that has Rust: they also look in `~/.cargo/bin` when `PATH` has no usable Rust, and install the `x86_64-apple-darwin` target with rustup when it's missing (`tools/rust_toolchain.py`).
 
 **Bluetooth**

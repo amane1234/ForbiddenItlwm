@@ -2,7 +2,7 @@
 //! Mach-O load commands read from memory that is not ours, so every address and size is checked before it is read.
 //! The memory comes from a callback (the kernel's own KC in the kext, a mapped KC file in the tests).
 
-use crate::ffi::{bytes, cstr, slice, Out};
+use crate::ffi::{Bytes, Out, Slice};
 use core::ffi::c_void;
 
 /// `len` readable bytes at `addr`, or null
@@ -46,7 +46,7 @@ impl Reader {
         let n = usize::try_from(len).ok()?;
         // SAFETY: the callback's contract: null, or `len` readable bytes at the address that stay mapped while this
         // reader is used
-        unsafe { slice((self.read)(self.ctx, addr, len), n) }
+        unsafe { Slice::from_raw((self.read)(self.ctx, addr, len), n) }.get()
     }
 }
 
@@ -217,15 +217,13 @@ pub unsafe extern "C" fn itl_btle_kc_find_symbol(
     ctx: *mut c_void,
     read: Option<KcReader>,
     kc_header: u64,
-    entry_id: *const u8,
-    symbol: *const u8,
+    entry_id: Bytes,
+    symbol: Bytes,
     value: Option<Out<u64>>,
 ) -> u32 {
-    let (Some(read), false, false, Some(value)) = (read, entry_id.is_null(), symbol.is_null(), value) else {
+    let (Some(read), Some(id), Some(name), Some(value)) = (read, entry_id.get(), symbol.get(), value) else {
         return NO_HEADER;
     };
-    // SAFETY: the caller passes NUL-terminated strings (and a reader that keeps its contract, see Reader::get)
-    let (id, name) = unsafe { (cstr(entry_id), cstr(symbol)) };
     value.write(0);
     match find_symbol(&Reader { ctx, read }, kc_header, id, name) {
         Ok(v) => {
@@ -236,19 +234,12 @@ pub unsafe extern "C" fn itl_btle_kc_find_symbol(
     }
 }
 
-/// routeByAddressWouldPanic(): `code` is the function's first 6 bytes (only as many as needed are read)
+/// routeByAddressWouldPanic(): `code` is the function's first 6 bytes
 #[no_mangle]
-pub unsafe extern "C" fn itl_btle_route_by_address_would_panic(code: *const u8) -> bool {
-    // SAFETY: the caller passes the function's code: 1 readable byte, and 6 when the first is 0xff
-    let code = unsafe {
-        match bytes(code, 1) {
-            [0xff] => bytes(code, 6),
-            first => first,
-        }
-    };
-    match *code {
-        [0xe9, ..] => true,
-        [0xff, 0x25, a, b, c, d] => u32::from_le_bytes([a, b, c, d]) != 0,
+pub extern "C" fn itl_btle_route_by_address_would_panic(code: Option<&[u8; 6]>) -> bool {
+    match code {
+        Some([0xe9, ..]) => true,
+        Some([0xff, 0x25, disp @ ..]) => u32::from_le_bytes(*disp) != 0,
         _ => false,
     }
 }

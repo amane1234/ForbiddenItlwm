@@ -1,69 +1,95 @@
-//! Where the C ABI meets safe Rust. A C pointer to one object needs no unsafe code: an entry point takes it as
-//! `Option<&T>`, `Option<&[T; N]>` or, for a result, `Option<Out<T>>`, which have the ABI of a C pointer with null as
-//! `None`. Only a pointer with a separate length does, and becomes a slice here, so the rest of each module is safe code.
+//! Where the C ABI meets safe Rust. What a C caller promises is in the parameter types, so the entry points are safe
+//! functions: a pointer to one object is `Option<&T>`, `Option<&[T; N]>` or, for a result, `Option<Out<T>>`, which have the
+//! ABI of a C pointer with null as `None`; a buffer is a `Slice` or `SliceMut`, a pointer and a length in one struct. Those
+//! two are the only place where a C buffer becomes a Rust slice.
 
-use core::mem::MaybeUninit;
+use core::marker::PhantomData;
+use core::mem::{size_of, MaybeUninit};
 
 /// A result the caller has room for but need not have initialised: a non-null `T *` in C. It must not overlap another
 /// argument's memory.
 pub(crate) type Out<'a, T> = &'a mut MaybeUninit<T>;
 
-/// `len` values at `p`, or None for a null pointer
+/// `len` elements of T fit in the largest object Rust allows, which `from_raw_parts` requires
+fn fits<T>(len: usize) -> bool {
+    len.checked_mul(size_of::<T>()).is_some_and(|n| n <= isize::MAX as usize)
+}
+
+/// struct itl_bytes, struct itl_sizes: a buffer to read.
 ///
-/// # Safety
-/// Unless `p` is null or `len` is 0, `p` is aligned and points to `len` readable values that nothing writes while the
-/// slice is used.
-pub(crate) unsafe fn slice<'a, T>(p: *const T, len: usize) -> Option<&'a [T]> {
-    if p.is_null() {
-        None
-    } else if len == 0 {
-        Some(&[])
-    } else {
-        // SAFETY: the caller's contract above
-        Some(unsafe { core::slice::from_raw_parts(p, len) })
+/// Invariant: `data` is null, or it is aligned and points to `len` (possibly 0) initialised values that nothing writes
+/// during 'a. Safe code can only make one from a slice; C code that passes one promises this, as it does for a
+/// reference. The fields are private to keep it that way.
+#[repr(C)]
+pub struct Slice<'a, T> {
+    data: *const T,
+    len: usize,
+    life: PhantomData<&'a [T]>,
+}
+
+pub type Bytes<'a> = Slice<'a, u8>;
+
+impl<T> Clone for Slice<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T> Copy for Slice<'_, T> {}
+
+impl<'a, T> From<&'a [T]> for Slice<'a, T> {
+    fn from(s: &'a [T]) -> Self {
+        Slice { data: s.as_ptr(), len: s.len(), life: PhantomData }
     }
 }
 
-/// `len` writable values at `p`, or None for a null pointer
-///
-/// # Safety
-/// Unless `p` is null or `len` is 0, `p` is aligned and points to `len` writable values that nothing else reads or
-/// writes while the slice is used.
-pub(crate) unsafe fn slice_mut<'a, T>(p: *mut T, len: usize) -> Option<&'a mut [T]> {
-    if p.is_null() {
-        None
-    } else if len == 0 {
-        Some(&mut [])
-    } else {
-        // SAFETY: the caller's contract above
-        Some(unsafe { core::slice::from_raw_parts_mut(p, len) })
+impl<'a, T> Slice<'a, T> {
+    /// # Safety
+    /// The invariant above holds.
+    pub(crate) unsafe fn from_raw(data: *const T, len: usize) -> Self {
+        Slice { data, len, life: PhantomData }
     }
-}
 
-/// `len` bytes at `p`; empty for a null pointer
-///
-/// # Safety
-/// As `slice()`.
-pub(crate) unsafe fn bytes<'a>(p: *const u8, len: usize) -> &'a [u8] {
-    // SAFETY: the caller's contract above
-    unsafe { slice(p, len) }.unwrap_or(&[])
-}
-
-/// the bytes of the NUL-terminated string at `p`, without the NUL; empty for a null pointer
-///
-/// # Safety
-/// Unless `p` is null, `p` points to a NUL-terminated string that nothing writes while the slice is used.
-pub(crate) unsafe fn cstr<'a>(p: *const u8) -> &'a [u8] {
-    if p.is_null() {
-        return &[];
-    }
-    let mut n = 0;
-    // SAFETY: the caller's contract above: the string ends at its NUL, so every byte read is inside it, and the slice
-    // is the `n` bytes just read
-    unsafe {
-        while *p.add(n) != 0 {
-            n += 1;
+    /// The elements, or None for a null pointer (or a length no buffer can have). An empty slice keeps the address.
+    pub(crate) fn get(self) -> Option<&'a [T]> {
+        if self.data.is_null() || !fits::<T>(self.len) {
+            None
+        } else {
+            // SAFETY: the invariant, and the checks above
+            Some(unsafe { core::slice::from_raw_parts(self.data, self.len) })
         }
-        core::slice::from_raw_parts(p, n)
+    }
+
+    /// The elements; none for a null pointer
+    pub(crate) fn or_empty(self) -> &'a [T] {
+        self.get().unwrap_or(&[])
+    }
+
+    /// The length as passed, also with a null pointer
+    pub(crate) fn len(self) -> usize {
+        self.len
+    }
+}
+
+/// struct itl_bytes_mut, struct itl_addresses_mut: a buffer to write.
+///
+/// Invariant: as `Slice`, and `data` is writable and nothing else reads or writes it during 'a.
+#[repr(C)]
+pub struct SliceMut<'a, T> {
+    data: *mut T,
+    len: usize,
+    life: PhantomData<&'a mut [T]>,
+}
+
+pub type BytesMut<'a> = SliceMut<'a, u8>;
+
+impl<'a, T> SliceMut<'a, T> {
+    /// The elements, or None for a null pointer (or a length no buffer can have)
+    pub(crate) fn get(self) -> Option<&'a mut [T]> {
+        if self.data.is_null() || !fits::<T>(self.len) {
+            None
+        } else {
+            // SAFETY: the invariant, and the checks above
+            Some(unsafe { core::slice::from_raw_parts_mut(self.data, self.len) })
+        }
     }
 }

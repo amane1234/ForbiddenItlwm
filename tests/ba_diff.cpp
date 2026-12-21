@@ -44,7 +44,7 @@ static void testBlockAck() {
         ItlAWDLRef::AddbaRequest a, c;
         memset(&a, 0xa5, sizeof(a)); memset(&c, 0xa5, sizeof(c));
         const bool ra = ItlAWDLRef::parseAddbaRequest(f, n, own, &a);
-        const bool rc = itl_ba_parse_addba_request(f, n, own, reinterpret_cast<itl_ba_addba_request *>(&c));
+        const bool rc = itl_ba_parse_addba_request({f, n}, own, reinterpret_cast<itl_ba_addba_request *>(&c));
         assert(ra == rc);
         if (ra) {
             ++requests;
@@ -59,7 +59,7 @@ static void testBlockAck() {
         ItlAWDLRef::AddbaAnswer a, c;
         memset(&a, 0xa5, sizeof(a)); memset(&c, 0xa5, sizeof(c));
         const bool ra = ItlAWDLRef::parseAddbaAnswer(f, n, own, &a);
-        const bool rc = itl_ba_parse_addba_answer(f, n, own, reinterpret_cast<itl_ba_addba_answer *>(&c));
+        const bool rc = itl_ba_parse_addba_answer({f, n}, own, reinterpret_cast<itl_ba_addba_answer *>(&c));
         assert(ra == rc);
         if (ra) {
             ++answers;
@@ -73,19 +73,19 @@ static void testBlockAck() {
     {
         bool sa = true, sc = true; uint8_t ta = 0xee, tc = 0xee;
         const bool ra = ItlAWDLRef::parseDelba(f, n, own, &sa, &ta);
-        const bool rc = itl_ba_parse_delba(f, n, own, &sc, &tc);
+        const bool rc = itl_ba_parse_delba({f, n}, own, &sc, &tc);
         assert(ra == rc && sa == sc && ta == tc);
         if (ra) ++delbas;
     }
-    assert(ItlAWDLRef::isAddbaFrame(f, n) == itl_ba_is_addba_frame(f, n));
-    assert(ItlAWDLRef::isDelbaFrame(f, n) == itl_ba_is_delba_frame(f, n));
+    assert(ItlAWDLRef::isAddbaFrame(f, n) == itl_ba_is_addba_frame({f, n}));
+    assert(ItlAWDLRef::isDelbaFrame(f, n) == itl_ba_is_delba_frame({f, n}));
     if (ItlAWDLRef::isAddbaFrame(f, n) || ItlAWDLRef::isDelbaFrame(f, n)) ++lengths;
     // null arguments: the C++ refuses them all
     ItlAWDLRef::AddbaRequest r;
-    assert(!itl_ba_parse_addba_request(nullptr, n, own, reinterpret_cast<itl_ba_addba_request *>(&r)));
-    assert(!itl_ba_parse_addba_request(f, n, nullptr, reinterpret_cast<itl_ba_addba_request *>(&r)));
-    assert(!itl_ba_parse_addba_request(f, n, own, nullptr));
-    assert(!itl_ba_is_addba_frame(nullptr, 33) && !itl_ba_is_delba_frame(nullptr, 30));
+    assert(!itl_ba_parse_addba_request({nullptr, n}, own, reinterpret_cast<itl_ba_addba_request *>(&r)));
+    assert(!itl_ba_parse_addba_request({f, n}, nullptr, reinterpret_cast<itl_ba_addba_request *>(&r)));
+    assert(!itl_ba_parse_addba_request({f, n}, own, nullptr));
+    assert(!itl_ba_is_addba_frame({nullptr, 33}) && !itl_ba_is_delba_frame({nullptr, 30}));
     free(f);
 }
 
@@ -107,10 +107,10 @@ static void testIndicator() {
     memcpy(f, v.data(), n);
     uint16_t a = 0xbeef, c = 0xbeef;
     const bool ra = ItlAWDLRef::readServiceUpdateIndicator(f, n, &a);
-    const bool rc = itl_awdl_read_service_update_indicator(f, n, &c);
+    const bool rc = itl_awdl_read_service_update_indicator({f, n}, &c);
     assert(ra == rc && a == c);
     if (ra) ++indicators;
-    assert(!itl_awdl_read_service_update_indicator(nullptr, n, &c) && !itl_awdl_read_service_update_indicator(f, n, nullptr));
+    assert(!itl_awdl_read_service_update_indicator({nullptr, n}, &c) && !itl_awdl_read_service_update_indicator({f, n}, nullptr));
     free(f);
 }
 

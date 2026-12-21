@@ -69,7 +69,7 @@ inline bool isZeroIrk(const uint8_t *irk) {
 inline IrkTranslation translateIrkCommand(const uint8_t *cmd, size_t len) {
 #if defined(ITL_RUST)
     IrkTranslation t {};
-    itl_btle_translate_irk_command(cmd, len, reinterpret_cast<itl_btle_irk_translation *>(&t));
+    itl_btle_translate_irk_command({cmd, len}, reinterpret_cast<itl_btle_irk_translation *>(&t));
     return t;
 #else
     IrkTranslation t {};
@@ -165,7 +165,7 @@ inline size_t rewriteIrkMarker(uint8_t *event, size_t length, uint8_t status, bo
 // The status of a Command Complete for one of the standard commands this sends, or -1.
 inline int irkCompletionStatus(const uint8_t *event, size_t length, uint16_t opcode) {
 #if defined(ITL_RUST)
-    return itl_btle_irk_completion_status(event, length, opcode);
+    return itl_btle_irk_completion_status({event, length}, opcode);
 #else
     if (!event || length < 6 || event[0] != kEvtCommandComplete || event[1] < 4)
         return -1;

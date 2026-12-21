@@ -49,16 +49,15 @@ static Walk refWalk(const uint8_t *raw, size_t size) {
 }
 static Walk rustWalk(const uint8_t *raw, size_t size) {
     Walk w; w.end = 0; w.remaining = 0;
-    const uint8_t *data = raw + ITL_FW_HEADER_SIZE;
-    size_t len = size - ITL_FW_HEADER_SIZE;
+    itl_bytes cursor = {raw + ITL_FW_HEADER_SIZE, size - ITL_FW_HEADER_SIZE};
     for (;;) {
         size_t tlv_len; uint32_t tlv_type;
-        int st = itl_fw_tlv_read(&data, &len, &tlv_type, &tlv_len);
+        int st = itl_fw_tlv_read(&cursor, &tlv_type, &tlv_len);
         if (st == ITL_FW_TLV_END) break;
-        if (st == ITL_FW_TLV_TOO_SHORT) { w.end = 1; w.remaining = len; return w; }
-        w.entries.push_back({tlv_type, size_t(data - raw), tlv_len});
+        if (st == ITL_FW_TLV_TOO_SHORT) { w.end = 1; w.remaining = cursor.length; return w; }
+        w.entries.push_back({tlv_type, size_t(cursor.data - raw), tlv_len});
         if (tlv_type == kCmdVersions && (tlv_len % 12)) { tlv_len /= 12; tlv_len *= 12; }
-        if (!itl_fw_tlv_skip(&data, &len, tlv_len)) break;
+        if (!itl_fw_tlv_skip(&cursor, tlv_len)) break;
     }
     return w;
 }
@@ -96,7 +95,7 @@ int main(int argc, char **argv) {
         uint8_t *raw = static_cast<uint8_t *>(malloc(img.size() ? img.size() : 1));
         memcpy(raw, img.data(), img.size());
         uint32_t ver = 0x5a5a5a5a;
-        int hr = itl_fw_check_header(raw, img.size(), &ver);
+        int hr = itl_fw_check_header({raw, img.size()}, &ver);
         if (img.size() < 88) { assert(hr != 0 && ver == 0x5a5a5a5a); shortImage++; free(raw); continue; }
         uint32_t rver = 0;
         bool ok = refHeader(raw, &rver);

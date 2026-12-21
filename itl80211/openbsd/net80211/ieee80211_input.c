@@ -1483,7 +1483,7 @@ int
 ieee80211_parse_rsn_body(struct ieee80211com *ic, const u_int8_t *frm,
                          u_int len, struct ieee80211_rsnparams *rsn)
 {
-    return itl_rsn_parse_body(frm, len, reinterpret_cast<struct itl_rsn_params *>(rsn));
+    return itl_rsn_parse_body({frm, len}, reinterpret_cast<struct itl_rsn_params *>(rsn));
 }
 #else
 enum ieee80211_cipher
@@ -1917,7 +1917,7 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
 #if defined(ITL_RUST)
     {
         struct itl_ie_scan ies;
-        itl_ie_collect(frm, efrm - frm, true, chan, &ies);
+        itl_ie_collect({frm, size_t(efrm - frm)}, true, chan, &ies);
         ic->ic_stats.is_rx_elem_toosmall += ies.toosmall;
         if (ies.ssid != ITL_IE_NONE)
             ssid = frm + ies.ssid;
@@ -3049,7 +3049,7 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
 #if defined(ITL_RUST)
     {
         struct itl_ie_scan ies;
-        itl_ie_collect(frm, efrm - frm, false, 0, &ies);
+        itl_ie_collect({frm, size_t(efrm - frm)}, false, 0, &ies);
         ic->ic_stats.is_rx_elem_toosmall += ies.toosmall;
         if (ies.rates != ITL_IE_NONE)
             rates = frm + ies.rates;

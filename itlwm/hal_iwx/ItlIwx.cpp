@@ -2617,7 +2617,7 @@ iwx_read_firmware(struct iwx_softc *sc)
     static_assert(offsetof(struct iwx_tlv_ucode_header, ver) == 72, "firmware header layout (itl_core ABI)");
     {
         uint32_t fwver;
-        if (itl_fw_check_header((const uint8_t *)fw->fw_rawdata, fw->fw_rawsize, &fwver) != 0) {
+        if (itl_fw_check_header({(const uint8_t *)fw->fw_rawdata, fw->fw_rawsize}, &fwver) != 0) {
             XYLog("%s: invalid firmware %s\n",
                   DEVNAME(sc), sc->sc_fwname);
             err = EINVAL;
@@ -2652,10 +2652,11 @@ iwx_read_firmware(struct iwx_softc *sc)
     for (;;) {
         size_t tlv_len;
         void *tlv_data;
-        const uint8_t *tlv_at = data;
+        struct itl_bytes cursor = {data, len};
         
-        int tlv_status = itl_fw_tlv_read(&tlv_at, &len, &tlv_type, &tlv_len);
-        data = (uint8_t *)tlv_at;
+        int tlv_status = itl_fw_tlv_read(&cursor, &tlv_type, &tlv_len);
+        data = (uint8_t *)cursor.data;
+        len = cursor.length;
         if (tlv_status == ITL_FW_TLV_END)
             break;
         tlv_data = data;
@@ -3044,9 +3045,10 @@ iwx_read_firmware(struct iwx_softc *sc)
          */
 #if defined(ITL_RUST)
         {
-            const uint8_t *next = data;
-            bool more = itl_fw_tlv_skip(&next, &len, tlv_len);
-            data = (uint8_t *)next;
+            struct itl_bytes next = {data, len};
+            bool more = itl_fw_tlv_skip(&next, tlv_len);
+            data = (uint8_t *)next.data;
+            len = next.length;
             if (!more)
                 break;
         }

@@ -3,7 +3,7 @@
 //! including which refusal leaves the caller's output untouched. The frames are 802.11 management frames
 //! (0xd0 in byte 0, receiver at 4, transmitter at 10, BSSID at 16), category 3 (Block Ack) at byte 24.
 
-use crate::ffi::{bytes, Out};
+use crate::ffi::{Bytes, Out};
 
 const BA_WINDOW_MAX: u16 = 64;
 const ADDBA_LENGTH: usize = 33;
@@ -89,10 +89,9 @@ fn parse_delba(f: &[u8], own: &[u8; 6]) -> Option<(bool, u8)> {
 
 /// parseAddbaRequest(): `own` is the 6-byte address the frame must be sent to; `out` is written only on success
 #[no_mangle]
-pub unsafe extern "C" fn itl_ba_parse_addba_request(f: *const u8, length: usize, own: Option<&[u8; 6]>, out: Option<Out<AddbaRequest>>) -> bool {
+pub extern "C" fn itl_ba_parse_addba_request(f: Bytes, own: Option<&[u8; 6]>, out: Option<Out<AddbaRequest>>) -> bool {
     let (Some(own), Some(out)) = (own, out) else { return false };
-    // SAFETY: the caller passes `length` readable bytes at `f`
-    let f = unsafe { bytes(f, length) };
+    let f = f.or_empty();
     match parse_addba_request(f, own) {
         Some(r) => {
             out.write(r);
@@ -104,10 +103,9 @@ pub unsafe extern "C" fn itl_ba_parse_addba_request(f: *const u8, length: usize,
 
 /// parseAddbaAnswer(): as above
 #[no_mangle]
-pub unsafe extern "C" fn itl_ba_parse_addba_answer(f: *const u8, length: usize, own: Option<&[u8; 6]>, out: Option<Out<AddbaAnswer>>) -> bool {
+pub extern "C" fn itl_ba_parse_addba_answer(f: Bytes, own: Option<&[u8; 6]>, out: Option<Out<AddbaAnswer>>) -> bool {
     let (Some(own), Some(out)) = (own, out) else { return false };
-    // SAFETY: as itl_ba_parse_addba_request
-    let f = unsafe { bytes(f, length) };
+    let f = f.or_empty();
     match parse_addba_answer(f, own) {
         Some(r) => {
             out.write(r);
@@ -119,16 +117,14 @@ pub unsafe extern "C" fn itl_ba_parse_addba_answer(f: *const u8, length: usize, 
 
 /// parseDelba(): both outputs are written only on success
 #[no_mangle]
-pub unsafe extern "C" fn itl_ba_parse_delba(
-    f: *const u8,
-    length: usize,
+pub extern "C" fn itl_ba_parse_delba(
+    f: Bytes,
     own: Option<&[u8; 6]>,
     peer_was_sender: Option<Out<bool>>,
     tid: Option<Out<u8>>,
 ) -> bool {
     let (Some(own), Some(peer_was_sender), Some(tid)) = (own, peer_was_sender, tid) else { return false };
-    // SAFETY: as itl_ba_parse_addba_request
-    let f = unsafe { bytes(f, length) };
+    let f = f.or_empty();
     match parse_delba(f, own) {
         Some((sender, t)) => {
             peer_was_sender.write(sender);
@@ -141,17 +137,15 @@ pub unsafe extern "C" fn itl_ba_parse_delba(
 
 /// isAddbaFrame(): exactly the frames the driver writes, an answer or a request
 #[no_mangle]
-pub unsafe extern "C" fn itl_ba_is_addba_frame(f: *const u8, length: usize) -> bool {
-    // SAFETY: the caller passes `length` readable bytes at `f`
-    let f = unsafe { bytes(f, length) };
+pub extern "C" fn itl_ba_is_addba_frame(f: Bytes) -> bool {
+    let f = f.or_empty();
     !f.is_empty() && f.len() == ADDBA_LENGTH && f[0] == 0xd0 && f[24] == 3 && (f[25] == 0 || f[25] == 1)
 }
 
 /// isDelbaFrame()
 #[no_mangle]
-pub unsafe extern "C" fn itl_ba_is_delba_frame(f: *const u8, length: usize) -> bool {
-    // SAFETY: the caller passes `length` readable bytes at `f`
-    let f = unsafe { bytes(f, length) };
+pub extern "C" fn itl_ba_is_delba_frame(f: Bytes) -> bool {
+    let f = f.or_empty();
     !f.is_empty() && f.len() == DELBA_LENGTH && f[0] == 0xd0 && f[24] == 3 && f[25] == 2
 }
 

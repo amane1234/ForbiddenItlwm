@@ -33,7 +33,7 @@ static void testProbe() {
     size_t wa = 0x1111, wb = 0x1111;
     uint32_t t = rnd();
     auto ra = buildTransportProbe(src, t, a.data(), avail > 48 ? 48 : avail, &wa);
-    auto rb = itl_awdl_build_transport_probe(src, t, b.data(), avail > 48 ? 48 : avail, &wb);
+    auto rb = itl_awdl_build_transport_probe(src, t, {b.data(), avail > 48 ? 48 : avail}, &wb);
     assert(uint32_t(ra) == rb); sameBuf(a, b); assert(wa == wb);
     note(rb);
 }
@@ -73,7 +73,7 @@ static void testLocal() {
     if (avail > cap) avail = cap;
     size_t wa = 0x2222, wb = 0x2222;
     auto ra = buildLocalFrame(p, a.data(), avail, &wa);
-    auto rb = itl_awdl_build_local_frame(reinterpret_cast<const itl_awdl_local_frame *>(&p), b.data(), avail, &wb);
+    auto rb = itl_awdl_build_local_frame(reinterpret_cast<const itl_awdl_local_frame *>(&p), {b.data(), avail}, &wb);
     assert(uint32_t(ra) == rb); sameBuf(a, b); assert(wa == wb);
     note(rb);
     if (rb == 2) {
@@ -83,10 +83,10 @@ static void testLocal() {
         if (below(5) == 0) f.resize(below(unsigned(f.size() + 1)));
         Bytes g = f;
         uint8_t ch = below(4) ? uint8_t(1 + below(200)) : 0;
-        bool ba = setSyncFrameChannel(f.data(), f.size(), ch), bb = itl_awdl_set_sync_frame_channel(g.data(), g.size(), ch);
+        bool ba = setSyncFrameChannel(f.data(), f.size(), ch), bb = itl_awdl_set_sync_frame_channel({g.data(), g.size()}, ch);
         assert(ba == bb); sameBuf(f, g);
         uint32_t pt = rnd();
-        ba = setSyncFramePhyTime(f.data(), f.size(), pt); bb = itl_awdl_set_sync_frame_phy_time(g.data(), g.size(), pt);
+        ba = setSyncFramePhyTime(f.data(), f.size(), pt); bb = itl_awdl_set_sync_frame_phy_time({g.data(), g.size()}, pt);
         assert(ba == bb); sameBuf(f, g);
         checks += 2;
     }
@@ -104,7 +104,7 @@ static void testPrefix() {
     Bytes a(32, 0xA5), b(32, 0xA5);
     size_t wa = 0x3333, wb = 0x3333;
     auto ra = buildSyncPrefix(p, a.data(), avail, &wa);
-    auto rb = itl_awdl_build_sync_prefix(reinterpret_cast<const itl_awdl_sync_prefix *>(&p), b.data(), avail, &wb);
+    auto rb = itl_awdl_build_sync_prefix(reinterpret_cast<const itl_awdl_sync_prefix *>(&p), {b.data(), avail}, &wb);
     assert(uint32_t(ra) == rb); sameBuf(a, b); assert(wa == wb);
     note(rb);
 }
@@ -129,14 +129,14 @@ static void testIpv6() {
     Bytes ip = randomIpv6();
     bool nulls = below(40) == 0;
     const uint8_t *ipp = nulls ? nullptr : ip.data();
-    assert(validIPv6Payload(ipp, ip.size()) == itl_awdl_valid_ipv6_payload(ipp, ip.size()));
+    assert(validIPv6Payload(ipp, ip.size()) == itl_awdl_valid_ipv6_payload({ipp, ip.size()}));
     uint16_t seq = uint16_t(rnd());
     size_t avail = below(4) ? ip.size() + 16 + below(3) : below(ip.size() + 20);
     Bytes a(ip.size() + 40, 0xA5), b(ip.size() + 40, 0xA5);
     if (avail > a.size()) avail = a.size();
     size_t wa = 0x4444, wb = 0x4444;
     auto ra = buildIPv6DataPayload(ipp, ip.size(), seq, a.data(), avail, &wa);
-    auto rb = itl_awdl_build_ipv6_data_payload(ipp, ip.size(), seq, b.data(), avail, &wb);
+    auto rb = itl_awdl_build_ipv6_data_payload({ipp, ip.size()}, seq, {b.data(), avail}, &wb);
     assert(uint32_t(ra) == rb); sameBuf(a, b); assert(wa == wb);
     note(rb);
     std::fill(a.begin(), a.end(), 0xA5); std::fill(b.begin(), b.end(), 0xA5);
@@ -144,7 +144,7 @@ static void testIpv6() {
     if (avail > a.size()) avail = a.size();
     wa = wb = 0x5555;
     ra = buildPlainIPv6DataPayload(ipp, ip.size(), a.data(), avail, &wa);
-    rb = itl_awdl_build_plain_ipv6_data_payload(ipp, ip.size(), b.data(), avail, &wb);
+    rb = itl_awdl_build_plain_ipv6_data_payload({ipp, ip.size()}, {b.data(), avail}, &wb);
     assert(uint32_t(ra) == rb); sameBuf(a, b); assert(wa == wb);
     note(rb);
 }
@@ -176,11 +176,11 @@ static void testParsePayload() {
     Bytes f = randomDataPayload();
     uint8_t *buf = static_cast<uint8_t *>(malloc(f.size() ? f.size() : 1));
     memcpy(buf, f.data(), f.size());
-    assert(hasOuterDataHeader(buf, f.size()) == itl_awdl_has_outer_data_header(buf, f.size()));
+    assert(hasOuterDataHeader(buf, f.size()) == itl_awdl_has_outer_data_header({buf, f.size()}));
     IPv6PayloadView va; itl_awdl_ipv6_view vb;
     memset(&va, 0x5a, sizeof(va)); memset(&vb, 0x5a, sizeof(vb));
     auto ra = parseIPv6DataPayload(buf, f.size(), &va);
-    auto rb = itl_awdl_parse_ipv6_data_payload(buf, f.size(), &vb);
+    auto rb = itl_awdl_parse_ipv6_data_payload({buf, f.size()}, &vb);
     assert(uint32_t(ra) == rb);
     if (rb == 3) { compareView(va, vb, buf); views++; }
     else { IPv6PayloadView z; memset(&z, 0x5a, sizeof(z)); assert(memcmp(&va, &z, sizeof(z)) == 0 && memcmp(&vb, &z, sizeof(z)) == 0); }
@@ -211,7 +211,7 @@ static void testDataFrame() {
     DataFrameView da; itl_awdl_data_frame_view db;
     memset(&da, 0x5a, sizeof(da)); memset(&db, 0x5a, sizeof(db));
     auto ra = parseDataFrame(buf, f.size(), fcs, &da);
-    auto rb = itl_awdl_parse_data_frame(buf, f.size(), fcs, &db);
+    auto rb = itl_awdl_parse_data_frame({buf, f.size()}, fcs, &db);
     assert(uint32_t(ra) == rb);
     if (rb == 3) {
         compareView(da.ip, db.ip, buf);
@@ -223,7 +223,7 @@ static void testDataFrame() {
         size_t wa = 0x6666, wb = 0x6666;
         size_t avail = below(4) ? cap : below(cap + 1);
         auto ca = copyDataEthernet(da, ea.data(), avail, &wa);
-        auto cb = itl_awdl_copy_data_ethernet(&db, eb.data(), avail, &wb);
+        auto cb = itl_awdl_copy_data_ethernet(&db, {eb.data(), avail}, &wb);
         assert(uint32_t(ca) == cb); sameBuf(ea, eb); assert(wa == wb);
         note(cb);
     }

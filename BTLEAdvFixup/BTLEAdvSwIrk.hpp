@@ -120,7 +120,7 @@ inline bool matchRpa(const uint8_t irkLe[16], const uint8_t rpaLe[6]) {
 // iterating all Num_Reports entries with bounds checks.
 inline size_t extractAdvRpas(const uint8_t *event, size_t size, uint8_t rpas[][6], size_t maxRpas) {
 #if defined(ITL_RUST)
-    return itl_btle_extract_adv_rpas(event, size, &rpas[0][0], maxRpas);
+    return itl_btle_extract_adv_rpas({event, size}, {&rpas[0][0], maxRpas});
 #else
     if (!event || !rpas || !maxRpas || event[0] != kEvtLeMetaSw || size < 4)
         return 0;

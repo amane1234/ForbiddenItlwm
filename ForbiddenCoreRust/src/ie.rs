@@ -7,7 +7,7 @@
 //! The two C loops differ only in what they look for, so `beacon` selects the extra elements of the first (SSID, CSA,
 //! DS parameters, ERP, RSN, RSNXE, TIM, the WPA vendor element) and its stricter HT operation check.
 
-use crate::ffi::{bytes, Out};
+use crate::ffi::{Bytes, Out};
 
 const SSID: u8 = 0;
 const RATES: u8 = 1;
@@ -173,10 +173,9 @@ pub fn scan(data: &[u8], beacon: bool, chan: u8) -> IeScan {
 
 /// itl_ie_collect(): see struct itl_ie_scan
 #[no_mangle]
-pub unsafe extern "C" fn itl_ie_collect(data: *const u8, len: usize, beacon: bool, chan: u8, out: Option<Out<IeScan>>) {
+pub extern "C" fn itl_ie_collect(data: Bytes, beacon: bool, chan: u8, out: Option<Out<IeScan>>) {
     let Some(out) = out else { return };
-    // SAFETY: the caller passes `len` readable bytes at `data`
-    let data = unsafe { bytes(data, len) };
+    let data = data.or_empty();
     out.write(scan(data, beacon, chan));
 }
 

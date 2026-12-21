@@ -19,7 +19,7 @@ static_assert(sizeof(IPv6PayloadView) == sizeof(itl_awdl_ipv6_view) &&
 #endif
 inline bool validIPv6Payload(const uint8_t *p, size_t n) {
 #if defined(ITL_RUST)
-    return itl_awdl_valid_ipv6_payload(p, n);
+    return itl_awdl_valid_ipv6_payload({p, n});
 #else
     // Initial transport supports a 1500-byte IPv6 MTU and no jumbograms.
     return p && n >= 40 && n <= 1500 && (p[0] >> 4) == 6 &&
@@ -31,7 +31,7 @@ inline bool validIPv6Payload(const uint8_t *p, size_t n) {
 inline BuildResult buildIPv6DataPayload(const uint8_t *ip, size_t length,
         uint16_t sequence, uint8_t *output, size_t available, size_t *written) {
 #if defined(ITL_RUST)
-    return BuildResult(itl_awdl_build_ipv6_data_payload(ip, length, sequence, output, available, written));
+    return BuildResult(itl_awdl_build_ipv6_data_payload({ip, length}, sequence, {output, available}, written));
 #else
     if (!output || !written || !validIPv6Payload(ip,length)) return BuildResult::Invalid;
     if (available < length+16) return BuildResult::NoSpace;
@@ -49,7 +49,7 @@ inline BuildResult buildIPv6DataPayload(const uint8_t *ip, size_t length,
 inline BuildResult buildPlainIPv6DataPayload(const uint8_t *ip, size_t length,
         uint8_t *output, size_t available, size_t *written) {
 #if defined(ITL_RUST)
-    return BuildResult(itl_awdl_build_plain_ipv6_data_payload(ip, length, output, available, written));
+    return BuildResult(itl_awdl_build_plain_ipv6_data_payload({ip, length}, {output, available}, written));
 #else
     if (!output || !written || !validIPv6Payload(ip,length)) return BuildResult::Invalid;
     if (available < length+8) return BuildResult::NoSpace;
@@ -67,7 +67,7 @@ inline BuildResult buildPlainIPv6DataPayload(const uint8_t *ip, size_t length,
 // length of everything after this header.
 inline bool hasOuterDataHeader(const uint8_t *frame, size_t length) {
 #if defined(ITL_RUST)
-    return itl_awdl_has_outer_data_header(frame, length);
+    return itl_awdl_has_outer_data_header({frame, length});
 #else
     const uint8_t outer[6]={0xaa,0xaa,3,0,0,0};
     if (!frame || length<8) return false;
@@ -78,7 +78,7 @@ inline bool hasOuterDataHeader(const uint8_t *frame, size_t length) {
 inline ParseResult parseIPv6DataPayload(const uint8_t *frame, size_t length,
                                       IPv6PayloadView *output) {
 #if defined(ITL_RUST)
-    return ParseResult(itl_awdl_parse_ipv6_data_payload(frame, length, reinterpret_cast<itl_awdl_ipv6_view *>(output)));
+    return ParseResult(itl_awdl_parse_ipv6_data_payload({frame, length}, reinterpret_cast<itl_awdl_ipv6_view *>(output)));
 #else
     if (!frame || !output || length<8) return ParseResult::Malformed;
     if (hasOuterDataHeader(frame,length)) {

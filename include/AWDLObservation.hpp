@@ -94,7 +94,7 @@ inline void recordPeerProbe(PeerProbe *table,unsigned capacity,unsigned &count,c
 // stream stops the walk, keeping what was already counted.
 inline void countActionTLVs(uint32_t *counts,const uint8_t *frame,size_t length) {
 #if defined(ITL_RUST)
-    itl_awdl_count_action_tlvs(counts,frame,length);
+    itl_awdl_count_action_tlvs(counts,{frame, length});
 #else
     if(!counts || !frame || length<40) return;
     size_t offset=40;
@@ -110,7 +110,7 @@ inline void countActionTLVs(uint32_t *counts,const uint8_t *frame,size_t length)
 // how many TLVs of that type there were, with their total length in `bytes`.
 inline unsigned digestActionTLVs(const uint8_t *frame,size_t length,uint8_t type,uint32_t *digest,uint32_t *bytes) {
 #if defined(ITL_RUST)
-    return itl_awdl_digest_action_tlvs(frame,length,type,digest,bytes);
+    return itl_awdl_digest_action_tlvs({frame, length},type,digest,bytes);
 #else
     if(!frame || !digest || !bytes || length<40) return 0;
     unsigned n=0;uint32_t h=2166136261U,total=0;
@@ -225,7 +225,7 @@ static_assert(sizeof(PeerSlots) == sizeof(itl_awdl_peer_slots) &&
 #endif
 inline bool peerSlotsFromAction(const uint8_t *frame, size_t length, PeerSlots *out) {
 #if defined(ITL_RUST)
-    return itl_awdl_peer_slots_from_action(frame, length, reinterpret_cast<itl_awdl_peer_slots *>(out));
+    return itl_awdl_peer_slots_from_action({frame, length}, reinterpret_cast<itl_awdl_peer_slots *>(out));
 #else
     if (!frame || !out || length < 40) return false;
     for (size_t i = 40; i + 3 <= length;) {

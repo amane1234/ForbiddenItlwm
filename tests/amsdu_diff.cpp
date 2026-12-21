@@ -26,18 +26,18 @@ static size_t randomLength() {
 static void testLengths() {
     size_t lengths[10]; unsigned count = below(10);
     for (unsigned i = 0; i < count; ++i) lengths[i] = randomLength();
-    assert(amsduMpduLength(lengths, count) == itl_amsdu_mpdu_length(lengths, count));
-    assert(amsduBodyLength(lengths, count) == (itl_amsdu_mpdu_length(lengths, count) ? itl_amsdu_mpdu_length(lengths, count) - 30 : 0));
+    assert(amsduMpduLength(lengths, count) == itl_amsdu_mpdu_length({lengths, count}));
+    assert(amsduBodyLength(lengths, count) == (itl_amsdu_mpdu_length({lengths, count}) ? itl_amsdu_mpdu_length({lengths, count}) - 30 : 0));
     AmsduLimits l;
     l.peerAgreed = below(8) != 0; l.firmwareTids = below(4) ? 0xffu : rnd(); l.firmwareSize = below(10) ? below(9000) : 0;
     l.maxMpdu = below(3) ? kAmsduBaselineMpdu : below(12000); l.txBuffer = below(3) ? 4000 + below(2000) : below(9000);
     uint8_t tid = below(10) ? uint8_t(below(8)) : uint8_t(rnd());
     unsigned n2 = below(4) ? 2 : below(4);
-    bool a = amsduAllowed(l, tid, lengths, n2 <= count ? n2 : count), b = itl_amsdu_allowed(reinterpret_cast<itl_amsdu_limits *>(&l), tid, lengths, n2 <= count ? n2 : count);
+    bool a = amsduAllowed(l, tid, lengths, n2 <= count ? n2 : count), b = itl_amsdu_allowed(reinterpret_cast<itl_amsdu_limits *>(&l), tid, {lengths, n2 <= count ? n2 : count});
     assert(a == b); allowedYes += a;
     unsigned n1 = below(4) ? 1 : below(3);
     if (n1 > count) n1 = count;
-    size_t ra = amsduRoomForNext(l, tid, lengths, n1), rb = itl_amsdu_room_for_next(reinterpret_cast<itl_amsdu_limits *>(&l), tid, lengths, n1);
+    size_t ra = amsduRoomForNext(l, tid, lengths, n1), rb = itl_amsdu_room_for_next(reinterpret_cast<itl_amsdu_limits *>(&l), tid, {lengths, n1});
     assert(ra == rb); roomYes += ra != 0;
     checks += 3;
 }
@@ -72,7 +72,7 @@ static void testBuild() {
     Bytes oa(cap + 8, 0xA5), ob(cap + 8, 0xA5);
     const uint8_t *const *fp = count ? ptrs.data() : nullptr;
     size_t ra = buildAmsdu(fp, lens.data(), count, tid, seq, oa.data(), cap);
-    size_t rb = itl_amsdu_build(fp, lens.data(), count, tid, seq, ob.data(), cap);
+    size_t rb = itl_amsdu_build(fp, {lens.data(), count}, tid, seq, {ob.data(), cap});
     assert(ra == rb && oa == ob);
     if (ra) {
         built++;
@@ -83,7 +83,7 @@ static void testBuild() {
             if (mode == 2) w.resize(below(unsigned(w.size() + 1)));
             uint8_t *p = static_cast<uint8_t *>(malloc(w.size() ? w.size() : 1)); memcpy(p, w.data(), w.size());
             unsigned maxSub = 1 + below(3);
-            bool a = amsduWellFormed(p, w.size(), maxSub), b = itl_amsdu_well_formed(p, w.size(), maxSub);
+            bool a = amsduWellFormed(p, w.size(), maxSub), b = itl_amsdu_well_formed({p, w.size()}, maxSub);
             assert(a == b); (a ? wellYes : wellNo)++;
             free(p);
         }
@@ -106,7 +106,7 @@ static void testRandomWellFormed() {
     }
     uint8_t *p = static_cast<uint8_t *>(malloc(len ? len : 1)); memcpy(p, b.data(), len);
     unsigned maxSub = 1 + below(3);
-    assert(amsduWellFormed(p, len, maxSub) == itl_amsdu_well_formed(p, len, maxSub));
+    assert(amsduWellFormed(p, len, maxSub) == itl_amsdu_well_formed({p, len}, maxSub));
     free(p);
     checks++;
 }
@@ -116,7 +116,7 @@ int main(int argc, char **argv) {
     for (unsigned long i = 0; i < cases; ++i) { testLengths(); testBuild(); testRandomWellFormed(); }
     // lengths that would overflow are refused by the Rust (the C++ would wrap around)
     size_t huge[2] = {SIZE_MAX - 10, SIZE_MAX - 10};
-    assert(itl_amsdu_mpdu_length(huge, 2) == 0);
+    assert(itl_amsdu_mpdu_length({huge, 2}) == 0);
     printf("amsdu: %lu checks, 0 differences (allowed %lu, room for next %lu, built %lu, build refused %lu, well formed %lu, not well formed %lu)\n",
            checks, allowedYes, roomYes, built, refusedBuild, wellYes, wellNo);
     assert(allowedYes > 1000 && roomYes > 1000 && built > 1000 && refusedBuild > 1000 && wellYes > 1000 && wellNo > 1000);

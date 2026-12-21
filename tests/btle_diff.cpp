@@ -42,13 +42,13 @@ static void testTranslate() {
     BTLEAdv::IrkTranslation a = BTLEAdv::translateIrkCommand(p, c.size());
     itl_btle_irk_translation b;
     memset(&b, 0x5a, sizeof(b));
-    itl_btle_translate_irk_command(p, c.size(), &b);
+    itl_btle_translate_irk_command({p, c.size()}, &b);
     assert(a.kind == b.kind && a.length == b.length && a.privacyLength == b.privacy_length);
     assert(!memcmp(a.command, b.command, sizeof(a.command)) && !memcmp(a.privacyCommand, b.privacy_command, sizeof(a.privacyCommand)));
     ++kinds[a.kind];
     free(p);
     itl_btle_irk_translation n;
-    itl_btle_translate_irk_command(nullptr, 5, &n);
+    itl_btle_translate_irk_command({nullptr, 5}, &n);
     assert(n.kind == 0 && n.length == 0 && n.privacy_length == 0);
 }
 
@@ -59,7 +59,7 @@ static void testCompletion() {
     const uint16_t op = below(2) && e.size() > 4 ? uint16_t(e[3] | e[4] << 8) : uint16_t(rnd());
     uint8_t *p = exact(e);
     const int a = BTLEAdv::irkCompletionStatus(p, e.size(), op);
-    assert(a == itl_btle_irk_completion_status(p, e.size(), op));
+    assert(a == itl_btle_irk_completion_status({p, e.size()}, op));
     if (a >= 0) ++completions;
     free(p);
 }
@@ -84,11 +84,11 @@ static void testReports() {
     const size_t cap = 1 + below(8);
     std::vector<uint8_t> ra((cap + 1) * 6, 0x77), rc((cap + 1) * 6, 0x77);   // one spare entry: nothing past cap is written
     const size_t na = BTLEAdv::extractAdvRpas(p, e.size(), reinterpret_cast<uint8_t(*)[6]>(ra.data()), cap);
-    const size_t nc = itl_btle_extract_adv_rpas(p, e.size(), rc.data(), cap);
+    const size_t nc = itl_btle_extract_adv_rpas({p, e.size()}, {rc.data(), cap});
     assert(na == nc && ra == rc);
     ++reports;
     rpasFound += na;
-    assert(itl_btle_extract_adv_rpas(p, e.size(), rc.data(), 0) == 0 && itl_btle_extract_adv_rpas(nullptr, 9, rc.data(), 3) == 0);
+    assert(itl_btle_extract_adv_rpas({p, e.size()}, {rc.data(), 0}) == 0 && itl_btle_extract_adv_rpas({nullptr, 9}, {rc.data(), 3}) == 0);
     free(p);
 }
 
@@ -124,7 +124,7 @@ static void testKc() {
     const uint64_t header = below(10) ? kBase : kBase + below(0x9000);
     uint64_t va = 0x1234, vc = 0x1234;
     const uint32_t ra = kcFindSymbol(&im, readImage, header, entry, sym, va);
-    const uint32_t rc = itl_btle_kc_find_symbol(&im, readImage, header, entry, sym, &vc);
+    const uint32_t rc = itl_btle_kc_find_symbol(&im, readImage, header, itl_cstring(entry), itl_cstring(sym), &vc);
     assert(ra == rc && va == vc);
     ++kcResults[ra];
 }

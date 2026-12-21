@@ -7,6 +7,8 @@
 //! had not reached untouched, exactly like it. Same behaviour as the C code, except for an element shorter than the
 //! 2-byte version (the callers never pass one; the C code reads past the element): that is IE_INVALID here.
 
+use crate::ffi::Bytes;
+
 // enum ieee80211_cipher and enum ieee80211_akm (ieee80211_crypto.h)
 pub const CIPHER_NONE: u32 = 0x00;
 pub const CIPHER_USEGROUP: u32 = 0x01;
@@ -209,10 +211,9 @@ pub fn parse_body(data: &[u8], rsn: &mut RsnParams) -> i32 {
 
 /// ieee80211_parse_rsn_body(): `rsn` is filled as far as the element goes
 #[no_mangle]
-pub unsafe extern "C" fn itl_rsn_parse_body(frm: *const u8, len: u32, rsn: Option<&mut RsnParams>) -> i32 {
+pub extern "C" fn itl_rsn_parse_body(frm: Bytes, rsn: Option<&mut RsnParams>) -> i32 {
     let Some(rsn) = rsn else { return STATUS_IE_INVALID };
-    // SAFETY: the caller passes `len` readable bytes at `frm`; a null `frm` is an element too short to be valid
-    parse_body(unsafe { crate::ffi::bytes(frm, len as usize) }, rsn)
+    parse_body(frm.or_empty(), rsn)
 }
 
 #[cfg(test)]

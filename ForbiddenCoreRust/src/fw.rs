@@ -5,7 +5,7 @@
 //! The C loop keeps its shape: `itl_fw_tlv_read` takes the type and length, `itl_fw_tlv_skip` moves on. The C may
 //! shorten `tlv_len` before it skips (the command versions TLV does), so the skip takes the length as the C leaves it.
 
-use crate::ffi::{bytes, Out};
+use crate::ffi::{Bytes, Out};
 
 const EINVAL: i32 = 22;
 const TLV_MAGIC: u32 = 0x0a4c_5749;
@@ -49,10 +49,9 @@ fn skip_length(tlv_len: usize, len: usize) -> Option<usize> {
 /// Checks the file header. Returns 0 and the `ver` field (major/minor/API) or EINVAL: an image shorter than the header, a
 /// non-zero first word (the old v1/v2 header) or a wrong magic. The body starts at HEADER_SIZE.
 #[no_mangle]
-pub unsafe extern "C" fn itl_fw_check_header(raw: *const u8, size: usize, ver: Option<Out<u32>>) -> i32 {
+pub extern "C" fn itl_fw_check_header(raw: Bytes, ver: Option<Out<u32>>) -> i32 {
     let Some(ver) = ver else { return EINVAL };
-    // SAFETY: the caller passes `size` readable bytes at `raw`
-    let image = unsafe { bytes(raw, size) };
+    let image = raw.or_empty();
     match image.first_chunk().and_then(check_header) {
         Some(v) => {
             ver.write(v);
@@ -62,24 +61,20 @@ pub unsafe extern "C" fn itl_fw_check_header(raw: *const u8, size: usize, ver: O
     }
 }
 
-/// Reads the TLV header at `*data`. `*data` and `*len` then describe what follows the header (the value and the bytes
-/// after it), as in the C loop. On TLV_TOO_SHORT they are updated too, so the caller can log the remaining length.
+/// Reads the TLV header at the cursor, which then describes what follows the header (the value and the bytes after it),
+/// as in the C loop. On TLV_TOO_SHORT it moves too, so the caller can log the remaining length.
 #[no_mangle]
-pub unsafe extern "C" fn itl_fw_tlv_read(
-    data: Option<&mut *const u8>,
-    len: Option<&mut usize>,
+pub extern "C" fn itl_fw_tlv_read(
+    cursor: Option<&mut Bytes>,
     tlv_type: Option<Out<u32>>,
     tlv_len: Option<Out<usize>>,
 ) -> i32 {
-    let (Some(data), Some(len), Some(tlv_type), Some(tlv_len)) = (data, len, tlv_type, tlv_len) else { return TLV_END };
-    // SAFETY: the caller passes the C loop's cursor: `*data` points to `*len` readable bytes
-    let left = unsafe { bytes(*data, *len) };
-    let Some((header, rest)) = left.split_first_chunk() else { return TLV_END };
+    let (Some(cursor), Some(tlv_type), Some(tlv_len)) = (cursor, tlv_type, tlv_len) else { return TLV_END };
+    let Some((header, rest)) = cursor.or_empty().split_first_chunk() else { return TLV_END };
     let (ty, length) = tlv_header(header);
     tlv_type.write(ty);
     tlv_len.write(length);
-    *len = rest.len();
-    *data = rest.as_ptr();
+    *cursor = rest.into();
     if rest.len() < length {
         return TLV_TOO_SHORT;
     }
@@ -87,13 +82,13 @@ pub unsafe extern "C" fn itl_fw_tlv_read(
 }
 
 /// Moves past the value, padded to 4 bytes. False when the padded length doesn't fit (a missing pad at the end of the
-/// file is fine): the walk is over. Reads nothing from the image; padded <= *len, so the cursor stays inside it.
+/// file is fine): the walk is over.
 #[no_mangle]
-pub extern "C" fn itl_fw_tlv_skip(data: Option<&mut *const u8>, len: Option<&mut usize>, tlv_len: usize) -> bool {
-    let (Some(data), Some(len)) = (data, len) else { return false };
-    let Some(padded) = skip_length(tlv_len, *len) else { return false };
-    *len -= padded;
-    *data = data.wrapping_add(padded);
+pub extern "C" fn itl_fw_tlv_skip(cursor: Option<&mut Bytes>, tlv_len: usize) -> bool {
+    let Some(cursor) = cursor else { return false };
+    let left = cursor.or_empty();
+    let Some(rest) = skip_length(tlv_len, left.len()).and_then(|padded| left.get(padded..)) else { return false };
+    *cursor = rest.into();
     true
 }
 
@@ -119,26 +114,17 @@ mod tests {
 
     /// the two walk functions on a cursor into `img`
     fn read(img: &[u8]) -> (i32, u32, usize, &[u8]) {
-        let (mut data, mut len) = (img.as_ptr(), img.len());
+        let mut cursor = Bytes::from(img);
         let (mut t, mut l) = (MaybeUninit::new(0), MaybeUninit::new(0));
-        // SAFETY: the cursor is `img`; both results are initialised above
-        let (status, t, l) = unsafe {
-            let status = itl_fw_tlv_read(Some(&mut data), Some(&mut len), Some(&mut t), Some(&mut l));
-            (status, t.assume_init(), l.assume_init())
-        };
-        let rest = &img[img.len() - len..];
-        assert_eq!(rest.as_ptr(), data);
-        (status, t, l, rest)
+        let status = itl_fw_tlv_read(Some(&mut cursor), Some(&mut t), Some(&mut l));
+        // SAFETY: both are initialised above
+        let (t, l) = unsafe { (t.assume_init(), l.assume_init()) };
+        (status, t, l, cursor.or_empty())
     }
 
     fn skip(img: &[u8], tlv_len: usize) -> Option<&[u8]> {
-        let (mut data, mut len) = (img.as_ptr(), img.len());
-        if !itl_fw_tlv_skip(Some(&mut data), Some(&mut len), tlv_len) {
-            return None;
-        }
-        let rest = &img[img.len() - len..];
-        assert_eq!(rest.as_ptr(), data);
-        Some(rest)
+        let mut cursor = Bytes::from(img);
+        itl_fw_tlv_skip(Some(&mut cursor), tlv_len).then(|| cursor.or_empty())
     }
 
     #[test]
@@ -153,12 +139,20 @@ mod tests {
     }
 
     #[test]
+    fn the_cursor_stays_in_the_image() {
+        let img = image(&[(1, &[])]);
+        let (status, _, l, rest) = read(&img[HEADER_SIZE..]);
+        assert_eq!((status, l, rest.len()), (TLV_OK, 0, 0));
+        let end = skip(rest, l).unwrap();
+        assert_eq!(end.as_ptr(), img.as_ptr_range().end);
+    }
+
+    #[test]
     fn short_and_lying() {
         let img = image(&[(1, &[0; 4])]);
         for n in 0..HEADER_SIZE {
             let mut ver = MaybeUninit::uninit();
-            // SAFETY: `n` readable bytes
-            assert_eq!(unsafe { itl_fw_check_header(img.as_ptr(), n, Some(&mut ver)) }, EINVAL);
+            assert_eq!(itl_fw_check_header(img[..n].into(), Some(&mut ver)), EINVAL);
         }
         let mut bad = img.clone();
         bad[HEADER_SIZE + 4..HEADER_SIZE + 8].copy_from_slice(&u32::MAX.to_le_bytes());

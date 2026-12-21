@@ -38,7 +38,7 @@ inline BuildResult buildSyncPrefix(const SyncPrefix &p, uint8_t *output,
                                   size_t available, size_t *written)
 {
 #if defined(ITL_RUST)
-    return BuildResult(itl_awdl_build_sync_prefix(reinterpret_cast<const itl_awdl_sync_prefix *>(&p), output, available, written));
+    return BuildResult(itl_awdl_build_sync_prefix(reinterpret_cast<const itl_awdl_sync_prefix *>(&p), {output, available}, written));
 #else
     bool masterSet = false;
     for (unsigned i = 0; i < 6; ++i) masterSet |= p.master[i] != 0;

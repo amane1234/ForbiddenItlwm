@@ -40,7 +40,7 @@ inline bool amsduSameHeader(const uint8_t *first, const uint8_t *next) {
 // FCS included. 0 if any length is too short.
 inline size_t amsduMpduLength(const size_t *lengths, unsigned count) {
 #if defined(ITL_RUST)
-    return itl_amsdu_mpdu_length(lengths, count);
+    return itl_amsdu_mpdu_length({lengths, count});
 #else
     size_t total = kAmsduQosHeader;
     for (unsigned i = 0; i < count; ++i) {
@@ -79,7 +79,7 @@ static_assert(sizeof(AmsduLimits) == sizeof(itl_amsdu_limits) &&
 #endif
 inline bool amsduAllowed(const AmsduLimits &l, uint8_t tid, const size_t *lengths, unsigned count) {
 #if defined(ITL_RUST)
-    return itl_amsdu_allowed(reinterpret_cast<const itl_amsdu_limits *>(&l), tid, lengths, count);
+    return itl_amsdu_allowed(reinterpret_cast<const itl_amsdu_limits *>(&l), tid, {lengths, count});
 #else
     if (count < 2 || count > kAmsduMaxSubframes || tid >= 8 || !l.peerAgreed || !(l.firmwareTids & (1U << tid)) ||
         !l.firmwareSize)
@@ -96,7 +96,7 @@ inline bool amsduAllowed(const AmsduLimits &l, uint8_t tid, const size_t *length
 // For taking the next frame from awdl0's queue only when it will be packed (never taken just to be put back).
 inline size_t amsduRoomForNext(const AmsduLimits &l, uint8_t tid, const size_t *lengths, unsigned count) {
 #if defined(ITL_RUST)
-    return itl_amsdu_room_for_next(reinterpret_cast<const itl_amsdu_limits *>(&l), tid, lengths, count);
+    return itl_amsdu_room_for_next(reinterpret_cast<const itl_amsdu_limits *>(&l), tid, {lengths, count});
 #else
     if (count < 1 || count + 1 > kAmsduMaxSubframes || tid >= 8 || !l.peerAgreed || !(l.firmwareTids & (1U << tid)) ||
         !l.firmwareSize)
@@ -122,7 +122,7 @@ inline size_t amsduRoomForNext(const AmsduLimits &l, uint8_t tid, const size_t *
 // each addressed as the MPDU (DA = addr1, SA = addr2), non-empty, padded between. For iwx_tx's last check.
 inline bool amsduWellFormed(const uint8_t *f, size_t length, unsigned maxSubframes) {
 #if defined(ITL_RUST)
-    return itl_amsdu_well_formed(f, length, maxSubframes);
+    return itl_amsdu_well_formed({f, length}, maxSubframes);
 #else
     if (!f || length < kAmsduQosHeader + kAmsduSubHeader + 1 || f[0] != 0x88 || (f[1] & 0x03) || !(f[24] & 0x80) ||
         (f[4] & 1))
@@ -155,7 +155,7 @@ inline bool amsduWellFormed(const uint8_t *f, size_t length, unsigned maxSubfram
 inline size_t buildAmsdu(const uint8_t *const *frames, const size_t *lengths, unsigned count, uint8_t tid,
                          uint16_t sequence, uint8_t *out, size_t capacity) {
 #if defined(ITL_RUST)
-    return itl_amsdu_build(frames, lengths, count, tid, sequence, out, capacity);
+    return itl_amsdu_build(frames, {lengths, count}, tid, sequence, {out, capacity});
 #else
     if (!frames || !lengths || !out || count < 1 || count > 8 || tid >= 8)
         return 0;

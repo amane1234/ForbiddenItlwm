@@ -65,7 +65,7 @@ static void testRsn() {
     c = a;
     ieee80211com ic;
     int ra = ieee80211_parse_rsn_body(&ic, frm, u_int(b.size()), &a);
-    int rb = itl_rsn_parse_body(frm, uint32_t(b.size()), reinterpret_cast<itl_rsn_params *>(&c));
+    int rb = itl_rsn_parse_body({frm, uint32_t(b.size())}, reinterpret_cast<itl_rsn_params *>(&c));
     assert(ra == rb);
     // every field, including the ones the parse did not reach (those keep the caller's value in both)
     assert(a.rsn_nakms == c.rsn_nakms && a.rsn_akms == c.rsn_akms && a.rsn_nciphers == c.rsn_nciphers &&
@@ -220,7 +220,7 @@ static void testKeyData() {
     bool rsnProto = below(2), wpaProto = !rsnProto && below(2), mfp = below(2);
     auto off = [&](const u_int8_t *p) { return p ? uint32_t(p - data) : ITL_KEYDATA_NONE; };
     itl_keydata kd;
-    itl_keydata_scan(data, b.size(), rsnProto, wpaProto, mfp, &kd);
+    itl_keydata_scan({data, b.size()}, rsnProto, wpaProto, mfp, &kd);
     Found m1 = refMsg1(data, end), m3 = refMsg3(data, end, rsnProto, wpaProto, mfp), g1 = refGroup1(data, end, mfp);
     assert(kd.pmkid == off(m1.pmkid));
     assert(kd.rsnie1 == off(m3.rsnie1) && kd.rsnie2 == off(m3.rsnie2) && kd.rsnxe == off(m3.rsnxe));
@@ -229,7 +229,7 @@ static void testKeyData() {
     assert(kd.gtk == off(g1.gtk) && kd.igtk == off(g1.igtk));
     // msg1 does not look at RSN elements, so the flags must not change what it sees
     itl_keydata plain;
-    itl_keydata_scan(data, b.size(), false, false, false, &plain);
+    itl_keydata_scan({data, b.size()}, false, false, false, &plain);
     assert(plain.pmkid == off(m1.pmkid));
     free(data);
     ++checks;
@@ -276,7 +276,7 @@ static void testIes() {
     for (int beacon = 0; beacon < 2; ++beacon) {
         IeRef ref = beacon ? refProbeResp(data, end, bchan) : refAssocResp(data, end);
         struct itl_ie_scan s;
-        itl_ie_collect(data, b.size(), beacon, beacon ? bchan : 0, &s);
+        itl_ie_collect({data, b.size()}, beacon, beacon ? bchan : 0, &s);
         assert(s.ssid == off(ref.ssid) && s.csa == off(ref.csa) && s.rates == off(ref.rates) && s.xrates == off(ref.xrates));
         assert(s.rsn == off(ref.rsnie) && s.rsnxe == off(ref.rsnxeie) && s.edca == off(ref.edcaie));
         assert(s.htcaps == off(ref.htcaps) && s.htop == off(ref.htop) && s.vhtcap == off(ref.vhtcap) && s.vhtopmode == off(ref.vhtopmode));

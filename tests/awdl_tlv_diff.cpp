@@ -94,26 +94,26 @@ static void testFrame() {
     // counts
     { uint32_t a[256], c[256];
       for (int i = 0; i < 256; ++i) a[i] = c[i] = below(4) ? 0 : rnd();
-      countActionTLVs(a, f, len); itl_awdl_count_action_tlvs(c, f, len);
+      countActionTLVs(a, f, len); itl_awdl_count_action_tlvs(c, {f, len});
       assert(memcmp(a, c, sizeof(a)) == 0);
-      itl_awdl_count_action_tlvs(nullptr, f, len); itl_awdl_count_action_tlvs(c, nullptr, len); }
+      itl_awdl_count_action_tlvs(nullptr, {f, len}); itl_awdl_count_action_tlvs(c, {nullptr, len}); }
     // digest
     for (uint8_t type : {uint8_t(2), uint8_t(18), uint8_t(below(30))}) {
         uint32_t da = 0x11, ba = 0x22, dc = 0x11, bc = 0x22;
-        unsigned ra = digestActionTLVs(f, len, type, &da, &ba), rc = itl_awdl_digest_action_tlvs(f, len, type, &dc, &bc);
+        unsigned ra = digestActionTLVs(f, len, type, &da, &ba), rc = itl_awdl_digest_action_tlvs({f, len}, type, &dc, &bc);
         assert(ra == rc && da == dc && ba == bc);
         digests += ra != 0;
     }
     // slots
     { PeerSlots sa; itl_awdl_peer_slots s; memset(&sa, 0x5a, sizeof(sa)); memset(&s, 0x5a, sizeof(s));
-      bool ra = peerSlotsFromAction(f, len, &sa), rc = itl_awdl_peer_slots_from_action(f, len, &s);
+      bool ra = peerSlotsFromAction(f, len, &sa), rc = itl_awdl_peer_slots_from_action({f, len}, &s);
       assert(ra == rc && memcmp(&sa, &s, sizeof(sa)) == 0); slotsOk += ra; }
     // sync, with and without the bad-sequence flag
     for (int withFlag = 0; withFlag < 2; ++withFlag) {
         PeerSyncInfo pa; itl_awdl_peer_sync pc;
         memset(&pa, 0x5a, sizeof(pa)); memset(&pc, 0x5a, sizeof(pc));
         bool fa = below(2), fc = fa;
-        bool ra = peerSyncFromAction(f, len, &pa, withFlag ? &fa : nullptr), rc = itl_awdl_peer_sync_from_action(f, len, &pc, withFlag ? &fc : nullptr);
+        bool ra = peerSyncFromAction(f, len, &pa, withFlag ? &fa : nullptr), rc = itl_awdl_peer_sync_from_action({f, len}, &pc, withFlag ? &fc : nullptr);
         assert(ra == rc && fa == fc);
         if (ra) {
             assert(pa.awCounter == pc.aw_counter && pa.downCounterTU == pc.down_counter_tu && pa.awPeriodTU == pc.aw_period_tu &&
@@ -129,9 +129,9 @@ static void testFrame() {
     Bytes m = tlvBody(false);
     uint8_t *mp = static_cast<uint8_t *>(malloc(m.size() ? m.size() : 1));
     memcpy(mp, m.data(), m.size());
-    bool ra = masterIndicationWellFormed(mp, m.size()), rc = itl_awdl_master_indication_well_formed(mp, m.size());
+    bool ra = masterIndicationWellFormed(mp, m.size()), rc = itl_awdl_master_indication_well_formed({mp, m.size()});
     assert(ra == rc); wellFormed += ra;
-    assert(!itl_awdl_master_indication_well_formed(nullptr, 5) && !itl_awdl_master_indication_well_formed(mp, 0));
+    assert(!itl_awdl_master_indication_well_formed({nullptr, 5}) && !itl_awdl_master_indication_well_formed({mp, 0}));
     free(mp);
     ++checks;
 }

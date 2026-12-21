@@ -7,7 +7,7 @@
 #   OUT=path ./build-object.sh                     # write the object there
 #
 # It fails if the object needs a symbol the kernel does not export: the compiler may call the memory
-# functions below (they are in libkern, strlen too: the compiler turns the NUL scan of ffi::cstr into it); anything else (panic, unwinding, formatting, 128-bit division, ...)
+# functions below (they are in libkern); anything else (panic, unwinding, formatting, 128-bit division, ...)
 # means a code change pulled in the Rust runtime.
 set -eu
 cd "$(dirname "$0")"
@@ -23,7 +23,7 @@ undefined=$(nm -u "$out" | awk '{print $NF}' | sort -u)
 echo "undefined symbols: $(echo $undefined | tr '\n' ' ')"
 for symbol in $undefined; do
     case $symbol in
-        memset|memcpy|memmove|memcmp|bcmp|___bzero|_memset|_memcpy|_memmove|_memcmp|_bcmp|_bzero|___bzero|_strlen) ;;
+        memset|memcpy|memmove|memcmp|bcmp|___bzero|_memset|_memcpy|_memmove|_memcmp|_bcmp|_bzero|___bzero) ;;
         *) echo "unexpected undefined symbol: $symbol" >&2; exit 1 ;;
     esac
 done

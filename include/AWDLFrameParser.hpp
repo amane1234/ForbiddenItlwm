@@ -58,7 +58,7 @@ inline uint32_t read32(const uint8_t *p)
 inline ParseResult parseAction(const uint8_t *frame, size_t length, ActionFrame *output)
 {
 #if defined(ITL_RUST)
-    return ParseResult(itl_awdl_parse_action(frame, length, reinterpret_cast<itl_awdl_action_frame *>(output)));
+    return ParseResult(itl_awdl_parse_action({frame, length}, reinterpret_cast<itl_awdl_action_frame *>(output)));
 #else
     if (!frame || !output || length < 29 || frame[0] != 0xd0)
         return ParseResult::NotAWDL;
@@ -123,7 +123,7 @@ inline ParseResult parseAction(const uint8_t *frame, size_t length, ActionFrame 
 inline size_t trimZeroPadding(const uint8_t *frame, size_t length)
 {
 #if defined(ITL_RUST)
-    return itl_awdl_trim_zero_padding(frame, length);
+    return itl_awdl_trim_zero_padding({frame, length});
 #else
     ActionFrame decoded;
     if (!frame || length <= 40 || parseAction(frame, length, &decoded) != ParseResult::Malformed)

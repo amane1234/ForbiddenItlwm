@@ -3,7 +3,7 @@
 //! step. HCI commands are opcode (little-endian), a length byte and the parameters; events are code, length, then the
 //! parameters.
 
-use crate::ffi::{bytes, slice_mut, Out};
+use crate::ffi::{Bytes, Out, SliceMut};
 
 const OP_VENDOR_LE_META: u16 = 0xfce9;
 const OP_RESOLVING_ADD: u16 = 0x2027;
@@ -101,18 +101,16 @@ fn translate_irk_command(cmd: &[u8]) -> IrkTranslation {
 
 /// translateIrkCommand(): `out` is always written (all zero when the command is none of ours)
 #[no_mangle]
-pub unsafe extern "C" fn itl_btle_translate_irk_command(cmd: *const u8, len: usize, out: Option<Out<IrkTranslation>>) {
+pub extern "C" fn itl_btle_translate_irk_command(cmd: Bytes, out: Option<Out<IrkTranslation>>) {
     let Some(out) = out else { return };
-    // SAFETY: the caller passes `len` readable bytes at `cmd`
-    let cmd = unsafe { bytes(cmd, len) };
+    let cmd = cmd.or_empty();
     out.write(translate_irk_command(cmd));
 }
 
 /// irkCompletionStatus(): the status of a Command Complete for `op`, or -1
 #[no_mangle]
-pub unsafe extern "C" fn itl_btle_irk_completion_status(event: *const u8, length: usize, op: u16) -> i32 {
-    // SAFETY: the caller passes `length` readable bytes at `event`
-    let e = unsafe { bytes(event, length) };
+pub extern "C" fn itl_btle_irk_completion_status(event: Bytes, op: u16) -> i32 {
+    let e = event.or_empty();
     if e.len() < 6 || e[0] != EVT_COMMAND_COMPLETE || e[1] < 4 {
         return -1;
     }
@@ -188,11 +186,6 @@ fn extract_adv_rpas(event: &[u8], rpas: &mut [[u8; 6]]) -> usize {
 
 /// extractAdvRpas(): `rpas` has room for `max_rpas` 6-byte addresses; returns how many were written
 #[no_mangle]
-pub unsafe extern "C" fn itl_btle_extract_adv_rpas(event: *const u8, size: usize, rpas: *mut [u8; 6], max_rpas: usize) -> usize {
-    if max_rpas.checked_mul(6).is_none() {
-        return 0;
-    }
-    // SAFETY: the caller passes `size` readable bytes at `event` and room for `max_rpas` addresses at `rpas`
-    let (event, rpas) = unsafe { (bytes(event, size), slice_mut(rpas, max_rpas)) };
-    rpas.map_or(0, |rpas| extract_adv_rpas(event, rpas))
+pub extern "C" fn itl_btle_extract_adv_rpas(event: Bytes, rpas: SliceMut<[u8; 6]>) -> usize {
+    rpas.get().map_or(0, |rpas| extract_adv_rpas(event.or_empty(), rpas))
 }

@@ -19,7 +19,7 @@ static_assert(sizeof(DataFrameView) == sizeof(itl_awdl_data_frame_view) &&
 // does not authorize delivery or take ownership of the borrowed packet view.
 inline BuildResult copyDataEthernet(const DataFrameView &p,uint8_t *out,size_t capacity,size_t *written) {
 #if defined(ITL_RUST)
-    return BuildResult(itl_awdl_copy_data_ethernet(reinterpret_cast<const itl_awdl_data_frame_view *>(&p), out, capacity, written));
+    return BuildResult(itl_awdl_copy_data_ethernet(reinterpret_cast<const itl_awdl_data_frame_view *>(&p), {out, capacity}, written));
 #else
     if(!out || !written || !p.source || !p.destination || !validIPv6Payload(p.ip.bytes,p.ip.length))
         return BuildResult::Invalid;
@@ -35,7 +35,7 @@ inline BuildResult copyDataEthernet(const DataFrameView &p,uint8_t *out,size_t c
 // unsupported. A valid result is framing evidence, not an authorized peer.
 inline ParseResult parseDataFrame(const uint8_t *f,size_t captured,bool includesFCS,DataFrameView *out) {
 #if defined(ITL_RUST)
-    return ParseResult(itl_awdl_parse_data_frame(f, captured, includesFCS, reinterpret_cast<itl_awdl_data_frame_view *>(out)));
+    return ParseResult(itl_awdl_parse_data_frame({f, captured}, includesFCS, reinterpret_cast<itl_awdl_data_frame_view *>(out)));
 #else
     if (!f || !out || captured < (includesFCS?28U:24U)) return ParseResult::Malformed;
     const size_t length=captured-(includesFCS?4:0);
