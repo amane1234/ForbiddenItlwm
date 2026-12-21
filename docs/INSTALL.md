@@ -46,9 +46,10 @@ You need the Xcode Command Line Tools (`xcode-select --install`). Full Xcode isn
    ```
 
 2. Build the Wi-Fi driver for your macOS version. On the `rust-core` branch the code that decodes bytes from other
-   devices is built from Rust ([ForbiddenCoreRust](../ForbiddenCoreRust/README.md): install Rust with rustup, then
-   `rustup target add x86_64-apple-darwin`). Without Rust the build says so and uses the C++ originals; `--rust` makes
-   that an error and `--no-rust` always uses the C++. For Tahoe:
+   devices is built from Rust ([ForbiddenCoreRust](../ForbiddenCoreRust/README.md): install Rust with
+   [rustup](https://rustup.rs)). The build finds rustup's Rust even when it isn't on `PATH`, and adds the
+   `x86_64-apple-darwin` target if it's missing. Without Rust it says so and uses the C++ originals; `--rust` makes that
+   an error and `--no-rust` always uses the C++. For Tahoe:
 
    ```bash
    python3 tools/build.py --out build

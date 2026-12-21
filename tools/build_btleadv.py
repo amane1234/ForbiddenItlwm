@@ -5,16 +5,10 @@ One build per macOS version, because the bluetoothd patterns are per build:
 --target tahoe (macOS 26.7.1, default), --target sequoia (macOS 15.8.3), --target sonoma (macOS 14.8.9) or --target ventura (macOS 13.7.8)."""
 import argparse,hashlib,os,plistlib,re,shutil,subprocess,sys
 from pathlib import Path
+from rust_toolchain import RUST_TARGET,rust_missing
 ROOT=Path(__file__).resolve().parents[1]
 NAME='BTLEAdvFixup';VERSION='0.9.13';IDENT='com.retropineaple.'+NAME
 def run(c): subprocess.run([str(x) for x in c],check=True)
-RUST_TARGET='x86_64-apple-darwin'
-def rust_missing():
-    """Why ForbiddenCoreRust can't be built here, or None when it can (the same check as tools/build.py)."""
-    if not shutil.which('cargo') or not shutil.which('rustc'):return 'cargo/rustc not found (install Rust: https://rustup.rs)'
-    r=subprocess.run(['rustc','--print','target-libdir','--target',RUST_TARGET],capture_output=True,text=True)
-    if r.returncode or not Path(r.stdout.strip()).is_dir():return f'Rust target {RUST_TARGET} is not installed (rustup target add {RUST_TARGET})'
-    return None
 def main():
     p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True)
     p.add_argument('--tree',type=Path,required=True,help='A folder holding MacKernelSDK and a DEBUG Lilu.kext (its Contents/Resources carries the Lilu SDK headers)')

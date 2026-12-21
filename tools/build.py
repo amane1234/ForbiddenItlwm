@@ -9,6 +9,7 @@
 Each target is a separate kext; never load one on the other macOS version."""
 import argparse,concurrent.futures,hashlib,os,plistlib,re,shutil,subprocess,sys
 from pathlib import Path
+from rust_toolchain import RUST_TARGET,rust_missing
 R=Path(__file__).resolve().parents[1]
 NAME='ForbiddenItlwm';ID='com.retropineaple.ForbiddenItlwm';VER='0.7.0'
 # Per macOS target: the IO80211 header set, the build marker, and which version header directory stays off the quote path.
@@ -32,13 +33,6 @@ def sources():
     missing=[n for n in names if not (R/n).exists() and n!='include/FwBinary.cpp']
     if missing:sys.exit(f'missing {missing}')
     return [R/n for n in names]
-RUST_TARGET='x86_64-apple-darwin'
-def rust_missing():
-    """Why the Rust part (ForbiddenCoreRust) can't be built here, or None when it can."""
-    if not shutil.which('cargo') or not shutil.which('rustc'):return 'cargo/rustc not found (install Rust: https://rustup.rs)'
-    r=subprocess.run(['rustc','--print','target-libdir','--target',RUST_TARGET],capture_output=True,text=True)
-    if r.returncode or not (Path(r.stdout.strip())).is_dir():return f'Rust target {RUST_TARGET} is not installed (rustup target add {RUST_TARGET})'
-    return None
 def main():
     a=argparse.ArgumentParser();a.add_argument('--out',type=Path,default=R/'build');a.add_argument('-j',type=int,default=8)
     g=a.add_mutually_exclusive_group()
@@ -48,7 +42,7 @@ def main():
     out=a.out;obj=out/'obj';obj.mkdir(parents=True,exist_ok=True)
     # ForbiddenCoreRust: the Rust form of code that decodes bytes from other devices (include/ItlCore.h). One object, built
     # for the kext; its undefined symbols are checked against the kernel's memory functions by build-object.sh.
-    # Rust is the default: the C++ originals are only built with --no-rust, or when this machine has no Rust toolchain and
+    # Rust is the default: the C++ originals are only built with --no-rust, or when rust_toolchain.py finds no usable Rust and
     # --rust was not given (a warning says so). A Rust build that fails is never replaced by the C++: that is an error.
     if not a.no_rust:
         why=rust_missing()
@@ -57,7 +51,7 @@ def main():
     rust=None
     if not a.no_rust:
         rust=obj/'itl_core.o'
-        subprocess.run([str(R/'ForbiddenCoreRust/build-object.sh')],check=True,env={**os.environ,'TARGET':'x86_64-apple-darwin','OUT':str(rust)})
+        subprocess.run([str(R/'ForbiddenCoreRust/build-object.sh')],check=True,env={**os.environ,'TARGET':RUST_TARGET,'OUT':str(rust)})
     fw=R/'include/FwBinary.cpp'
     if not fw.exists():subprocess.run([sys.executable,R/'scripts/zlib_compress_fw.py',fw,str(R/'itlwm/firmware')+'/'],check=True)
     sdk=R/'MacKernelSDK'

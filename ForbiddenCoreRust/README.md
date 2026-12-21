@@ -7,11 +7,12 @@ one object (`build-object.sh`, target `x86_64-apple-darwin`), links it into the 
 
 | Build | Result |
 | --- | --- |
-| `python3 tools/build.py` | Rust. If this machine has no Rust toolchain (or no `x86_64-apple-darwin` target) it says so and builds the C++ originals instead. A Rust build that fails is an error, never replaced by the C++. |
+| `python3 tools/build.py` | Rust. If this machine has no usable Rust it says so and builds the C++ originals instead. A Rust build that fails is an error, never replaced by the C++. |
 | `python3 tools/build.py --rust` | Rust, or an error if the toolchain is missing. |
 | `python3 tools/build.py --no-rust` | The C++ originals, which stay in the headers and sources under `#else` of `ITL_RUST`. |
 
-Needs `cargo` and `rustup target add x86_64-apple-darwin`. The build prints `core: ForbiddenCoreRust (Rust)` or
+Needs `cargo` and the `x86_64-apple-darwin` target. `tools/rust_toolchain.py` looks on `PATH`, then in `~/.cargo/bin`
+(`$CARGO_HOME/bin`), and runs `rustup target add x86_64-apple-darwin` if only the target is missing. The build prints `core: ForbiddenCoreRust (Rust)` or
 `core: C++ originals (no Rust)`.
 
 | Rust | Replaces |
