@@ -3,17 +3,38 @@
 
 One build per macOS version, because the bluetoothd patterns are per build:
 --target tahoe (macOS 26.7.1, default), --target sequoia (macOS 15.8.3), --target sonoma (macOS 14.8.9) or --target ventura (macOS 13.7.8)."""
-import argparse,hashlib,os,plistlib,re,subprocess
+import argparse,hashlib,os,plistlib,re,shutil,subprocess,sys
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 NAME='BTLEAdvFixup';VERSION='0.9.13';IDENT='com.retropineaple.'+NAME
 def run(c): subprocess.run([str(x) for x in c],check=True)
+RUST_TARGET='x86_64-apple-darwin'
+def rust_missing():
+    """Why ForbiddenCoreRust can't be built here, or None when it can (the same check as tools/build.py)."""
+    if not shutil.which('cargo') or not shutil.which('rustc'):return 'cargo/rustc not found (install Rust: https://rustup.rs)'
+    r=subprocess.run(['rustc','--print','target-libdir','--target',RUST_TARGET],capture_output=True,text=True)
+    if r.returncode or not Path(r.stdout.strip()).is_dir():return f'Rust target {RUST_TARGET} is not installed (rustup target add {RUST_TARGET})'
+    return None
 def main():
     p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True)
     p.add_argument('--tree',type=Path,required=True,help='A folder holding MacKernelSDK and a DEBUG Lilu.kext (its Contents/Resources carries the Lilu SDK headers)')
-    p.add_argument('--target',choices=('tahoe','sequoia','sonoma','ventura'),default='tahoe');a=p.parse_args()
+    p.add_argument('--target',choices=('tahoe','sequoia','sonoma','ventura'),default='tahoe')
+    g=p.add_mutually_exclusive_group()
+    g.add_argument('--no-rust',action='store_true',help='build the C++ originals of the code that is in ForbiddenCoreRust')
+    g.add_argument('--rust',action='store_true',help='fail if ForbiddenCoreRust can not be built, instead of falling back to the C++ originals')
+    a=p.parse_args()
+    # ForbiddenCoreRust (include/ItlCore.h) holds the Rust form of the HCI readers and the Boot KC symbol lookup, as in
+    # tools/build.py: the default when this machine can build it, the C++ originals with --no-rust.
+    if not a.no_rust:
+        why=rust_missing()
+        if why and a.rust:sys.exit('--rust: '+why)
+        if why:print('warning: building the C++ originals, not ForbiddenCoreRust: '+why,file=sys.stderr);a.no_rust=True
+    a.out.mkdir(parents=True,exist_ok=True);rust=None
+    if not a.no_rust:
+        rust=a.out/'itl_core.o'
+        subprocess.run([str(ROOT/'ForbiddenCoreRust/build-object.sh')],check=True,env={**os.environ,'TARGET':RUST_TARGET,'OUT':str(rust)})
     sdk=a.tree/'MacKernelSDK';lilu=a.tree/'Lilu.kext/Contents/Resources'
-    base=FLAGS(sdk,lilu)+{'tahoe':[],'sequoia':['-DBTLEADV_SEQUOIA'],'sonoma':['-DBTLEADV_SONOMA'],'ventura':['-DBTLEADV_VENTURA']}[a.target]
+    base=FLAGS(sdk,lilu)+{'tahoe':[],'sequoia':['-DBTLEADV_SEQUOIA'],'sonoma':['-DBTLEADV_SONOMA'],'ventura':['-DBTLEADV_VENTURA']}[a.target]+([] if a.no_rust else ['-DITL_RUST','-I'+str(ROOT/'include')])
     bundle=a.out/(NAME+'.kext')/'Contents';(bundle/'MacOS').mkdir(parents=True,exist_ok=True);objs=[]
     for s in (ROOT/'BTLEAdvFixup/kern_start.cpp',lilu/'Library/plugin_start.cpp'):
         o=a.out/(s.stem+'.o');run(base+['-DPRODUCT_NAME='+NAME,'-DMODULE_VERSION='+VERSION,'-c',s,'-o',o]);objs.append(o)
@@ -21,7 +42,7 @@ def main():
     # The same source gives the same kext anywhere: ld's UUID otherwise mixes in the objects' times
     # (ZERO_AR_DATE) and their folder (-oso_prefix).
     subprocess.run([str(x) for x in ['xcrun','ld','-arch','x86_64','-kext','-undefined','dynamic_lookup','-no_fixup_chains','-macos_version_min','10.6',
-                    '-oso_prefix',str(a.out.resolve())+'/','-o',exe,*objs,sdk/'Library/x86_64/libkmod.a']],
+                    '-oso_prefix',str(a.out.resolve())+'/','-o',exe,*objs,*([rust] if rust else []),sdk/'Library/x86_64/libkmod.a']],
                    check=True,env=dict(os.environ,ZERO_AR_DATE='1'))
     run(['xcrun','strip','-S',exe])
     libs={x:'10.0.0' for x in ['com.apple.kpi.bsd','com.apple.kpi.dsep','com.apple.kpi.iokit','com.apple.kpi.libkern','com.apple.kpi.mach','com.apple.kpi.unsupported']}
@@ -33,6 +54,7 @@ def main():
     undefined=subprocess.check_output(['xcrun','nm','-u',str(exe)],text=True)
     assert 'kern_start' not in undefined and 'kern_stop' not in undefined,'unresolved local lifecycle symbol'
     assert NAME+'_kern_start' in syms
+    print('core:','ForbiddenCoreRust (Rust)' if rust else 'C++ originals (no Rust)')
     print('built',a.target,exe,hashlib.sha256(exe.read_bytes()).hexdigest())
 def FLAGS(sdk,lilu):
     # The usual kernel C++ ABI choices for a Lilu plugin.

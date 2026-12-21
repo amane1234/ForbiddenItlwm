@@ -22,6 +22,9 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h> // translateIrkCommand() and irkCompletionStatus() are in ForbiddenCoreRust; the C++ stays under #else
+#endif
 
 namespace BTLEAdv {
 
@@ -43,6 +46,15 @@ struct IrkTranslation {
     size_t privacyLength;           // 11 for kIrkAdd, 0 otherwise
 };
 
+#if defined(ITL_RUST)
+static_assert(sizeof(IrkTranslation) == sizeof(itl_btle_irk_translation) &&
+              offsetof(IrkTranslation, kind) == offsetof(itl_btle_irk_translation, kind) &&
+              offsetof(IrkTranslation, command) == offsetof(itl_btle_irk_translation, command) &&
+              offsetof(IrkTranslation, length) == offsetof(itl_btle_irk_translation, length) &&
+              offsetof(IrkTranslation, privacyCommand) == offsetof(itl_btle_irk_translation, privacy_command) &&
+              offsetof(IrkTranslation, privacyLength) == offsetof(itl_btle_irk_translation, privacy_length),
+              "IrkTranslation layout (itl_core ABI)");
+#endif
 inline uint16_t hciOpcode(const uint8_t *cmd, size_t len) { return len >= 2 ? uint16_t(cmd[0] | cmd[1] << 8) : 0; }
 inline bool isZeroIrk(const uint8_t *irk) {
     uint8_t acc = 0;
@@ -55,6 +67,11 @@ inline bool isZeroIrk(const uint8_t *irk) {
 // a 0xFCE9 with another sub-op or a short payload, which is kIrkUnknown: it must not reach the Intel controller
 // either (0xFCxx is Intel's own vendor range), and bluetoothd gets an "unsupported" completion for it.
 inline IrkTranslation translateIrkCommand(const uint8_t *cmd, size_t len) {
+#if defined(ITL_RUST)
+    IrkTranslation t {};
+    itl_btle_translate_irk_command(cmd, len, reinterpret_cast<itl_btle_irk_translation *>(&t));
+    return t;
+#else
     IrkTranslation t {};
     if (!cmd || len < 3 || hciOpcode(cmd, len) != kOpVendorLeMeta)
         return t;
@@ -117,6 +134,7 @@ inline IrkTranslation translateIrkCommand(const uint8_t *cmd, size_t len) {
     default:
         return t;
     }
+#endif
 }
 
 // The command sent in the vendor command's place when nothing real goes out (kIrkSkip, kIrkUnknown, or failed send),
@@ -146,9 +164,13 @@ inline size_t rewriteIrkMarker(uint8_t *event, size_t length, uint8_t status, bo
 
 // The status of a Command Complete for one of the standard commands this sends, or -1.
 inline int irkCompletionStatus(const uint8_t *event, size_t length, uint16_t opcode) {
+#if defined(ITL_RUST)
+    return itl_btle_irk_completion_status(event, length, opcode);
+#else
     if (!event || length < 6 || event[0] != kEvtCommandComplete || event[1] < 4)
         return -1;
     return uint16_t(event[3] | event[4] << 8) == opcode ? event[5] : -1;
+#endif
 }
 
 // The answers bluetoothd is owed, oldest first: one per 0xFCE9 request, each given back by its marker's Command

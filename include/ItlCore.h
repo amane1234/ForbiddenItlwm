@@ -163,6 +163,54 @@ struct itl_ie_scan {
 };
 void itl_ie_collect(const uint8_t *data, size_t len, bool beacon, uint8_t chan, struct itl_ie_scan *out);
 
+// ADDBA and DELBA frames received from a peer (AWDLBlockAck.hpp). `own` is the 6-byte address the frame must be sent
+// to. The outputs are written only when the function returns true. struct itl_ba_addba_request is AddbaRequest, struct
+// itl_ba_addba_answer is AddbaAnswer.
+struct itl_ba_addba_request {
+    uint8_t peer[6], bssid[6];
+    uint8_t token, tid;
+    bool immediate;
+    bool amsdu;
+    uint16_t window, ssn;
+};
+struct itl_ba_addba_answer {
+    uint8_t token, tid;
+    uint16_t status, window;
+    bool immediate;
+    bool amsdu;
+};
+bool itl_ba_parse_addba_request(const uint8_t *f, size_t length, const uint8_t *own, struct itl_ba_addba_request *out);
+bool itl_ba_parse_addba_answer(const uint8_t *f, size_t length, const uint8_t *own, struct itl_ba_addba_answer *out);
+bool itl_ba_parse_delba(const uint8_t *f, size_t length, const uint8_t *own, bool *peer_was_sender, uint8_t *tid);
+bool itl_ba_is_addba_frame(const uint8_t *f, size_t length);
+bool itl_ba_is_delba_frame(const uint8_t *f, size_t length);
+
+// readServiceUpdateIndicator() (AWDLServiceMerge.hpp); `sui` is written only when it returns true
+bool itl_awdl_read_service_update_indicator(const uint8_t *f, size_t length, uint16_t *sui);
+
+// BTLEAdvFixup: the readers of HCI traffic and of the Boot kernel collection (BTLEAdvIrk.hpp, BTLEAdvSwIrk.hpp,
+// BTLEAdvKcSymbol.hpp). struct itl_btle_irk_translation is BTLEAdv::IrkTranslation; kind 0 none, 1 add, 2 remove,
+// 3 clear, 4 unknown, 5 skip. The struct is always written (all zero for a command that isn't ours).
+struct itl_btle_irk_translation {
+    uint8_t kind;
+    uint8_t command[3 + 39];
+    size_t length;
+    uint8_t privacy_command[3 + 8];
+    size_t privacy_length;
+};
+void itl_btle_translate_irk_command(const uint8_t *cmd, size_t len, struct itl_btle_irk_translation *out);
+int32_t itl_btle_irk_completion_status(const uint8_t *event, size_t length, uint16_t opcode);
+// `rpas` has room for max_rpas 6-byte addresses; returns how many were written
+size_t itl_btle_extract_adv_rpas(const uint8_t *event, size_t size, uint8_t *rpas, size_t max_rpas);
+// BTLEAdv::KcReader; returns len readable bytes at addr, or NULL
+typedef const uint8_t *(*itl_btle_kc_reader)(void *ctx, uint64_t addr, uint64_t len);
+// BTLEAdv::kcFindSymbol(): 1 found, 2 no header, 3 no entry, 4 bad entry, 5 no symtab, 6 bad symtab, 7 no symbol,
+// 8 bad symbol. *value is 0 unless found.
+uint32_t itl_btle_kc_find_symbol(void *ctx, itl_btle_kc_reader read, uint64_t kc_header, const char *entry_id,
+                                 const char *symbol, uint64_t *value);
+bool itl_btle_route_by_address_would_panic(const uint8_t *code);
+bool itl_btle_multi_route_would_panic(const uint8_t *code);
+
 #ifdef __cplusplus
 }
 #endif

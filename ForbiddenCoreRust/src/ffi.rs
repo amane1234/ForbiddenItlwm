@@ -27,3 +27,20 @@ pub(crate) unsafe fn bytes_mut<'a>(p: *mut u8, len: usize) -> &'a mut [u8] {
         unsafe { core::slice::from_raw_parts_mut(p, len) }
     }
 }
+
+/// the bytes of the NUL-terminated string at `p`, without the NUL; empty for a null pointer
+///
+/// # Safety
+/// Unless `p` is null, `p` points to a NUL-terminated string that nothing writes while the slice is used.
+pub(crate) unsafe fn cstr<'a>(p: *const u8) -> &'a [u8] {
+    if p.is_null() {
+        return &[];
+    }
+    let mut n = 0;
+    // SAFETY: the caller's contract above: the string ends at its NUL, so every byte read is inside it
+    while unsafe { *p.add(n) } != 0 {
+        n += 1;
+    }
+    // SAFETY: the same `n` bytes were just read
+    unsafe { core::slice::from_raw_parts(p, n) }
+}

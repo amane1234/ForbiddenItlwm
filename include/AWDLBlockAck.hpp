@@ -3,6 +3,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h> // the frame readers are in ForbiddenCoreRust; the C++ stays under #else
+#endif
 
 namespace ItlAWDL {
 
@@ -16,6 +19,18 @@ struct AddbaRequest {
     bool amsdu;   // the peer may send A-MSDUs inside this session's A-MPDUs (parameter bit 0)
     uint16_t window, ssn;
 };
+
+#if defined(ITL_RUST)
+static_assert(sizeof(AddbaRequest) == sizeof(itl_ba_addba_request) && offsetof(AddbaRequest, peer) == offsetof(itl_ba_addba_request, peer) &&
+              offsetof(AddbaRequest, bssid) == offsetof(itl_ba_addba_request, bssid) &&
+              offsetof(AddbaRequest, token) == offsetof(itl_ba_addba_request, token) &&
+              offsetof(AddbaRequest, tid) == offsetof(itl_ba_addba_request, tid) &&
+              offsetof(AddbaRequest, immediate) == offsetof(itl_ba_addba_request, immediate) &&
+              offsetof(AddbaRequest, amsdu) == offsetof(itl_ba_addba_request, amsdu) &&
+              offsetof(AddbaRequest, window) == offsetof(itl_ba_addba_request, window) &&
+              offsetof(AddbaRequest, ssn) == offsetof(itl_ba_addba_request, ssn) && sizeof(bool) == 1,
+              "AddbaRequest layout (itl_core ABI)");
+#endif
 
 // The listener has one peer station. Coalesce repeats per TID while retaining
 // requests for other TIDs, including those waiting for a DELBA to finish.
@@ -60,6 +75,9 @@ private:
 
 // A management action frame to `own`: category 3 (Block Ack), action 0 (ADDBA request).
 inline bool parseAddbaRequest(const uint8_t *f, size_t length, const uint8_t *own, AddbaRequest *out) {
+#if defined(ITL_RUST)
+    return itl_ba_parse_addba_request(f, length, own, reinterpret_cast<itl_ba_addba_request *>(out));
+#else
     if (!f || !own || !out || length < 33 || f[0] != 0xd0 || memcmp(f + 4, own, 6) || f[24] != 3 || f[25] != 0)
         return false;
     const uint16_t params = uint16_t(f[27] | f[28] << 8);
@@ -77,11 +95,16 @@ inline bool parseAddbaRequest(const uint8_t *f, size_t length, const uint8_t *ow
     out->window = !asked || asked > kBaWindowMax ? kBaWindowMax : asked;
     out->ssn = sequenceControl >> 4;
     return true;
+#endif
 }
 
 // Exactly the frames written here, an answer or a request, for the send path's check on monitor frames.
 inline bool isAddbaFrame(const uint8_t *f, size_t length) {
+#if defined(ITL_RUST)
+    return itl_ba_is_addba_frame(f, length);
+#else
     return f && length == kAddbaResponseLength && f[0] == 0xd0 && f[24] == 3 && (f[25] == 0 || f[25] == 1);
+#endif
 }
 // Asks `peer` for a session to send to it: immediate, no A-MSDU, no timeout. The same length as an answer.
 // `offerAmsdu` (-itlawdlamsdutx): parameter bit 0, we may send A-MSDUs inside this session's A-MPDUs; the peer's answer
@@ -117,8 +140,19 @@ struct AddbaAnswer {
     bool immediate; // Block Ack policy bit: immediate (the only kind supported) when set.
     bool amsdu;     // parameter bit 0: the peer accepts A-MSDUs inside A-MPDUs from us (only meaningful if we offered)
 };
+#if defined(ITL_RUST)
+static_assert(sizeof(AddbaAnswer) == sizeof(itl_ba_addba_answer) && offsetof(AddbaAnswer, token) == offsetof(itl_ba_addba_answer, token) &&
+              offsetof(AddbaAnswer, tid) == offsetof(itl_ba_addba_answer, tid) &&
+              offsetof(AddbaAnswer, status) == offsetof(itl_ba_addba_answer, status) &&
+              offsetof(AddbaAnswer, window) == offsetof(itl_ba_addba_answer, window) &&
+              offsetof(AddbaAnswer, immediate) == offsetof(itl_ba_addba_answer, immediate) &&
+              offsetof(AddbaAnswer, amsdu) == offsetof(itl_ba_addba_answer, amsdu), "AddbaAnswer layout (itl_core ABI)");
+#endif
 // The peer's answer to our request: category 3, action 1, to `own`.
 inline bool parseAddbaAnswer(const uint8_t *f, size_t length, const uint8_t *own, AddbaAnswer *out) {
+#if defined(ITL_RUST)
+    return itl_ba_parse_addba_answer(f, length, own, reinterpret_cast<itl_ba_addba_answer *>(out));
+#else
     if (!f || !own || !out || length < 33 || f[0] != 0xd0 || memcmp(f + 4, own, 6) || f[24] != 3 || f[25] != 1)
         return false;
     out->token = f[26];
@@ -129,10 +163,14 @@ inline bool parseAddbaAnswer(const uint8_t *f, size_t length, const uint8_t *own
     out->immediate = params & 2U;
     out->amsdu = params & 1U;
     return true;
+#endif
 }
 // A peer ending a session: category 3, action 2. `peerWasSender` says which direction: true is its
 // session for sending to us, false is ours for sending to it.
 inline bool parseDelba(const uint8_t *f, size_t length, const uint8_t *own, bool *peerWasSender, uint8_t *tid) {
+#if defined(ITL_RUST)
+    return itl_ba_parse_delba(f, length, own, peerWasSender, tid);
+#else
     if (!f || !own || !peerWasSender || !tid || length < 28 || f[0] != 0xd0 || memcmp(f + 4, own, 6) ||
         f[24] != 3 || f[25] != 2)
         return false;
@@ -140,6 +178,7 @@ inline bool parseDelba(const uint8_t *f, size_t length, const uint8_t *own, bool
     *peerWasSender = params & (1U << 11);
     *tid = uint8_t(params >> 12);
     return true;
+#endif
 }
 // Turns a plain data frame into a QoS one for this TID. Returns the new length, or 0 if it doesn't fit.
 inline size_t buildQosData(const uint8_t *in, size_t length, uint8_t tid, uint16_t sequence, uint8_t *out, size_t capacity) {
@@ -193,7 +232,11 @@ inline int reclaimStatusSlot(int tail, int freed, int n, uint8_t headerIndex) {
     return -1;
 }
 inline bool isDelbaFrame(const uint8_t *f, size_t length) {
+#if defined(ITL_RUST)
+    return itl_ba_is_delba_frame(f, length);
+#else
     return f && length == kDelbaLength && f[0] == 0xd0 && f[24] == 3 && f[25] == 2;
+#endif
 }
 
 // Accepts with no timeout, or refuses with `status` (37: request declined, for example when the firmware has no room

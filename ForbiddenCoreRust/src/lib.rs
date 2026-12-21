@@ -9,6 +9,9 @@
 //!   - rsn.rs: the RSN/WPA element (ieee80211_parse_rsn_body() in ieee80211_input.c)
 //!   - ie.rs: the information element collectors of ieee80211_recv_probe_resp() and ieee80211_recv_assoc_resp()
 //!   - keydata.rs: the key data of EAPOL-Key frames (the element walks of ieee80211_pae_input.c)
+//!   - ba.rs: ADDBA request/answer and DELBA frames (AWDLBlockAck.hpp)
+//!   - btle.rs, kcsym.rs: BTLEAdvFixup's HCI readers (BTLEAdvIrk.hpp, BTLEAdvSwIrk.hpp) and the Boot KC symbol lookup
+//!     (BTLEAdvKcSymbol.hpp)
 //!
 //! `no_std`, no allocation, no globals; the object needs nothing from the kernel except memcpy/memset.
 //! `panic=abort` with a trapping panic handler. tests/awdl_parser_diff.cpp compares it with the C++ it replaced.
@@ -21,9 +24,12 @@ pub mod amsdu;
 pub mod awdl;
 pub mod awdl_build;
 pub mod awdl_tlv;
+pub mod ba;
+pub mod btle;
 mod ffi;
 pub mod fw;
 pub mod ie;
+pub mod kcsym;
 pub mod keydata;
 pub mod rsn;
 

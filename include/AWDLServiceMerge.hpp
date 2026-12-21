@@ -8,6 +8,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h> // readServiceUpdateIndicator() is in ForbiddenCoreRust; the C++ stays under #else
+#endif
 
 namespace ItlAWDL {
 
@@ -18,6 +21,9 @@ constexpr size_t kServiceMergeFrameMax = 1500;
 // The SUI: bytes 3 and 4 of TLV 6's value, little-endian (IO80211Family reads offset 6 from the
 // start of the TLV, header included).
 inline bool readServiceUpdateIndicator(const uint8_t *f, size_t length, uint16_t *sui) {
+#if defined(ITL_RUST)
+    return itl_awdl_read_service_update_indicator(f, length, sui);
+#else
     if (!f || !sui || length < kActionTlvStart) return false;
     size_t offset = kActionTlvStart;
     while (length - offset >= 3) {
@@ -30,6 +36,7 @@ inline bool readServiceUpdateIndicator(const uint8_t *f, size_t length, uint16_t
         offset += 3 + n;
     }
     return false;
+#endif
 }
 
 // Whole TLV 2 entries, header included, exactly as the peer sent them.

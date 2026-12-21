@@ -290,3 +290,38 @@ mod tests {
         assert_ne!(d, 0);
     }
 }
+
+/// readServiceUpdateIndicator() (AWDLServiceMerge.hpp): bytes 3 and 4 of TLV 6's value, little-endian. False when a
+/// TLV before it doesn't fit, or there is none; `sui` is written only on success.
+#[no_mangle]
+pub unsafe extern "C" fn itl_awdl_read_service_update_indicator(f: *const u8, length: usize, sui: *mut u16) -> bool {
+    if f.is_null() || sui.is_null() || length < FIRST_TLV {
+        return false;
+    }
+    // SAFETY: the caller passes `length` readable bytes at `f` and a writable u16 at `sui`
+    let f = unsafe { bytes(f, length) };
+    match service_update_indicator(f) {
+        Some(v) => {
+            // SAFETY: as above
+            unsafe { sui.write(v) };
+            true
+        }
+        None => false,
+    }
+}
+
+fn service_update_indicator(f: &[u8]) -> Option<u16> {
+    let length = f.len();
+    let mut offset = FIRST_TLV;
+    while length - offset >= 3 {
+        let n = tlv16(f, offset + 1);
+        if n > length - offset - 3 {
+            return None;
+        }
+        if f[offset] == 6 && n >= 5 {
+            return Some(u16::from(f[offset + 6]) | (u16::from(f[offset + 7]) << 8));
+        }
+        offset += 3 + n;
+    }
+    None
+}

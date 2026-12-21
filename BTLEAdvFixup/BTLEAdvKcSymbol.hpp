@@ -12,6 +12,9 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h> // kcFindSymbol() and the two route checks are in ForbiddenCoreRust; the C++ stays under #else
+#endif
 namespace BTLEAdv {
 // `len` readable bytes at `addr`, or nullptr. The kext reads the running KC; host tests map a KC file.
 typedef const uint8_t *(*KcReader)(void *ctx, uint64_t addr, uint64_t len);
@@ -93,6 +96,10 @@ inline bool inSegment(const Commands &c, uint64_t start, uint64_t len, bool code
 // past the KC header is read before it's known to lie inside one of the KC's segments.
 inline uint32_t kcFindSymbol(void *ctx, KcReader read, uint64_t kcHeader, const char *entryId, const char *symbol,
                              uint64_t &value) {
+#if defined(ITL_RUST)
+    value = 0;
+    return itl_btle_kc_find_symbol(ctx, read, kcHeader, entryId, symbol, &value);
+#else
     using namespace kcdetail;
     value = 0;
     Commands kc;
@@ -171,6 +178,7 @@ inline uint32_t kcFindSymbol(void *ctx, KcReader read, uint64_t kcHeader, const 
         return KcFound;
     }
     return KcNoSymbol;
+#endif
 }
 
 // Whether routing by address with routeFunctionLong would make Lilu panic, given the function's first 6 bytes.
@@ -181,11 +189,15 @@ inline uint32_t kcFindSymbol(void *ctx, KcReader read, uint64_t kcHeader, const 
 // also comes through routeMultipleLong ("trying to use long jump on top of slotted jump"). That needs a lookup by
 // name, which isn't safe without keepsyms=1, so the hook is skipped instead.
 inline bool routeByAddressWouldPanic(const uint8_t *code) {
+#if defined(ITL_RUST)
+    return itl_btle_route_by_address_would_panic(code);
+#else
     if (code[0] == 0xe9)
         return true;
     if (code[0] == 0xff && code[1] == 0x25)
         return (uint32_t(code[2]) | uint32_t(code[3]) << 8 | uint32_t(code[4]) << 16 | uint32_t(code[5]) << 24) != 0;
     return false;
+#endif
 }
 
 // Whether routeMultiple (by name, with the kext's info) would make Lilu panic on top of another plugin's route,
@@ -193,6 +205,10 @@ inline bool routeByAddressWouldPanic(const uint8_t *code) {
 // (E9 rel32): "previous plugin had short jump type on a multiroute function". IntelBTPatcher leaves short jumps on
 // the IOUSBHost functions BTLEAdvFixup also routes (#131).
 inline bool multiRouteWouldPanic(const uint8_t *code) {
+#if defined(ITL_RUST)
+    return itl_btle_multi_route_would_panic(code);
+#else
     return code[0] == 0xe9;
+#endif
 }
 }  // namespace BTLEAdv

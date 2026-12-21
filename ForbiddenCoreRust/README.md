@@ -3,6 +3,7 @@
 Code of ForbiddenItlwm that decodes bytes received from other devices, in `no_std` Rust with a C ABI
 ([include/ItlCore.h](../include/ItlCore.h)). On this branch `tools/build.py` uses it by default: it builds the crate into
 one object (`build-object.sh`, target `x86_64-apple-darwin`), links it into the kext and compiles with `-DITL_RUST`.
+`tools/build_btleadv.py` does the same for BTLEAdvFixup (same flags: `--rust`, `--no-rust`), which uses the `btle.rs` and `kcsym.rs` parts.
 
 | Build | Result |
 | --- | --- |
@@ -17,7 +18,10 @@ Needs `cargo` and `rustup target add x86_64-apple-darwin`. The build prints `cor
 | --- | --- |
 | `awdl.rs` | `parseAction()`, `trimZeroPadding()` in `include/AWDLFrameParser.hpp` |
 | `awdl_build.rs` | `AWDLFrameBuilder.hpp`, `AWDLSyncPrefix.hpp`, `AWDLDataPayload.hpp`, `AWDLDataFrame.hpp` |
-| `awdl_tlv.rs` | the TLV readers of `AWDLObservation.hpp`, `AWDLPeerSchedule.hpp`, `AWDLPeerProbe.hpp` |
+| `awdl_tlv.rs` | the TLV readers of `AWDLObservation.hpp`, `AWDLPeerSchedule.hpp`, `AWDLPeerProbe.hpp`, and `readServiceUpdateIndicator()` of `AWDLServiceMerge.hpp` |
+| `ba.rs` | the ADDBA request/answer and DELBA readers and the two frame checks of `include/AWDLBlockAck.hpp` |
+| `btle.rs` | BTLEAdvFixup's `translateIrkCommand()`, `irkCompletionStatus()` (`BTLEAdvIrk.hpp`) and `extractAdvRpas()` (`BTLEAdvSwIrk.hpp`) |
+| `kcsym.rs` | BTLEAdvFixup's `kcFindSymbol()` and the two route checks of `BTLEAdvKcSymbol.hpp` (Mach-O load commands read from the Boot kernel collection, through a reader callback) |
 | `amsdu.rs` | the A-MSDU helpers of `include/AWDLAmsdu.hpp` |
 | `rsn.rs` | `ieee80211_parse_rsn_body()` in `ieee80211_input.c` |
 | `keydata.rs` | the EAPOL-Key key data loops of `ieee80211_pae_input.c` |
@@ -25,7 +29,7 @@ Needs `cargo` and `rustup target add x86_64-apple-darwin`. The build prints `cor
 | `fw.rs` | the header check and TLV walk of `iwx_read_firmware()` in `ItlIwx.cpp` |
 
 Each has a differential test in `tests/` (`awdl_parser_diff`, `awdl_build_diff`, `awdl_tlv_diff`, `amsdu_diff`,
-`net80211_parse_diff`, `fw_walk_diff`), run by `tools/test_awdl.py`: the Rust against the C++/C it replaced, on generated and
+`net80211_parse_diff`, `fw_walk_diff`, `ba_diff`, `btle_diff`), run by `tools/test_awdl.py`: the Rust against the C++/C it replaced, on generated and
 damaged input under ASan/UBSan. `cargo test --lib` runs the unit tests.
 
 **Where the unsafe code is.** The crate denies `unsafe_op_in_unsafe_fn`. Each `itl_*` entry point checks its pointers,

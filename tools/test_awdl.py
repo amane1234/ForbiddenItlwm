@@ -74,6 +74,21 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-rust-") as directory:
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
                     str(root / "tests" / "amsdu_diff.cpp"), str(rust / "target/obj/itl_core.o"), "-o", str(output)], check=True)
     subprocess.run([str(output)], check=True)
+    # The Rust Block Ack frame readers, service update indicator reader and BTLEAdvFixup readers (IRK commands, report
+    # RPAs, Boot KC symbol lookup) against the C++ they replaced.
+    for name, extra in (("ba_diff", []), ("btle_diff", ["-DITERATIONS=10000"])):
+        output = Path(directory) / name
+        subprocess.run(["xcrun", "clang++", "-std=c++14", *extra, "-I" + str(root / "include"), "-I" + str(root / "BTLEAdvFixup"),
+                        "-I" + str(root / "tests"), "-fsanitize=address,undefined", str(root / "tests" / (name + ".cpp")),
+                        str(rust / "target/obj/itl_core.o"), "-o", str(output)], check=True)
+        subprocess.run([str(output)], check=True)
+    # The tests of those headers again with the Rust in them (-DITL_RUST), as the kext is built.
+    for name in ("awdl_observation", "awdl_amsdu", "btleadv_irk", "btleadv_kcsymbol", "btleadv_swirk"):
+        output = Path(directory) / (name + "_rust")
+        subprocess.run(["xcrun", "clang++", "-std=c++14", "-DITL_RUST", "-I" + str(root / "include"), "-I" + str(root / "BTLEAdvFixup"),
+                        "-fsanitize=address,undefined", str(root / "tests" / (name + ".cpp")), str(rust / "target/obj/itl_core.o"),
+                        "-o", str(output)], check=True)
+        subprocess.run([str(output)], check=True)
 # check-my-mac.pl: its BTLEAdvFixup pattern table must match BTLEAdvPatches.hpp, and it must parse with the system perl.
 subprocess.run(["python3", str(root / "tools/gen_check_my_mac.py"), "--check"], check=True)
 subprocess.run(["/usr/bin/perl", "-c", str(root / "tools/check-my-mac.pl")], check=True, capture_output=True)
