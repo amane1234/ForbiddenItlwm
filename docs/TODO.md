@@ -12,6 +12,7 @@ Each of these is on by default now, was never run on a card, and can be turned o
 | --- | --- | --- | --- |
 | Firmware power management (radio sleeps 100 ms after the last packet, wakes every DTIM) | `-itlwmnopsm` | First ping after idle, throughput after idle, Wi-Fi after sleep and wake | "power management on/off" |
 | PCIe L1 left as macOS configured it | `-itlwmnoaspm` | Wi-Fi after hours idle, the card still listed after wake | |
+| Platform NVM file (PNVM) loaded on AX210, AX211 and AX411 | `-itlwmnopnvm` | Wi-Fi starts, rate and range compared with before | "loaded PNVM version…", "PNVM complete notification received with status…" |
 | Beacon filter with the power management | `-itlwmnobf` | The signal reading moves, ERP/HT protection changes arrive, the Mac follows a router that changes channel | |
 | Wi-Fi 6 (HE) | `itlwm_he=0` | Joining and rate on a Wi-Fi 6 router (the project's own router is Wi-Fi 5), 160 MHz, AirDrop | "HE TLC: mode=…" |
 | TWT requester (with Wi-Fi 6) | `-itlwmnotwt` | Association still works on every router tried (it sends a new Extended Capabilities element), power use | "TWT requester enabled with this access point" |

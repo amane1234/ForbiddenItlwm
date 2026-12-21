@@ -7203,7 +7203,17 @@ iwn_read_firmware(struct iwn_softc *sc)
     }
     fw->size = fwData->getLength() * 4;
     fw->data = (u_char *)malloc(fw->size, 1, 1);
-    uncompressFirmware((u_char *)fw->data, (uint *)&fw->size, (u_char *)fwData->getBytesNoCopy(), fwData->getLength());
+    if (fw->data == NULL) {
+        OSSafeReleaseNULL(fwData);
+        return ENOMEM;
+    }
+    if (!uncompressFirmware((u_char *)fw->data, (uint *)&fw->size, (u_char *)fwData->getBytesNoCopy(), fwData->getLength())) {
+        XYLog("%s could not be uncompressed\n", sc->fwname);
+        OSSafeReleaseNULL(fwData);
+        ::free(fw->data);
+        fw->data = NULL;
+        return EINVAL;
+    }
     XYLog("load firmware %s done\n", sc->fwname);
     OSSafeReleaseNULL(fwData);
     

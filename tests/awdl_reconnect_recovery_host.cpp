@@ -139,6 +139,7 @@ static void pauseFirmware() {
 }
 static int systq, restarts;
 static void task_add(int, int *) { ++restarts; events.push_back("restart"); }
+static void csaReset(void *) {}   // no channel switch pending in these tests
 static void itlFwNoteRestart(unsigned) {}   // crash counter, off in the driver unless -itlfwcrashrec
 // handle, off in the driver unless -itlschedhandle: never added here, so never removed.
 static bool awdlSchedHandleAdded = false, awdlSchedHandleOff = false; static int awdlSchedHandleGen = -1;

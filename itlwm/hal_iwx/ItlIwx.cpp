@@ -122,19 +122,26 @@ extern bool itlAWDLDefaults();
 #include <AWDLFrameParser.hpp>
 #include <AWDLFrameBuilder.hpp>
 #include <ItlTlcRates.hpp>
+#include <ItlStaPower.hpp>
+#include <ItlAmsduTx.hpp>
+#include <ItlPnvm.hpp>
 // Boot flags of the power management (read once when the driver starts, see docs/BOOT-FLAGS.md):
 //   -itlwmnopsm   without it the firmware may put the radio to sleep between packets while connected (power management,
 //                 as Linux's default). With it the firmware keeps the radio awake, as in earlier releases.
 //   -itlwmnoaspm  without it the PCIe link's L1 power state stays as macOS configured it. With it L1 is switched off,
 //                 as in earlier releases.
 static bool itlPsmFlag = true, itlAspmFlag = true;
+//   -itlwmnopnvm  without it AX210 and later get their platform NVM file (iwlwifi-*.pnvm) at start, as Linux does. With
+//                 it they start without one, as in earlier releases, which looked for it under a wrong name.
+static bool itlPnvmFlag = true;
 //   -itlwmnobf    without it the beacon filter and beacon abort are on whenever the power management is: the firmware
 //                 passes the host a beacon only when something changed (RSSI, temperature) or after 50 beacons, and
 //                 does not receive the rest of a beacon it doesn't need. With it every beacon reaches the host.
-//   -itlwmnodtimskip  without it the firmware may sleep through several DTIM beacons (as Linux does, up to 900 TU)
-//                 instead of waking for every one. With it the radio wakes for every DTIM: multicast and broadcast frames
-//                 (Bonjour, ARP, IPv6 neighbour discovery) are only sent after a DTIM beacon and the ones in the skipped
-//                 periods are lost. -itlwmdtimskip is still read and changes nothing.
+//   -itlwmnodtimskip  without it the firmware may sleep through several DTIM beacons (as many as fit in 900 TU)
+//                 instead of waking for every one; Linux only goes that far while the computer itself sleeps. With it
+//                 the radio wakes for every DTIM: multicast and broadcast frames (Bonjour, ARP, IPv6 neighbour
+//                 discovery) are only sent after a DTIM beacon and the ones in the skipped periods are lost.
+//                 -itlwmdtimskip is still read and changes nothing.
 static bool itlBfFlag = true, itlDtimSkipFlag = true;
 //   -itlwmnocsa   without it, when the access point announces that it is moving to another channel (Channel Switch
 //                 Announcement), the PHY context follows it instead of waiting for the missed beacons and a rescan.
@@ -155,6 +162,9 @@ struct iwx_cancel_csa_cmd { uint32_t id; } __packed;
 // The switch the firmware announces was already made by the timer (csaTimeout): its START is not a stray one.
 // csaStartSeen: the firmware's START is what ran the timer.
 static bool csaTimerSwitched, csaStartSeen;
+// The power management was wanted but the access point's DTIM period isn't known yet (no beacon heard): it is asked for
+// again when the first beacon brings it (iwx_updatedtim, iwx_mac_ctxt_task).
+static bool itlPsmWaitsDtim;
 //   -itlwmnotwt   without it, with Wi-Fi 6 (on unless itlwm_he=0), target wake time (Wi-Fi 6 power saving): the association request says the
 //                 Mac can be a TWT requester (HE capabilities and Extended Capabilities bit 77), and when the access
 //                 point says it is a responder, the firmware is told (the MAC context's data policy) and sets the
@@ -2252,6 +2262,7 @@ iwx_ctxt_info_init(struct iwx_softc *sc, const struct iwx_fw_sects *fws)
     err = iwx_init_fw_sec(sc, fws, &ctxt_info->dram);
     if (err) {
         iwx_ctxt_info_free_fw_img(sc);
+        iwx_ctxt_info_free_paging(sc);
         return err;
     }
     
@@ -2301,7 +2312,7 @@ iwx_ctxt_info_gen3_init(struct iwx_softc *sc, const struct iwx_fw_sects *fws)
                                sizeof(struct iwx_prph_scratch), 0);
     if (err) {
         XYLog("%s: could not allocate prph scratch\n", DEVNAME(sc));
-        return false;
+        return ENOMEM;
     }
     
     prph_scratch = (struct iwx_prph_scratch *)sc->prph_scratch_dma.vaddr;
@@ -2324,10 +2335,8 @@ iwx_ctxt_info_gen3_init(struct iwx_softc *sc, const struct iwx_fw_sects *fws)
     
     /* allocate ucode sections in dram and set addresses */
     err = iwx_init_fw_sec(sc, fws, &prph_scratch->dram);
-    if (err) {
-        iwx_ctxt_info_free_fw_img(sc);
-        return err;
-    }
+    if (err)
+        goto fail0;
     
     /* Allocate prph information. */
     err = iwx_dma_contig_alloc(sc->sc_dmat, &sc->prph_info_dma,
@@ -2394,6 +2403,8 @@ iwx_ctxt_info_gen3_init(struct iwx_softc *sc, const struct iwx_fw_sects *fws)
 fail1:
     iwx_dma_contig_free(&sc->iml_dma);
 fail0:
+    iwx_ctxt_info_free_fw_img(sc);
+    iwx_ctxt_info_free_paging(sc);
     iwx_dma_contig_free(&sc->prph_info_dma);
     iwx_dma_contig_free(&sc->prph_scratch_dma);
     return ENOMEM;
@@ -2598,7 +2609,15 @@ iwx_read_firmware(struct iwx_softc *sc)
     }
     fw->fw_rawsize = fwData->getLength() * 4;
     fw->fw_rawdata = malloc(fw->fw_rawsize, 1, 1);
-    uncompressFirmware((u_char *)fw->fw_rawdata, (uint *)&fw->fw_rawsize, (u_char *)fwData->getBytesNoCopy(), fwData->getLength());
+    if (fw->fw_rawdata == NULL) {
+        err = ENOMEM;
+        goto out;
+    }
+    if (!uncompressFirmware((u_char *)fw->fw_rawdata, (uint *)&fw->fw_rawsize, (u_char *)fwData->getBytesNoCopy(), fwData->getLength())) {
+        XYLog("%s could not be uncompressed\n", sc->sc_fwname);
+        err = EINVAL;
+        goto out;
+    }
     XYLog("load firmware %s done\n", sc->sc_fwname);
     
     sc->sc_capaflags = 0;
@@ -3157,6 +3176,10 @@ iwx_pnvm_handle_section(struct iwx_softc *sc, const uint8_t *data, size_t len)
                 break;
             case IWX_UCODE_TLV_SEC_RT: {
                 struct iwx_pnvm_section *section = (struct iwx_pnvm_section *)data;
+                if (tlv_len < sizeof(*section)) {
+                    XYLog("Invalid size for IWL_UCODE_TLV_SEC_RT (%d)\n", tlv_len);
+                    break;
+                }
                 u32 data_len = tlv_len - sizeof(*section);
                 
                 XYLog("Got IWL_UCODE_TLV_SEC_RT len %d\n",
@@ -3224,6 +3247,10 @@ done:
     
     XYLog("loaded PNVM version %08x\n", sha1);
     
+    if (sc->prph_scratch_dma.vaddr == NULL) {
+        err = -EINVAL;
+        goto out;
+    }
     prph_sc_ctrl = &((struct iwx_prph_scratch *)sc->prph_scratch_dma.vaddr)->ctrl_cfg;
     
     iwx_dma_contig_free(&sc->pnvm_dram);
@@ -3253,29 +3280,15 @@ iwx_read_pnvm(struct iwx_softc *sc)
     int err = 0;
     OSData *fwData = NULL;
     struct iwx_fw_info *fw = &sc->sc_fw;
-    char fwname_copy[64];
     char pnvm_name[64];
     struct iwx_ucode_tlv *tlv;
     uint8_t *data;
     size_t len;
-    const char *find;
     
     if (fw->pnvm_rawdata != NULL)
         iwx_pnvm_free(fw);
-    /*
-     * The prefix unfortunately includes a hyphen at the end, so
-     * don't add the dot here...
-     */
-    memcpy(fwname_copy, sc->sc_fwname, sizeof(fwname_copy));
-    find = strrchr(sc->sc_fwname, '-');
-    if (!find)
+    if (!ItlPnvm::fileName(sc->sc_fwname, pnvm_name, sizeof(pnvm_name)))
         goto out;
-    if (find - sc->sc_fwname - 1 <= 0)
-        goto out;
-    fwname_copy[find - sc->sc_fwname - 1] = '\0';
-    
-    snprintf(pnvm_name, sizeof(pnvm_name), "%s.pnvm",
-         fwname_copy);
     
     fwData = getFWDescByName(pnvm_name);
 
@@ -3286,7 +3299,15 @@ iwx_read_pnvm(struct iwx_softc *sc)
     }
     fw->pnvm_rawsize = fwData->getLength() * 20;
     fw->pnvm_rawdata = malloc(fw->pnvm_rawsize, 1, 1);
-    uncompressFirmware((u_char *)fw->pnvm_rawdata, (uint *)&fw->pnvm_rawsize, (u_char *)fwData->getBytesNoCopy(), fwData->getLength());
+    if (fw->pnvm_rawdata == NULL) {
+        err = ENOMEM;
+        goto out;
+    }
+    if (!uncompressFirmware((u_char *)fw->pnvm_rawdata, (uint *)&fw->pnvm_rawsize, (u_char *)fwData->getBytesNoCopy(), fwData->getLength())) {
+        XYLog("%s could not be uncompressed\n", pnvm_name);
+        err = EINVAL;
+        goto out;
+    }
     XYLog("load firmware %s done %zu\n", pnvm_name, fw->pnvm_rawsize);
     
     XYLog("Parsing PNVM file\n");
@@ -3358,11 +3379,10 @@ iwx_load_pnvm(struct iwx_softc *sc)
     if (!sc->sku_id[0] && !sc->sku_id[1] && !sc->sku_id[2])
         return 0;
     
-    if (!iwx_read_pnvm(sc)) {
-        goto out;
-    };
+    /* Without a PNVM the firmware is told to go on all the same. */
+    if (itlPnvmFlag && sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210)
+        (void)iwx_read_pnvm(sc);
     
-out:
     sc->sc_init_complete &= ~IWX_PNVM_COMPLETE;
     /* kick the doorbell */
     if (iwx_nic_lock(sc)) {
@@ -5877,6 +5897,10 @@ iwx_mac_ctxt_task(void *arg)
     if (!isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD))
         that->iwx_unprotect_session(sc, in);
     
+    // The first beacon brought the DTIM period the power management was waiting for.
+    if (itlPsmWaitsDtim && ItlPower::dtimKnown(in->in_ni.ni_dtimperiod))
+        that->iwx_power_refresh(sc);
+
     //    refcnt_rele_wake(&sc->task_refs);
     splx(s);
 }
@@ -16833,7 +16857,8 @@ iwx_power_refresh(struct iwx_softc *sc)
     if (err && generation == sc->sc_generation)
         XYLog("%s: could not update MAC power (error %d)\n", DEVNAME(sc), err);
     else if (!err)
-        XYLog("%s: power management %s\n", DEVNAME(sc), itlPsmWanted() ? "on" : "off");
+        XYLog("%s: power management %s\n", DEVNAME(sc), !itlPsmWanted() ? "off" :
+              itlPsmWaitsDtim ? "waits for a beacon" : "on");
 }
 
 // The power management follows itlCsaActive: asked for from the timer, which runs where a command may wait.
@@ -16860,6 +16885,19 @@ csaPmTimeout(void *arg)
         return;
     }
     that->iwx_power_refresh(sc);
+}
+
+// Forgets a channel switch in progress: it belongs to the access point and the firmware run it was announced in.
+static void csaReset(struct iwx_softc *sc)
+{
+    if (csaTimer)
+        timeout_del(&csaTimer);
+    if (csaPmTimer)
+        timeout_del(&csaPmTimer);
+    csaChan = NULL;
+    csaTimerSwitched = csaStartSeen = false;
+    itlCsaActive = false;
+    sc->sc_ic.ic_csa_pending = 0;
 }
 
 // The firmware's own notifications of a channel switch (MAC_CONF group), for firmware that times the switch itself
@@ -16939,7 +16977,9 @@ iwx_chanswitch(struct ieee80211com *ic, struct ieee80211_channel *chan, int coun
         csaPmChanged(sc, false);
         return;
     }
-    if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL || awdlCoexAdded) {
+    // Not while the station is leaving this access point either (ic_state is still RUN then).
+    if (ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL || awdlCoexAdded ||
+        awdlCoexStationTransitionGen == sc->sc_generation) {
         ic->ic_csa_pending = 0;
         return;
     }
@@ -17050,14 +17090,20 @@ csaTimeout(void *arg)
     ic->ic_csa_pending = 0;
     csaPmChanged(sc, false);
     if (chan == NULL || in == NULL || (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL)) ||
-        ic->ic_state != IEEE80211_S_RUN || in->in_phyctxt == NULL || awdlCoexAdded)
+        ic->ic_state != IEEE80211_S_RUN || in->in_phyctxt == NULL || awdlCoexAdded ||
+        awdlCoexStationTransitionGen == sc->sc_generation)
         return;
+    const int generation = sc->sc_generation;
     struct ieee80211_channel *old = in->in_phyctxt->channel;
     const int chains = that->iwx_mimo_enabled(sc) ? 2 : 1;
     // The control channel position and the width come from the node's channel; the table entry of the new channel
     // has the centre of its group.
     ic->ic_bss->ni_chan = chan;
     int err = that->iwx_phy_ctxt_update(sc, in->in_phyctxt, chan, chains, chains, 0);
+    // The command waits outside the gate: the station may be gone, or be another access point's, by now.
+    if (generation != sc->sc_generation || ic->ic_state != IEEE80211_S_RUN || in->in_phyctxt == NULL ||
+        awdlCoexStationTransitionGen == generation)
+        return;
     if (err) {
         // Back to the old channel: the missed beacons take their usual course.
         ic->ic_bss->ni_chan = old;
@@ -17126,20 +17172,21 @@ iwx_power_build_cmd(struct iwx_softc *sc, struct iwx_node *in,
     
     if (ic->ic_opmode != IEEE80211_M_MONITOR) {
         cmd->flags = htole16(IWX_POWER_FLAGS_POWER_SAVE_ENA_MSK);
-        if (itlPsmWanted()) {
+        itlPsmWaitsDtim = itlPsmWanted() && !ItlPower::dtimKnown(ni->ni_dtimperiod);
+        if (itlPsmWanted() && !itlPsmWaitsDtim) {
             // Legacy power management as Linux uses by default: the radio goes to sleep 100 ms after the last packet
-            // sent or received. It wakes for every DTIM, or with -itlwmdtimskip for every few of them: as Linux
-            // does, for a DTIM interval under 10 and as many as fit in 900 TU. No uAPSD (Linux leaves it off for a
-            // station by default as well).
+            // sent or received. It wakes for every few DTIMs, as many as fit in 900 TU (ItlStaPower.hpp), or
+            // with -itlwmnodtimskip for every one, as Linux does while the computer is awake. No uAPSD (Linux leaves
+            // it off for a station by default as well).
             cmd->flags |= htole16(IWX_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK);
             cmd->rx_data_timeout = htole32(100 * 1000);
             cmd->tx_data_timeout = htole32(100 * 1000);
-            if (itlDtimSkipFlag && dtim_period < 10 && ni->ni_intval > 0) {
-                int skip = MAX(1, 900 / (dtim_period * (int)ni->ni_intval));
-                if (skip > 1) {
-                    cmd->skip_dtim_periods = (uint8_t)MIN(skip, 255);
-                    cmd->flags |= htole16(IWX_POWER_FLAGS_SKIP_OVER_DTIM_MSK);
-                }
+            const bool radar = ni->ni_chan && ni->ni_chan != IEEE80211_CHAN_ANYC &&
+                (ni->ni_chan->ic_flags & IEEE80211_CHAN_DFS);
+            const uint8_t skip = itlDtimSkipFlag ? ItlPower::skipDtims(ni->ni_dtimperiod, ni->ni_intval, radar) : 0;
+            if (skip) {
+                cmd->skip_dtim_periods = skip;
+                cmd->flags |= htole16(IWX_POWER_FLAGS_SKIP_OVER_DTIM_MSK);
             }
         }
     }
@@ -24070,6 +24117,8 @@ iwx_newstate_task(void *psc)
     if (nstate <= ostate) {
         switch (ostate) {
             case IEEE80211_S_RUN:
+                // A channel switch this access point announced must not move the next one's PHY context.
+                csaReset(sc);
                 // The follower's session goes first: removing a binding with a session still on it asserts
                 // the firmware. Ticks stay off until the station is up again (awdlCoexStationTransitionGen).
                 (void)that->awdlSchedSpCancel(sc);
@@ -25281,13 +25330,12 @@ static mbuf_t itlStaAmsduTry(struct iwx_softc *sc, struct _ifnet *ifp, mbuf_t m,
         limit = MIN(limit, (size_t)4095);
     {
         // As iwl_mvm_max_amsdu_size: no longer than the TX FIFO of the TID's access category less 256 (a HE station
-        // uses the trigger-based FIFOs, 4 on). The LMAC is the second one unless the 2.4 GHz band on a dual-band-capable
-        // firmware; a FIFO size that is not known (0) sets no limit.
+        // uses the trigger-based FIFOs, 4 on), of the LMAC the band is on. A FIFO size that is not known (0) sets no limit.
         static const uint8_t tidFifo[8] = {2, 1, 1, 2, 3, 3, 4, 4};   // GEN2 EDCA FIFOs: BK 1, BE 2, VI 3, VO 4
         const unsigned fifo = tidFifo[tid & 7] + ((ni->ni_flags & IEEE80211_NODE_HE) ? 4 : 0);
-        const bool lmac24 = isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_CDB_SUPPORT) && ni->ni_chan &&
-            IEEE80211_IS_CHAN_2GHZ(ni->ni_chan);
-        const uint32_t fifoSize = itlTxFifoSize[lmac24 ? 0 : 1][fifo];
+        const unsigned lmac = ItlAmsduTx::fifoLmac(isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_CDB_SUPPORT),
+                                                   ni->ni_chan && IEEE80211_IS_CHAN_2GHZ(ni->ni_chan));
+        const uint32_t fifoSize = itlTxFifoSize[lmac][fifo];
         if (fifoSize > 256)
             limit = MIN(limit, (size_t)(fifoSize - 256));
     }
@@ -25338,7 +25386,9 @@ static mbuf_t itlStaAmsduTry(struct iwx_softc *sc, struct _ifnet *ifp, mbuf_t m,
     }
     uint8_t *dst = static_cast<uint8_t *>(mbuf_data(out));
     mbuf_copydata(m, 0, hdrlen, dst);
-    reinterpret_cast<struct ieee80211_qosframe *>(dst)->i_qos[0] |= (IEEE80211_QOS_AMSDU & 0xff);
+    struct ieee80211_qosframe *outer = reinterpret_cast<struct ieee80211_qosframe *>(dst);
+    outer->i_qos[0] |= (IEEE80211_QOS_AMSDU & 0xff);
+    ItlAmsduTx::outerAddress3(outer->i_addr3, wh->i_addr1);
     uint8_t *p = dst + hdrlen;
     memcpy(p, wh->i_addr3, 6);
     memcpy(p + 6, wh->i_addr2, 6);
@@ -25515,14 +25565,7 @@ iwx_stop(struct _ifnet *ifp)
     iwx_del_task(sc, systq, &sc->ba_task);
     iwx_del_task(sc, systq, &sc->mac_ctxt_task);
     iwx_del_task(sc, systq, &sc->chan_ctxt_task);
-    if (csaTimer)
-        timeout_del(&csaTimer);
-    if (csaPmTimer)
-        timeout_del(&csaPmTimer);
-    csaChan = NULL;
-    csaTimerSwitched = csaStartSeen = false;
-    itlCsaActive = false;
-    ic->ic_csa_pending = 0;
+    csaReset(sc);
     KASSERT(sc->task_refs.refs >= 1, "sc->task_refs.refs >= 1");
     //    refcnt_finalize(&sc->task_refs, "iwxstop");
     
@@ -28524,6 +28567,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         rfkillReportPower = PE_parse_boot_argn("-itlwmrfkillpower", &dummy, sizeof(dummy));
         itlPsmFlag = !PE_parse_boot_argn("-itlwmnopsm", &dummy, sizeof(dummy));
         itlAspmFlag = !PE_parse_boot_argn("-itlwmnoaspm", &dummy, sizeof(dummy));
+        itlPnvmFlag = !PE_parse_boot_argn("-itlwmnopnvm", &dummy, sizeof(dummy));
         itlBfFlag = !PE_parse_boot_argn("-itlwmnobf", &dummy, sizeof(dummy));
         itlCsaFlag = !PE_parse_boot_argn("-itlwmnocsa", &dummy, sizeof(dummy));
         itlDtimSkipFlag = !PE_parse_boot_argn("-itlwmnodtimskip", &dummy, sizeof(dummy));

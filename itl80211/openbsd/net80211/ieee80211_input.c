@@ -2282,9 +2282,17 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
                                         (capinfo & IEEE80211_CAPINFO_SHORT_SLOTTIME));
         }
         
-        if (!ic->ic_bss->ni_dtimperiod) {
+        /*
+         * Only a beacon says what the DTIM period is: a probe response has
+         * no TIM and would have fixed it at 1.  The count goes with the
+         * beacon's own timestamps.
+         */
+        if (!isprobe && !ic->ic_bss->ni_dtimperiod) {
             ic->ic_bss->ni_dtimcount = ni->ni_dtimcount;
             ic->ic_bss->ni_dtimperiod = ni->ni_dtimperiod ?: 1;
+            ic->ic_bss->ni_rstamp = rxi->rxi_tstamp;
+            memcpy(ic->ic_bss->ni_tstamp, tstamp,
+                   sizeof(ic->ic_bss->ni_tstamp));
             
             if (ic->ic_updatedtim != NULL)
                 ic->ic_updatedtim(ic);

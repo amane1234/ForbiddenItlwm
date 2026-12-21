@@ -40,6 +40,18 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tlc-") as directory:
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
                     str(root / "tests" / "tlc_rates.cpp"), "-o", str(output)], check=True)
     subprocess.run([str(output)], check=True)
+# DTIM skipping of the firmware power management, and the rules of an A-MSDU sent to the access point.
+with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-stapower-") as directory:
+    output = Path(directory) / "sta_power"
+    subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
+                    str(root / "tests" / "sta_power.cpp"), "-o", str(output)], check=True)
+    subprocess.run([str(output)], check=True)
+# The platform NVM file of each firmware is looked up under the name it is bundled with.
+with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-pnvm-") as directory:
+    output = Path(directory) / "pnvm_name"
+    subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
+                    str(root / "tests" / "pnvm_name.cpp"), "-o", str(output)], check=True)
+    subprocess.run([str(output), str(root / "itlwm/hal_iwx/ItlIwx.cpp"), str(root / "itlwm/firmware")], check=True)
 # The Rust AWDL frame decoder against the C++ it replaced (needs cargo; ForbiddenCoreRust).
 rust = root / "ForbiddenCoreRust"
 subprocess.run([str(rust / "build-object.sh")], check=True, capture_output=True)
