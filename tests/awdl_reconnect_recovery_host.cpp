@@ -184,6 +184,8 @@ public:
     Loop *getMainWorkLoop() { return &loop; }
     Gate *getMainCommandGate() { return &gate; }
     int awdlCoexListener(iwx_softc *, bool);
+    int awdlCoexListenerBody(iwx_softc *, bool);
+    void iwx_power_refresh(iwx_softc *) {}   // firmware power save (-itlwmpsm) isn't part of these tests
     int awdlCoexTxTeardown(iwx_softc *);
     int awdlCoexTxSetup(iwx_softc *);
     static void iwx_newstate_task(void *);

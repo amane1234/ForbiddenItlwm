@@ -18,6 +18,7 @@ class AWDLReconnectRecoveryTests(unittest.TestCase):
         source = (root / "itlwm/hal_iwx/ItlIwx.cpp").read_text()
         bodies = []
         for signature in ("int ItlIwx::\nawdlCoexListener(",
+                          "int ItlIwx::\nawdlCoexListenerBody(",
                           "int ItlIwx::\nawdlCoexTxSetup(",
                           "int ItlIwx::\nawdlCoexTxTeardown(",
                           "void ItlIwx::\niwx_newstate_task("):

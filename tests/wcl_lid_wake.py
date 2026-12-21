@@ -24,6 +24,6 @@ with tempfile.TemporaryDirectory(prefix="forbidden-lid-wake-") as d:
     (path / "wake.inc").write_text("\n\n".join(bodies))
     prog = path / "test"
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-Wall", "-Wextra", "-Werror",
-                    "-Wno-unused-parameter", "-fsanitize=address,undefined", "-I", d,
+                    "-Wno-unused-parameter", "-fsanitize=address,undefined", "-I", d, "-I", str(root / "include"),
                     str(root / "tests/wcl_lid_wake_host.cpp"), "-o", str(prog)], check=True)
     subprocess.run([str(prog)], check=True, timeout=10)

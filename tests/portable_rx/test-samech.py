@@ -126,10 +126,13 @@ import hashlib
 # Sonoma's native scan dispatch now owns terminal notifications by UID. It is tested
 # by native_scan_notifications.py. Removing just those non-WCL blocks must leave
 # the WCL receive dispatcher exactly unchanged.
+# CSA: the firmware's channel switch START and ERROR notifications go to iwx_rx_csa_start/_error, which check their
+# length, and CANCEL_CHANNEL_SWITCH_CMD joins the command responses. The station's session-protection start also wakes
+# iwx_auth's wait (itlSpStarted), after the existing length check (added lines only).
 import re
 a=s.index('iwx_rx_pkt(struct');b=s.index("\nvoid ItlIwx::",a)
 wcl_dispatch=re.sub(r'#ifndef AIRPORT_WCL\n.*?#endif\n','',s[a:b],flags=re.S)
-assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='6413a7f4d3d4d89b364bdbf0b3f51bcb429c399311c0b2ffa00078a18c977589'
+assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='25b4e0fea9f83c3f9116800c4bdff525c0b7b960894af54947451a56a31970e0'
 # iwx_rx_mpdu_mq: the next release adds only a read-only per-antenna signal tap (ITLAWDLChainRssi) after the RSSI,
 # and a read-only count of A-MSDU subframes with AWDL's BSSID inside the existing A-MSDU branch (ITLAWDLAmsduRx).
 # -itlrxdiag adds read-only counts of the frames already dropped as too short or failing hardware decryption.
@@ -185,7 +188,5 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # tests/awdl_scan_visibility.py runs it).
 # ITLAWDLTimeline: an AWDL action frame from an added peer is also counted (awdlTimelinePeerAction), for the
 # per-second timeline (a loop over the peer slots and one counter; every receive check and the hand-off are unchanged).
-# The MLD listener's link counts as hearing everything on its channel (awdlCoexHearsAll), and each unicast data frame
-# is timed for its BSSID rule (iwx_mld_awdl.h).
 # Non-WCL (Sonoma/Ventura): nativeScan sets ic_native_scan_active so directed scan beacons/probe responses pass ch6/coex isolation (WCL path unchanged).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='753d0b39c6d781a4ddf478932ed04f70bb2ca25c638b2dbef926fb38e8833d05'
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='0578bd54cf961b69fc10ecde48a9428ac6d7193295280f937b0088c9b85ec0b6'

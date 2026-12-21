@@ -6,6 +6,7 @@
 #include <functional>
 #include <string>
 #include <vector>
+#include "ItlPowerRequest.hpp"
 #define AIRPORT_WCL 1
 #define XYLog(...) (void)0
 #define IOLog(...) (void)0
@@ -46,6 +47,7 @@ struct AirportItlwm {
     bool lidWakeEnabled=true,lidRadioWasUp=false,lidFirmwareReady=false,lidWakeWaiting=false;
     bool enableAwaitingPowerOn=false,stopping=false; uint32_t radioOffGeneration=0,sleepRadioGeneration=0,enableDeferrals=0;
     unsigned power_state=1,pmPowerState=kPowerStateOn;
+    ItlPower::Request pmRequest{kPowerStateOn};
     Hal hal; Hal *fHalService=&hal; void *bsdInterface=this,*watchdogTimer=this; Gate gate;
     AirportItlwm *pmPolicyMaker=this; bool fail=false; std::function<void()> onStart=[]{};
     std::vector<std::string> seq; std::string status;
@@ -60,8 +62,9 @@ struct AirportItlwm {
         hal.ic_ac.ac_if.if_flags|=IFF_UP; onStart(); return kIOReturnSuccess; }
     void delivery(bool ready) { seq.emplace_back(ready?"ready":"stopped");lidWakeAvailability(ready); }
     void off() { apple80211_power_data arg; setPOWER(nullptr,&arg); }
-    void sleep() { setPowerStateOff();seq.clear(); }
-    void wake() { setPowerStateOn(); assert(!lidWakeWaiting); }
+    // As setPowerState(): the request is noted first, then the queued change runs.
+    void sleep() { pmRequest.request(kPowerStateOff);setPowerStateOff();seq.clear(); }
+    void wake() { pmRequest.request(kPowerStateOn);setPowerStateOn(); assert(!lidWakeWaiting); }
     void setPowerStateOn(); void setPowerStateOff(); void restoreLidRadio(); void lidWakeAvailability(bool);
     void enableAdapterWhenPowered(); IOReturn setPOWER(OSObject *,apple80211_power_data *);
 };
@@ -87,6 +90,8 @@ int main() {
       assert((a.seq==Seq{"enable","ack","enable"}) && !a.gate.waits && a.status=="start failed"); }
     { AirportItlwm a;a.sleep();a.lidFirmwareReady=true;a.wake();assert(a.seq==Seq{"ack"} && !a.gate.waits); }
     { AirportItlwm a;a.wake();assert(a.seq==Seq{"ack"}); } // cold boot
+    { AirportItlwm a;a.pmRequest.request(kPowerStateOff);a.pmRequest.request(kPowerStateOn);a.setPowerStateOff();
+      assert(a.seq==Seq{"ack"} && a.pmPowerState==kPowerStateOn && (a.hal.ic_ac.ac_if.if_flags & IFF_UP)); } // overtaken sleep
     { AirportItlwm a;a.hal.ic_ac.ac_if.if_flags=0;a.sleep();a.wake();assert(a.seq==Seq{"ack"}); }
     { AirportItlwm a;a.sleep();a.gate.inside=false;a.wake();assert(a.seq==Seq{"ack"}); }
     { AirportItlwm a;a.sleep();a.stopping=true;a.wake();assert(a.seq==Seq{"ack"}); }
