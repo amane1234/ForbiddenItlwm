@@ -18,7 +18,7 @@ Each of these is on by default now, was never run on a card, and can be turned o
 | HE MAC context data policy | `-itlwmnotwt` does not cover it | Zero instead of 2^32/DTIM interval: compare Wi-Fi 6 drops with 0.7.0-beta.4 on a router with a DTIM interval over 100 ms | |
 | Following a router's channel switch | `-itlwmnocsa` | Change the router's channel by hand, or let a DFS channel move: how long the Mac is off line | "access point announces channel…", "firmware reports the channel switch", "switched to channel…" |
 
-Opt-in and also unchecked: `-itlwmdtimskip` (DTIM skipping).
+Also unchecked: DTIM skipping, on by default since this change (`-itlwmnodtimskip` turns it off), and the 30 s link-quality interval (`itlwm_lqmint=0` goes back to the old rule).
 
 Also unchecked: that the firmware's channel switch notifications have the layout iwlwifi's sources give (the driver ignores one that is too short, and the timer takes over).
 

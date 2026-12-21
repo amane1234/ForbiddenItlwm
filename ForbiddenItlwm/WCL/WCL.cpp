@@ -1052,7 +1052,7 @@ int32_t linkQualityForRSSI(int32_t rssi)
 // seconds passed since the last one. Each LqmUpdate makes WCL announce RSSI_CHANGED, and with the 2 s
 // timer plus every 8th beacon that was ~1.7 events a second, each followed by client queries to
 // airportd. Apple's drivers report on change. Unset: every update is posted, as before.
-uint32_t itlLqmMinIntervalSec;
+uint32_t itlLqmMinIntervalSec = 30;  // default 30 s; itlwm_lqmint=0 posts every update as before
 
 bool AirportItlwmSkywalkInterface::wclLqmPostAllowed(int32_t rssi)
 {

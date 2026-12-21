@@ -131,10 +131,11 @@ static bool itlPsmFlag = true, itlAspmFlag = true;
 //   -itlwmnobf    without it the beacon filter and beacon abort are on whenever the power management is: the firmware
 //                 passes the host a beacon only when something changed (RSSI, temperature) or after 50 beacons, and
 //                 does not receive the rest of a beacon it doesn't need. With it every beacon reaches the host.
-//   -itlwmdtimskip  the firmware may sleep through several DTIM beacons (as Linux does, up to 900 TU) instead of waking for
-//                 every one. Off by default: multicast and broadcast frames (Bonjour, ARP, IPv6 neighbour discovery)
-//                 are only sent after a DTIM beacon and the ones in the skipped periods are lost.
-static bool itlBfFlag = true, itlDtimSkipFlag;
+//   -itlwmnodtimskip  without it the firmware may sleep through several DTIM beacons (as Linux does, up to 900 TU)
+//                 instead of waking for every one. With it the radio wakes for every DTIM: multicast and broadcast frames
+//                 (Bonjour, ARP, IPv6 neighbour discovery) are only sent after a DTIM beacon and the ones in the skipped
+//                 periods are lost. -itlwmdtimskip is still read and changes nothing.
+static bool itlBfFlag = true, itlDtimSkipFlag = true;
 //   -itlwmnocsa   without it, when the access point announces that it is moving to another channel (Channel Switch
 //                 Announcement), the PHY context follows it instead of waiting for the missed beacons and a rescan.
 static bool itlCsaFlag = true;
@@ -28491,7 +28492,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         itlAspmFlag = !PE_parse_boot_argn("-itlwmnoaspm", &dummy, sizeof(dummy));
         itlBfFlag = !PE_parse_boot_argn("-itlwmnobf", &dummy, sizeof(dummy));
         itlCsaFlag = !PE_parse_boot_argn("-itlwmnocsa", &dummy, sizeof(dummy));
-        itlDtimSkipFlag = PE_parse_boot_argn("-itlwmdtimskip", &dummy, sizeof(dummy));
+        itlDtimSkipFlag = !PE_parse_boot_argn("-itlwmnodtimskip", &dummy, sizeof(dummy));
         awdlCoexIrConcurrentOff = PE_parse_boot_argn("-itlawdlnoirconcurrent", &dummy, sizeof(dummy));
         // -itllog (#38): keep the driver's own log ring (the last 512 lines of XYLog, which otherwise only
         // reaches kprintf) on in normal use, and publish it as ITLAWDLLog, so a failed wake or firmware restart
