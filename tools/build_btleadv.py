@@ -16,7 +16,7 @@ def main():
     g=p.add_mutually_exclusive_group()
     g.add_argument('--no-rust',action='store_true',help='build the C++ originals of the code that is in ForbiddenCoreRust')
     g.add_argument('--rust',action='store_true',help='fail if ForbiddenCoreRust can not be built, instead of falling back to the C++ originals')
-    a=p.parse_args()
+    a=p.parse_args();a.out=a.out.resolve()  # absolute: build-object.sh runs in its own folder
     # ForbiddenCoreRust (include/ItlCore.h) holds the Rust form of the HCI readers and the Boot KC symbol lookup, as in
     # tools/build.py: the default when this machine can build it, the C++ originals with --no-rust.
     if not a.no_rust:
