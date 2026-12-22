@@ -51,7 +51,7 @@ def main():
     rust=None
     if not a.no_rust:
         rust=obj/'itl_core.o'
-        subprocess.run([str(R/'ForbiddenCoreRust/build-object.sh')],check=True,env={**os.environ,'TARGET':RUST_TARGET,'OUT':str(rust)})
+        subprocess.run([str(R/'ForbiddenCoreRust/build-object.sh')],check=True,env={**os.environ,'TARGET':RUST_TARGET,'OUT':str(rust.resolve())})
     fw=R/'include/FwBinary.cpp'
     if not fw.exists():subprocess.run([sys.executable,R/'scripts/zlib_compress_fw.py',fw,str(R/'itlwm/firmware')+'/'],check=True)
     sdk=R/'MacKernelSDK'

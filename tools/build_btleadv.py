@@ -26,7 +26,7 @@ def main():
     a.out.mkdir(parents=True,exist_ok=True);rust=None
     if not a.no_rust:
         rust=a.out/'itl_core.o'
-        subprocess.run([str(ROOT/'ForbiddenCoreRust/build-object.sh')],check=True,env={**os.environ,'TARGET':RUST_TARGET,'OUT':str(rust)})
+        subprocess.run([str(ROOT/'ForbiddenCoreRust/build-object.sh')],check=True,env={**os.environ,'TARGET':RUST_TARGET,'OUT':str(rust.resolve())})
     sdk=a.tree/'MacKernelSDK';lilu=a.tree/'Lilu.kext/Contents/Resources'
     base=FLAGS(sdk,lilu)+{'tahoe':[],'sequoia':['-DBTLEADV_SEQUOIA'],'sonoma':['-DBTLEADV_SONOMA'],'ventura':['-DBTLEADV_VENTURA']}[a.target]+([] if a.no_rust else ['-DITL_RUST','-I'+str(ROOT/'include')])
     bundle=a.out/(NAME+'.kext')/'Contents';(bundle/'MacOS').mkdir(parents=True,exist_ok=True);objs=[]
