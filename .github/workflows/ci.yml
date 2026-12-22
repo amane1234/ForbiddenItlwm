@@ -1,0 +1,93 @@
+# Host tests, the four kext builds with their ABI audits, and the BTLEAdvFixup builds: the checks CONTRIBUTING.md asks
+# for before a pull request. Nothing here runs the driver on a card.
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The commit docs/INSTALL.md names as tested.
+  MACKERNELSDK_COMMIT: 3f750085caa17ec3a7880f11c11bf4f48cd6a164
+  # The DEBUG release carries the Lilu SDK headers.
+  LILU_VERSION: 1.7.2
+  LILU_SHA256: e95df95d82e8b151047abf359ecd9c853755c59293e19dfcc3907da8fbd8cf89
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    # A pull request from a branch of this repository was already checked by its push.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    # Intel, like the Macs this is for: one test runs x86_64 code. The two systems also bring their own bluetoothd,
+    # which the BTLEAdvFixup patterns are checked against when it is a build they were made for.
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26-intel, macos-15-intel]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Versions
+        run: |
+          sw_vers
+          xcrun clang++ --version
+          rustc --version
+      - name: Host tests
+        run: python3 -u tools/test_awdl.py
+
+  build:
+    name: Build (${{ matrix.target }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [tahoe, sequoia, sonoma, ventura]
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: MacKernelSDK
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: acidanthera/MacKernelSDK
+          ref: ${{ env.MACKERNELSDK_COMMIT }}
+          path: MacKernelSDK
+          persist-credentials: false
+      - name: Rust target
+        run: rustup target add x86_64-apple-darwin
+      - name: ForbiddenItlwm
+        run: python3 tools/build.py --rust --target "$TARGET" --out "build/$TARGET"
+      - name: ABI audit
+        run: |
+          if [ "$TARGET" = ventura ]; then
+            python3 tools/abi/audit_ventura.py "build/$TARGET/obj"
+          else
+            python3 tools/abi/audit_vtable.py --target "$TARGET" --build "build/$TARGET" --out "build/$TARGET" --lifecycle-overrides
+          fi
+      - name: BTLEAdvFixup
+        # The SDK folder is outside the checkout: build.py takes every header folder below it.
+        run: |
+          tree="$RUNNER_TEMP/lilu-tree"
+          mkdir -p "$tree"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/Lilu.zip" \
+            "https://github.com/acidanthera/Lilu/releases/download/$LILU_VERSION/Lilu-$LILU_VERSION-DEBUG.zip"
+          echo "$LILU_SHA256  $RUNNER_TEMP/Lilu.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/Lilu.zip" -d "$tree"
+          ln -s "$GITHUB_WORKSPACE/MacKernelSDK" "$tree/MacKernelSDK"
+          python3 tools/build_btleadv.py --rust --target "$TARGET" --out "build/btleadv-$TARGET" --tree "$tree"

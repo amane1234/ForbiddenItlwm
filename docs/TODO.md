@@ -50,12 +50,10 @@ Also unchecked: that the firmware's channel switch notifications have the layout
 
 ## P4: engineering
 
-1. **CI.** Run `cargo test --lib`, the differential tests (`tests/*_diff.cpp`, 300k to 1.5M cases each) and the four `tools/build.py --target` builds on every push. Needs a macOS runner and the `MacKernelSDK` clone.
-2. **`tools/test_awdl.py` stops at `btleadv_patterns.py`** on a machine without the exact `bluetoothd` build; skip that step with a line saying so, so the steps after it run.
-3. **Dead copies**: `itlwm/pm.cpp` and `ForbiddenItlwm/AirportItlwm.cpp` are not built. Delete them if merging upstream isn't planned, or say in a header comment that they track upstream.
-4. **Rust, what is left** (all small; ADDBA/DELBA, the service update indicator, BTLEAdvFixup's IRK command, report and Boot KC readers are done, see ForbiddenCoreRust/README.md): the small helpers (`EAPOLKeyLength`, `ItlCountedCopy`, `PTKDerivation`, `ItlScanCursor`). Not worth porting: AWDL state machines, rate control, crypto, IOKit glue.
-5. **Fuzz the Rust code** (`cargo-fuzz` on the parsers) next to the differential tests, which only compare against the old C++.
-6. **Upstream questions.** The HE data policy word (OpenBSD writes a reciprocal into the field iwlwifi calls `data_policy`) and the beacon filter being left off upstream are worth asking the upstream projects; no PR, per the maintainer.
+1. **Dead copies**: `itlwm/pm.cpp` and `ForbiddenItlwm/AirportItlwm.cpp` are not built. Delete them if merging upstream isn't planned, or say in a header comment that they track upstream.
+2. **Rust, what is left** (all small; ADDBA/DELBA, the service update indicator, BTLEAdvFixup's IRK command, report and Boot KC readers are done, see ForbiddenCoreRust/README.md): the small helpers (`EAPOLKeyLength`, `ItlCountedCopy`, `PTKDerivation`, `ItlScanCursor`). Not worth porting: AWDL state machines, rate control, crypto, IOKit glue.
+3. **Fuzz the Rust code** (`cargo-fuzz` on the parsers) next to the differential tests, which only compare against the old C++.
+4. **Upstream questions.** The HE data policy word (OpenBSD writes a reciprocal into the field iwlwifi calls `data_policy`) and the beacon filter being left off upstream are worth asking the upstream projects; no PR, per the maintainer.
 
 ## Decided against, for now
 

@@ -45,6 +45,8 @@ python3 tools/build.py --target ventura --out build/ventura
 
 For BTLEAdvFixup changes, also build it with `python3 tools/build_btleadv.py --target <tahoe|sequoia|sonoma|ventura> --out <dir> --tree <lilu-tree>` for the four targets. If you change a class the macOS frameworks call into, run `python3 tools/abi/audit_vtable.py --target <target> --build <dir> --lifecycle-overrides` on the Tahoe, Sequoia and Sonoma builds, and `python3 tools/abi/audit_ventura.py <dir>/obj` on the Ventura build. New logic that can be tested without hardware (parsers, state machines, calculations) should get a host test in `tests/`, added to `tools/test_awdl.py`.
 
+[CI](.github/workflows/ci.yml) runs all of these on every push and pull request, on macOS 26 and macOS 15 runners. It has no Wi-Fi card, so it doesn't replace a test on hardware.
+
 ## The pull request description
 
 Please include:

@@ -117,18 +117,23 @@ subprocess.run(["python3", str(root / "tests/wcl_enterprise_link.py")], check=Tr
 subprocess.run(["python3", str(root / "tests/wcl_lid_wake.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_tlc_rates.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_scan_visibility.py")], check=True)
-# The pattern set for the bluetoothd installed here (PR #1), Sequoia's on macOS 15; 26.7.1's set elsewhere.
+# The pattern set for the bluetoothd installed here (PR #1), if it is a build the patterns were made for. On any other
+# macOS (a newer one, such as a CI runner after an update) there is nothing to compare with: say so and go on.
 build = subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip()
-pattern_set = {"25G241": "2671", "25G332": "2672", "25G342": "2673", "25G429": "2674"}.get(build, "2671")
-pattern_args = ["--target", "sequoia"] if build.startswith("24") else ["--set", pattern_set]
-subprocess.run(["python3", str(root / "tests/btleadv_patterns.py"), *pattern_args], check=True)
-# The advertising set count after a Bluetooth off/on (one window for every Tahoe build).
-if build.startswith("25"):
-    subprocess.run(["python3", str(root / "tests/btleadv_advsets.py")], check=True)
-# -btleadvlocalkeys & -btleadvirklist (Instant Hotspot): check against this Mac's bluetoothd on Tahoe.
-if not os.environ.get("FORBIDDEN_SKIP_LOCALKEYS") and build.startswith("25"):
-    subprocess.run(["python3", str(root / "tests/btleadv_localkeys.py")], check=True)
-    subprocess.run(["python3", str(root / "tests/btleadv_irk_patterns.py")], check=True)
+pattern_args = {"25G241": ["--set", "2671"], "25G332": ["--set", "2672"], "25G342": ["--set", "2673"],
+                "25G429": ["--set", "2674"],
+                **{sequoia: ["--target", "sequoia"] for sequoia in ("24H23", "24H32", "24H232", "24H241")}}.get(build)
+if pattern_args is None:
+    print("SKIPPED: the BTLEAdvFixup patterns were not made for this macOS build (" + build + ")", flush=True)
+else:
+    subprocess.run(["python3", str(root / "tests/btleadv_patterns.py"), *pattern_args], check=True)
+    # The advertising set count after a Bluetooth off/on (one window for every Tahoe build).
+    if build.startswith("25"):
+        subprocess.run(["python3", str(root / "tests/btleadv_advsets.py")], check=True)
+    # -btleadvlocalkeys & -btleadvirklist (Instant Hotspot): check against this Mac's bluetoothd on Tahoe.
+    if not os.environ.get("FORBIDDEN_SKIP_LOCALKEYS") and build.startswith("25"):
+        subprocess.run(["python3", str(root / "tests/btleadv_localkeys.py")], check=True)
+        subprocess.run(["python3", str(root / "tests/btleadv_irk_patterns.py")], check=True)
 # The same-channel probe model and its source pins (PR #47); it builds its own test (audit T02).
 subprocess.run(["python3", str(root / "tests/portable_rx/test-samech.py")], check=True)
 # PR #50: the idle receive-peer handoff (-itlawdlpeerhandoff), its helper and its ADDBA dispatch.
