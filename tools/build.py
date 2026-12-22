@@ -39,8 +39,7 @@ def main():
     g.add_argument('--no-rust',action='store_true',help='build the C++ originals of the code that is in ForbiddenCoreRust')
     g.add_argument('--rust',action='store_true',help='fail if ForbiddenCoreRust can not be built, instead of falling back to the C++ originals')
     a.add_argument('--target',choices=sorted(TARGETS),default='tahoe');a=a.parse_args();T=TARGETS[a.target]
-    out=a.out.resolve();obj=out/'obj'  # absolute: build-object.sh runs in its own folder
-    obj.mkdir(parents=True,exist_ok=True)
+    out=a.out;obj=out/'obj';obj.mkdir(parents=True,exist_ok=True)
     # ForbiddenCoreRust: the Rust form of code that decodes bytes from other devices (include/ItlCore.h). One object, built
     # for the kext; its undefined symbols are checked against the kernel's memory functions by build-object.sh.
     # Rust is the default: the C++ originals are only built with --no-rust, or when rust_toolchain.py finds no usable Rust and
@@ -52,7 +51,7 @@ def main():
     rust=None
     if not a.no_rust:
         rust=obj/'itl_core.o'
-        subprocess.run([str(R/'ForbiddenCoreRust/build-object.sh')],check=True,env={**os.environ,'TARGET':RUST_TARGET,'OUT':str(rust)})
+        subprocess.run([str(R/'ForbiddenCoreRust/build-object.sh')],check=True,env={**os.environ,'TARGET':RUST_TARGET,'OUT':str(rust.resolve())})
     fw=R/'include/FwBinary.cpp'
     if not fw.exists():subprocess.run([sys.executable,R/'scripts/zlib_compress_fw.py',fw,str(R/'itlwm/firmware')+'/'],check=True)
     sdk=R/'MacKernelSDK'

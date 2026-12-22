@@ -16,7 +16,7 @@ def main():
     g=p.add_mutually_exclusive_group()
     g.add_argument('--no-rust',action='store_true',help='build the C++ originals of the code that is in ForbiddenCoreRust')
     g.add_argument('--rust',action='store_true',help='fail if ForbiddenCoreRust can not be built, instead of falling back to the C++ originals')
-    a=p.parse_args();a.out=a.out.resolve()  # absolute: build-object.sh runs in its own folder
+    a=p.parse_args()
     # ForbiddenCoreRust (include/ItlCore.h) holds the Rust form of the HCI readers and the Boot KC symbol lookup, as in
     # tools/build.py: the default when this machine can build it, the C++ originals with --no-rust.
     if not a.no_rust:
@@ -26,7 +26,7 @@ def main():
     a.out.mkdir(parents=True,exist_ok=True);rust=None
     if not a.no_rust:
         rust=a.out/'itl_core.o'
-        subprocess.run([str(ROOT/'ForbiddenCoreRust/build-object.sh')],check=True,env={**os.environ,'TARGET':RUST_TARGET,'OUT':str(rust)})
+        subprocess.run([str(ROOT/'ForbiddenCoreRust/build-object.sh')],check=True,env={**os.environ,'TARGET':RUST_TARGET,'OUT':str(rust.resolve())})
     sdk=a.tree/'MacKernelSDK';lilu=a.tree/'Lilu.kext/Contents/Resources'
     base=FLAGS(sdk,lilu)+{'tahoe':[],'sequoia':['-DBTLEADV_SEQUOIA'],'sonoma':['-DBTLEADV_SONOMA'],'ventura':['-DBTLEADV_VENTURA']}[a.target]+([] if a.no_rust else ['-DITL_RUST','-I'+str(ROOT/'include')])
     bundle=a.out/(NAME+'.kext')/'Contents';(bundle/'MacOS').mkdir(parents=True,exist_ok=True);objs=[]
