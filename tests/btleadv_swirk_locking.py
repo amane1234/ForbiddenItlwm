@@ -92,5 +92,18 @@ assert "irkWantsEvents(irkQueue) || resolutionRetry.inFlight" in rc, "the retry'
 io = extract("static IOReturn patched_pipe_io(")
 assert io.index("IOSimpleLockLock(lengthLock)") < io.index("nowNanoseconds()") < io.index("BTLEAdv::wrapRead(")
 assert "extraRemoteReads(lengthState, hci, hciLength, nowNanoseconds())" in pdr
+# 10. An address no key fits is looked up before the keys are tried, and noted with the generation of the keys it was
+# tried with, read in the same hold of the lock as the keys.
+first = rc[:rc.index("matchSnapshot(")]
+assert first.index("IOSimpleLockLock(lengthLock);\n                        const uint32_t generation") \
+    < first.index("misses.contains(rpas[ri])") < first.index("snapshotKeys(")
+assert "swIrkTable.misses.note(rpas[ri], generation)" in rc
+# 11. The controller's pipe: forgotten before any pipe is made at its address, kept only when making it worked.
+for sig in ("static bool patched_init_pipe(", "static bool patched_init_pipe_config("):
+    made = extract(sig)
+    assert made.index("forgetInterruptPipe(that);") < made.index("FunctionCast(") < made.index("if (result)") \
+        < made.index("captureInterruptPipe(that, descriptor, device);")
+assert "__atomic_compare_exchange_n(&interruptPipe, &expected, nullptr" in extract("static void forgetInterruptPipe(")
+assert src.count("interruptPipe") == src.count("&interruptPipe,") + 1, "interruptPipe is only touched atomically"
 
 print("btleadv_swirk_locking: unlocked AES-128, fast-path lock skip, FAL state machine, table-full, FAL answer ownership and pacing passed")

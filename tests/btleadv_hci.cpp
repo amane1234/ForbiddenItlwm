@@ -291,6 +291,15 @@ int main(){
         adv[3]=ladv[3]=0;assert(!startsActivity(adv,9)&&!startsActivity(ladv,4));
         assert(!startsActivity(rst,3)&&!startsActivity(nullptr,0));
     }
+    {   // Which USB device is the controller: vendor, has a name, the usual name, class, subclass, protocol.
+        assert(intelBluetoothMatch(0x8087,true,true,-1,-1,-1)==1&&intelBluetoothMatch(0x8087,true,true,0,0,0)==1);
+        assert(intelBluetoothMatch(0x8087,true,false,0xe0,1,1)==2);             // another name
+        assert(intelBluetoothMatch(0x8087,false,false,0xe0,-1,-1)==2);          // no name: the class is enough, as before
+        assert(!intelBluetoothMatch(0x8087,true,false,0xe0,1,2)&&!intelBluetoothMatch(0x8087,true,false,0xe0,2,1));
+        assert(!intelBluetoothMatch(0x8087,true,false,0xe0,-1,-1)&&!intelBluetoothMatch(0x8087,false,false,-1,-1,-1));
+        assert(!intelBluetoothMatch(0x8087,true,false,0x09,0,1)&&!intelBluetoothMatch(0x8087,false,false,0x09,1,1));  // hub
+        assert(!intelBluetoothMatch(0x0a5c,true,true,0xe0,1,1)&&!intelBluetoothMatch(-1,false,false,0xe0,1,1));
+    }
     {   // Resolving-list use is only counted.
         PrivacyStats p{};
         const uint8_t add[3+39] = {0x27,0x20,39};

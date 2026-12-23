@@ -189,9 +189,41 @@ struct SwIrkKeySnapshot {
     uint8_t irk[16];
 };
 
+// Private addresses that belong to none of the keys. A device nearby sends many reports from one address and keeps it
+// for about 15 minutes, and trying it costs one AES-128 per key: each address is only tried once while it's in here.
+// The answer for an address changes only with a new key, which empties this and moves `generation` on. An answer worked
+// out from keys copied before that (AES never runs with the lock held) is then not taken.
+struct RpaMisses {
+    static constexpr size_t kSets = 32, kWays = 4;
+    uint8_t addresses[kSets][kWays][6];     // zero: free (never an RPA, whose top two bits are 01)
+    uint8_t nextWay[kSets];
+    uint32_t generation;
+
+    // The low three bytes are a hash of the upper three, so any of them spreads well.
+    static size_t setOf(const uint8_t rpa[6]) { return rpa[0] % kSets; }
+    void forget() {
+        memset(addresses, 0, sizeof(addresses));
+        ++generation;
+    }
+    bool contains(const uint8_t rpa[6]) const {
+        for (const auto &a : addresses[setOf(rpa)])
+            if (memcmp(a, rpa, 6) == 0)
+                return true;
+        return false;
+    }
+    void note(const uint8_t rpa[6], uint32_t triedGeneration) {
+        if (triedGeneration != generation || (rpa[5] & 0xc0) != 0x40 || contains(rpa))
+            return;
+        const size_t set = setOf(rpa);
+        memcpy(addresses[set][nextWay[set] % kWays], rpa, 6);
+        nextWay[set] = uint8_t((nextWay[set] + 1) % kWays);
+    }
+};
+
 struct SwIrkTable {
     static constexpr size_t kCap = 16;
     SwIrkEntry entries[kCap];
+    RpaMisses misses;
     // The identity addresses bluetoothd has in the controller's Filter Accept List, from the controller's own answers.
     // bluetoothd adds an identity once and the device's RPA changes about every 15 minutes, so the RPA beside it has
     // to follow without another add from bluetoothd. Kept apart from entries: bluetoothd can add the address before
@@ -221,6 +253,7 @@ struct SwIrkTable {
 
     void clear() {
         memset(entries, 0, sizeof(entries));
+        misses.forget();
     }
 
     // A controller reset: its Filter Accept List is empty too.
@@ -346,6 +379,7 @@ struct SwIrkTable {
         if (SwIrkEntry *existing = findByIdentity(normType, idAddr)) {
             if (memcmp(existing->irk, irk, 16) != 0) {
                 memcpy(existing->irk, irk, 16);
+                misses.forget();
                 existing->hasRpa = false;
                 existing->falGaveUp = false;
             }
@@ -358,6 +392,7 @@ struct SwIrkTable {
                 e.idType = normType;
                 memcpy(e.idAddr, idAddr, 6);
                 memcpy(e.irk, irk, 16);
+                misses.forget();
                 return true;
             }
         }

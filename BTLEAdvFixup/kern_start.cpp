@@ -142,6 +142,8 @@ static constexpr uint32_t kExtraTimeoutMS = 1000;
 static mach_vm_address_t orig_pipe_io {};
 static mach_vm_address_t orig_init_pipe {};
 static mach_vm_address_t orig_init_pipe_config {};
+// Not retained: only compared, never used as an object. It's forgotten when another pipe is made at its address, and
+// every pipe is made through the hooks below, so a pipe that took over the address is never mistaken for it.
 static void *interruptPipe {};
 // Written when a command goes out (any thread) and read when an interrupt read is submitted or completes
 // (the USB workloop). lengthLock is a spinlock held only around the table itself: never across a USB
@@ -283,17 +285,21 @@ static void publishVerify(thread_call_param_t, thread_call_param_t) {
     }
 }
 
-// Intel's vendor ID is also on hubs and other devices. Without the controller's product name, it
-// must at least be a wireless controller (USB class 0xE0).
-static bool isIntelBluetooth(void *that) {
+// 0 when it isn't one, else how it was recognised (BTLEAdv::intelBluetoothMatch).
+static unsigned isIntelBluetooth(void *that) {
     auto *device = static_cast<IORegistryEntry *>(that);
-    auto *vendor = OSDynamicCast(OSNumber, device->getProperty("idVendor"));
-    if (!vendor || vendor->unsigned32BitValue() != 0x8087)
-        return false;
-    if (auto *name = OSDynamicCast(OSString, device->getProperty("USB Product Name")))
-        return name->isEqualTo("Bluetooth USB Host Controller");
-    auto *deviceClass = OSDynamicCast(OSNumber, device->getProperty("bDeviceClass"));
-    return deviceClass && deviceClass->unsigned32BitValue() == 0xE0;
+    auto number = [device](const char *key) {
+        auto *value = OSDynamicCast(OSNumber, device->getProperty(key));
+        return value ? int(value->unsigned32BitValue()) : -1;
+    };
+    const int vendor = number("idVendor");
+    if (vendor != 0x8087)
+        return 0;
+    auto *name = OSDynamicCast(OSString, device->getProperty("USB Product Name"));
+    if (name && name->isEqualTo("Bluetooth USB Host Controller"))
+        return BTLEAdv::intelBluetoothMatch(vendor, true, true, -1, -1, -1);
+    return BTLEAdv::intelBluetoothMatch(vendor, name != nullptr, false, number("bDeviceClass"), number("bDeviceSubClass"),
+                                        number("bDeviceProtocol"));
 }
 
 static IOReturn sendExtra(void *that, IOService *provider, const StandardUSB::DeviceRequest &request,
@@ -1022,8 +1028,16 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
 
 // The controller's events arrive on its interrupt IN pipe, and only the pipe object can be used
 // to wrap them, so it's remembered when it's created. Anything else on the bus is left alone.
+static void forgetInterruptPipe(void *that) {
+    void *expected = that;
+    __atomic_compare_exchange_n(&interruptPipe, &expected, nullptr, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
 static void captureInterruptPipe(void *that, StandardUSB::EndpointDescriptor const *descriptor, IOUSBHostDevice *device) {
-    if (!descriptor || !device || !isIntelBluetooth(device))
+    if (!descriptor || !device)
+        return;
+    const unsigned match = isIntelBluetooth(device);
+    if (!match)
         return;
     // The endpoint is picked apart by hand: StandardUSB::getEndpointType/getEndpointDirection are
     // exports of IOUSBHostFamily, and OpenCore's prelinker resolves them to 0 (RIP-relative
@@ -1031,7 +1045,8 @@ static void captureInterruptPipe(void *that, StandardUSB::EndpointDescriptor con
     // bEndpointAddress (offset 2, bit 7 = direction in), bmAttributes (offset 3, bits 0-1 = type).
     auto *bytes = reinterpret_cast<const uint8_t *>(descriptor);
     if (bytes[2] & 0x80 && (bytes[3] & 0x03) == 0x03) {
-        interruptPipe = that;
+        __atomic_store_n(&interruptPipe, that, __ATOMIC_RELEASE);
+        noteHook("BTLEAdvControllerMatch", match);
         // Shows in reports that the fix has a pipe to work with (#71).
         noteHook("BTLEAdvEventPipes", bumpCounter(eventPipes));
     }
@@ -1041,18 +1056,22 @@ static void captureInterruptPipe(void *that, StandardUSB::EndpointDescriptor con
 static bool patched_init_pipe(void *that, StandardUSB::EndpointDescriptor const *descriptor,
                               StandardUSB::SuperSpeedEndpointCompanionDescriptor const *companion, void *controller,
                               IOUSBHostDevice *device, void *interface, unsigned char a7, unsigned short a8) {
+    forgetInterruptPipe(that);
     const bool result = FunctionCast(patched_init_pipe, orig_init_pipe)(that, descriptor, companion, controller, device,
                                                                         interface, a7, a8);
-    captureInterruptPipe(that, descriptor, device);
+    if (result)     // one that failed is freed
+        captureInterruptPipe(that, descriptor, device);
     return result;
 }
 
 static bool patched_init_pipe_config(void *that, StandardUSB::EndpointDescriptor const *descriptor,
                                      StandardUSB::ConfigurationDescriptor const *config, void *controller,
                                      IOUSBHostDevice *device, void *interface, unsigned char a7, unsigned short a8) {
+    forgetInterruptPipe(that);
     const bool result = FunctionCast(patched_init_pipe_config, orig_init_pipe_config)(that, descriptor, config, controller,
                                                                                       device, interface, a7, a8);
-    captureInterruptPipe(that, descriptor, device);
+    if (result)     // one that failed is freed
+        captureInterruptPipe(that, descriptor, device);
     return result;
 }
 
@@ -1143,19 +1162,20 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                         size_t keyCount = 0;
                         bool cached = false;
                         IOSimpleLockLock(lengthLock);
-                        if (swIrkTable.findCachedRpa(rpas[ri]))
+                        const uint32_t generation = swIrkTable.misses.generation;
+                        if (swIrkTable.findCachedRpa(rpas[ri]) || swIrkTable.misses.contains(rpas[ri]))
                             cached = true;
                         else
                             keyCount = swIrkTable.snapshotKeys(keys, BTLEAdv::SwIrkTable::kCap);
                         IOSimpleLockUnlock(lengthLock);
                         if (!cached && keyCount) {
                             const int matched = BTLEAdv::SwIrkTable::matchSnapshot(keys, keyCount, rpas[ri]);
-                            if (matched >= 0) {
-                                IOSimpleLockLock(lengthLock);
-                                if (swIrkTable.commitResolvedRpa(keys[matched].idType, keys[matched].idAddr, rpas[ri]))
-                                    newlyResolved = true;
-                                IOSimpleLockUnlock(lengthLock);
-                            }
+                            IOSimpleLockLock(lengthLock);
+                            if (matched < 0)
+                                swIrkTable.misses.note(rpas[ri], generation);
+                            else if (swIrkTable.commitResolvedRpa(keys[matched].idType, keys[matched].idAddr, rpas[ri]))
+                                newlyResolved = true;
+                            IOSimpleLockUnlock(lengthLock);
                         }
                     }
                 } else if (event[2] == BTLEAdv::kLeSubEnhancedConnComplete && size >= 26 &&
@@ -1348,7 +1368,7 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
     bool lengthWrapped = false;
     DelayedCompletion *delayed = nullptr;
     bool poolFull = false;
-    if (completion && dataBuffer && lengthLock && that == interruptPipe) {
+    if (completion && dataBuffer && lengthLock && that == __atomic_load_n(&interruptPipe, __ATOMIC_ACQUIRE)) {
         const size_t bufferLength = dataBuffer->getLength();
         IOSimpleLockLock(lengthLock);
         // Read under the lock: a clock read before it can be older than an entry another thread queues meanwhile.

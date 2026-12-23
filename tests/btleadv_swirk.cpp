@@ -296,6 +296,53 @@ int main() {
         assert(q.take(cc, &len, 101, &own, &st) == 1 && !own.hasIdentity);
     }
 
+    // 10. An address that belongs to no key is tried once, until there is a new key.
+    {
+        BTLEAdv::SwIrkTable t {};
+        const uint8_t id[6] = {1, 2, 3, 4, 5, 6}, id2[6] = {9, 2, 3, 4, 5, 6};
+        uint8_t other[16];
+        for (int i = 0; i < 16; ++i)
+            other[i] = uint8_t(irkLe[i] ^ 0x5a);
+        const uint8_t a[6] = {1, 1, 1, 1, 1, 0x41}, notRpa[6] = {1, 1, 1, 1, 1, 0xc1}, zero[6] = {};
+        assert(!t.misses.contains(a) && t.add(0, id, irkLe));
+        t.misses.note(a, t.misses.generation);
+        t.misses.note(notRpa, t.misses.generation);
+        t.misses.note(zero, t.misses.generation);
+        assert(t.misses.contains(a) && !t.misses.contains(notRpa));
+        // The same key again changes nothing. A new key, or a new value of a key, may fit the address after all.
+        uint32_t before = t.misses.generation;
+        assert(t.add(0, id, irkLe) && t.misses.contains(a) && t.misses.generation == before);
+        assert(t.add(0, id, other) && !t.misses.contains(a) && t.misses.generation != before);
+        // An answer from the keys before that comes too late to count.
+        t.misses.note(a, before);
+        assert(!t.misses.contains(a));
+        t.misses.note(a, t.misses.generation);
+        before = t.misses.generation;
+        assert(t.add(1, id2, irkLe) && !t.misses.contains(a) && t.misses.generation != before);
+        // A key less can't make an address fit.
+        t.misses.note(a, t.misses.generation);
+        assert(t.remove(1, id2) && t.misses.contains(a));
+        t.clear();
+        assert(!t.misses.contains(a));
+        // Each of the 128 places is used, the oldest of a set goes first, and noting one twice takes one place.
+        for (unsigned set = 0; set < BTLEAdv::RpaMisses::kSets; ++set)
+            for (unsigned way = 0; way < BTLEAdv::RpaMisses::kWays; ++way) {
+                const uint8_t x[6] = {uint8_t(set), uint8_t(way), 7, 7, 7, 0x47};
+                t.misses.note(x, t.misses.generation);
+                t.misses.note(x, t.misses.generation);
+            }
+        for (unsigned set = 0; set < BTLEAdv::RpaMisses::kSets; ++set)
+            for (unsigned way = 0; way < BTLEAdv::RpaMisses::kWays; ++way) {
+                const uint8_t x[6] = {uint8_t(set), uint8_t(way), 7, 7, 7, 0x47};
+                assert(t.misses.contains(x));
+            }
+        const uint8_t fifth[6] = {3, 200, 7, 7, 7, 0x47}, oldest[6] = {3, 0, 7, 7, 7, 0x47}, next[6] = {3, 1, 7, 7, 7, 0x47};
+        t.misses.note(fifth, t.misses.generation);
+        assert(t.misses.contains(fifth) && !t.misses.contains(oldest) && t.misses.contains(next));
+        // It never hides a device: only addresses that fit no key are noted.
+        assert(t.add(0, id, irkLe) && t.commitResolvedRpa(0, id, a) && t.findCachedRpa(a) && !t.misses.contains(a));
+    }
+
     std::puts("PASS: btleadv_swirk");
     return 0;
 }

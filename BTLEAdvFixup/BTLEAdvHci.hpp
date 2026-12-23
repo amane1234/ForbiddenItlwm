@@ -189,6 +189,20 @@ inline void notePrivacy(PrivacyStats &p, const uint8_t *hci, size_t length) {
         if (!p.resolutionEnabled && p.resolvingAdds) ++p.connectsWithoutResolution;
     }
 }
+
+// Whether a USB device is an Intel Bluetooth controller, from its descriptors: 0 no, 1 by the name macOS gives it, 2 by
+// its USB class. Intel's vendor ID is also on hubs and other devices. With another name the class has to be the one for
+// Bluetooth controllers in full: wireless controller, RF, Bluetooth (E0/01/01). A value the device doesn't show is -1.
+inline unsigned intelBluetoothMatch(int vendor, bool hasName, bool usualName, int usbClass, int subClass, int protocol) {
+    if (vendor != 0x8087)
+        return 0;
+    if (hasName && usualName)
+        return 1;
+    if (usbClass != 0xe0)
+        return 0;
+    return !hasName || (subClass == 1 && protocol == 1) ? 2 : 0;
+}
+
 // Whether bluetoothd is scanning, and whether that scan uses the Filter Accept List. The controller refuses LE Set
 // Address Resolution Enable (0x0c) during any scan, and changes to the list during a scan that uses it, so the commands
 // this kext still owes the controller wait for a moment when neither runs. Advertising and connecting can make it
