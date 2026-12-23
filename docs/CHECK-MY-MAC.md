@@ -67,5 +67,15 @@ attach to your post in [discussion #98](https://github.com/retropineaple/Forbidd
 - **Safety:** the script stops itself on deep recursion or after 120 s, so a bug can't fill memory and swap.
 - **Pattern table:** it is generated from `BTLEAdvFixup/BTLEAdvPatches.hpp`. Run `python3 tools/gen_check_my_mac.py`
   after changing a pattern. `tools/test_awdl.py` fails if the table is stale.
+- **Patterns for a new build:** on a Mac with that build, or with a bluetoothd taken from its installer
+  (`--binary FILE`), run:
+  ```sh
+  python3 tools/btleadv_sites.py
+  ```
+  It only reads the file. For each site it says which pattern matches (`known`), or shows that it found the same code
+  with other distances (`NEW`), or that it needs a person (`MISSING`). `--apply --name 2675` writes the new patterns to
+  `BTLEAdvPatches.hpp` and regenerates the table here. Then add the build to `tools/test_awdl.py`, and new IRK patterns
+  also to `tests/btleadv_irk_patterns.py`. A match doesn't show that Bluetooth works: test it on the hardware. Don't put
+  a bluetoothd into the repository, it's Apple's.
 - **Driver values:** the expected values in `%EXPECT` must match `ForbiddenItlwm/AirportItlwmV2.cpp` and
   `AWDLBuildGuard.cpp`.

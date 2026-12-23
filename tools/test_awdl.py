@@ -142,6 +142,11 @@ else:
     if not os.environ.get("FORBIDDEN_SKIP_LOCALKEYS") and build.startswith("25"):
         subprocess.run(["python3", str(root / "tests/btleadv_localkeys.py")], check=True)
         subprocess.run(["python3", str(root / "tests/btleadv_irk_patterns.py")], check=True)
+# The finder of those sites, on made-up files, and then on the bluetoothd installed here. A build it has no answer for is
+# only reported; status 3 means it came to something else than a known pattern.
+subprocess.run(["python3", str(root / "tests/btleadv_sites.py")], check=True)
+if subprocess.run(["python3", str(root / "tools/btleadv_sites.py")]).returncode == 3:
+    raise SystemExit("tools/btleadv_sites.py disagrees with BTLEAdvPatches.hpp on this Mac's bluetoothd")
 # The same-channel probe model and its source pins (PR #47); it builds its own test (audit T02).
 subprocess.run(["python3", str(root / "tests/portable_rx/test-samech.py")], check=True)
 # PR #50: the idle receive-peer handoff (-itlawdlpeerhandoff), its helper and its ADDBA dispatch.
