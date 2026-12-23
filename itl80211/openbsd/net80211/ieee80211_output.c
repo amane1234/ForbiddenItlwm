@@ -2208,6 +2208,17 @@ ieee80211_get_action(struct ieee80211com *ic, struct ieee80211_node *ni,
 			break;
 		}
 		break;
+	case IEEE80211_CATEG_HT:
+		if (action == IEEE80211_ACTION_SM_PWRSAVE &&
+		    (m = ieee80211_getmgmt(MBUF_DONTWAIT, MT_DATA, 3)) != NULL) {
+			u_int8_t *frm = mtod(m, u_int8_t *);
+			frm[0] = categ;
+			frm[1] = action;
+			frm[2] = arg & 0x3;	/* SM Power Control */
+			mbuf_pkthdr_setlen(m, 3);
+			mbuf_setlen(m, 3);
+		}
+		break;
 	}
 	return m;
 }

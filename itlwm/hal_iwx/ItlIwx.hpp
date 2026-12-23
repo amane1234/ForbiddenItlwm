@@ -345,6 +345,10 @@ public:
     static void    iwx_join_scan_abort(struct ieee80211com *);
     static void    csaTimeout(void *);
     static void    csaPmTimeout(void *);
+    static void    btCoexTimeout(void *);
+    void   iwx_rx_bt_coex_notif(struct iwx_softc *, struct iwx_rx_packet *);
+    void   btCoexUpdate(struct iwx_softc *);
+    void   btCoexTxDone(struct iwx_softc *, struct iwx_tx_data *, bool);
     void   iwx_rx_csa_start(struct iwx_softc *, struct iwx_rx_packet *);
     void   iwx_rx_csa_error(struct iwx_softc *, struct iwx_rx_packet *);
     int     iwx_sta_rx_agg(struct iwx_softc *, struct ieee80211_node *, uint8_t,

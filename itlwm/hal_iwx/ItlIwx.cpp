@@ -125,6 +125,7 @@ extern bool itlAWDLDefaults();
 #include <ItlStaPower.hpp>
 #include <ItlAmsduTx.hpp>
 #include <ItlPnvm.hpp>
+#include <ItlBtCoex.hpp>
 // Boot flags of the power management (read once when the driver starts, see docs/BOOT-FLAGS.md):
 //   -itlwmnopsm   without it the firmware may put the radio to sleep between packets while connected (power management,
 //                 as Linux's default). With it the firmware keeps the radio awake, as in earlier releases.
@@ -147,6 +148,17 @@ static bool itlBfFlag = true, itlDtimSkipFlag = true;
 //                 Announcement), the PHY context follows it instead of waiting for the missed beacons and a rescan.
 static bool itlCsaFlag = true;
 static CTimeout *csaTimer, *csaPmTimer;
+//   -itlwmbtcoex  with it the driver reacts to how busy the firmware says Bluetooth is while connected on 2.4 GHz, as
+//                 Linux does (ItlBtCoex.hpp). Without it, as before, it only sets the coexistence mode at start.
+static bool itlBtCoexFlag = false;
+static CTimeout *btCoexTimer;
+static ItlBtCoex::Notif btCoexNotif;        // the firmware's last report
+static ItlBtCoex::SmpsLink btCoexSmps;
+static struct iwx_bt_coex_ci_cmd btCoexCi;  // what the firmware has
+static bool btCoexReducedTxp;
+static bool btCoexChainsDue;                // the access point acknowledged a change: the receive chains follow
+static int btCoexRssi;                      // smoothed, dBm; 0 = none yet
+static uint32_t btCoexNotifs, btCoexSmpsSent, btCoexSmpsAcked, btCoexSmpsFailed, btCoexErrors;
 static struct ieee80211_channel *csaChan;
 // True from the announcement to the switch: the power management is off meanwhile (the radio has to be awake for the
 // firmware to follow the access point, as Linux does it), see itlPsmWanted().
@@ -10063,6 +10075,7 @@ static void awdlStopTimers()
     timeout_free(&mccProbeTimer);
     timeout_free(&csaTimer);
     timeout_free(&csaPmTimer);
+    timeout_free(&btCoexTimer);
     timeout_free(&rfkillPollTimer);
     task_del(systq, &awdlSchedFollowTaskEntry);
     task_del(systq, &awdlCoexTxTaskEntry);
@@ -14740,6 +14753,8 @@ iwx_rx_tx_cmd_single(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
         awdlTxLog("single-frame firmware completion queue %d status %d\n", awdlMonitorQueue, status);
     }
     txfail = (status != IWX_TX_STATUS_SUCCESS);
+    if (!coexFrame && !burstFrame && btCoexSmps.inFlight)
+        btCoexTxDone(sc, txd, !txfail);
     
     if (txfail) {
         // Unanswered probes are expected and would flush the startup log.
@@ -15569,7 +15584,9 @@ iwx_phy_ctxt_cmd_v3(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
      * between the two antennas is sufficiently different to impact
      * performance.
      */
-    if (active_cnt == 1 && iwx_num_of_ant(iwx_fw_valid_rx_ant(sc)) != 1) {
+    // Not while Bluetooth needs the other antenna (iwl_mvm_rx_diversity_allowed).
+    if (active_cnt == 1 && iwx_num_of_ant(iwx_fw_valid_rx_ant(sc)) != 1 &&
+        !(ctxt == &sc->sc_phyctxt[0] && btCoexSmps.applied != ItlBtCoex::Smps::Off)) {
         idle_cnt = 2;
         active_cnt = 2;
     }
@@ -15636,6 +15653,8 @@ iwx_phy_ctxt_cmd(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
 {
     XYLog("%s\n", __FUNCTION__);
     awdlPhyBuildingId = ctxt ? int(ctxt->id) : -1;
+    if (ctxt == &sc->sc_phyctxt[0])
+        ItlBtCoex::chainsFor(btCoexSmps.applied, chains_static, chains_dynamic);
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwx_phy_context_cmd_v1 cmd;
     uint8_t active_cnt, idle_cnt;
@@ -17352,6 +17371,158 @@ csaPmTimeout(void *arg)
         return;
     }
     that->iwx_power_refresh(sc);
+}
+
+// Forgets what the access point and the firmware were told about Bluetooth. `firmware`: it (re)starts, so its last
+// report and its channel table are gone as well.
+static void btCoexReset(bool firmware)
+{
+    btCoexSmps.reset();
+    btCoexReducedTxp = false;
+    btCoexChainsDue = false;
+    btCoexRssi = 0;
+    if (firmware) {
+        btCoexNotif = ItlBtCoex::Notif{};
+        memset(&btCoexCi, 0, sizeof(btCoexCi));
+    }
+}
+
+static int btCoexSetReducedTxp(ItlIwx *that, struct iwx_softc *sc, bool on)
+{
+    struct iwx_bt_coex_reduced_txp_update_cmd cmd = {};
+    cmd.reduced_txp = htole32(IWX_STATION_ID | (on ? IWX_BT_REDUCED_TX_POWER_BIT : 0));
+    const int err = that->iwx_send_cmd_pdu(sc, IWX_BT_COEX_UPDATE_REDUCED_TXP, IWX_CMD_ASYNC, sizeof(cmd), &cmd);
+    if (err)
+        ++btCoexErrors;
+    else
+        btCoexReducedTxp = on;
+    return err;
+}
+
+void ItlIwx::
+iwx_rx_bt_coex_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt)
+{
+    if (!ItlBtCoex::parse(pkt->data, iwx_rx_packet_payload_len(pkt), btCoexNotif))
+        return;
+    ++btCoexNotifs;
+    // Commands wait for their answer, which this thread delivers: the rest runs from the timer.
+    if (btCoexTimer && !(sc->sc_flags & IWX_FLAG_SHUTDOWN))
+        timeout_add_msec(&btCoexTimer, 1);
+}
+
+// The transmit status of the frame that told the access point about our SM power save.
+void ItlIwx::
+btCoexTxDone(struct iwx_softc *sc, struct iwx_tx_data *txd, bool acked)
+{
+    uint8_t body[3];    // the 802.11 header is in the command, not here
+    if (txd->type != IEEE80211_FC0_TYPE_MGT || txd->m == NULL || mbuf_pkthdr_len(txd->m) != sizeof(body) ||
+        mbuf_copydata(txd->m, 0, sizeof(body), body) || body[0] != IEEE80211_CATEG_HT ||
+        body[1] != IEEE80211_ACTION_SM_PWRSAVE)
+        return;
+    ++(acked ? btCoexSmpsAcked : btCoexSmpsFailed);
+    if (btCoexSmps.onResult(body[2], acked) && btCoexTimer) {
+        btCoexChainsDue = true;
+        timeout_add_msec(&btCoexTimer, 1);
+    }
+}
+
+void ItlIwx::
+btCoexTimeout(void *arg)
+{
+    struct iwx_softc *sc = (struct iwx_softc *)arg;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                btCoexTimeout(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+    if (awdlStopping || (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL)))
+        return;
+    const int generation = sc->sc_generation;
+    if (itlBtCoexFlag && ItlAWDL::btCoexModeFor(awdlBtCoexRequest, IWX_BT_COEX_NW) == IWX_BT_COEX_NW)
+        that->btCoexUpdate(sc);
+    char state[192];
+    snprintf(state, sizeof(state), "%s activity=%u lut=%u/%u notifs=%u smps=%u sent=%u acked=%u failed=%u txp=%u errors=%u",
+             itlBtCoexFlag ? "on" : "off", btCoexNotif.activity, btCoexNotif.primaryLut, btCoexNotif.secondaryLut,
+             btCoexNotifs, unsigned(btCoexSmps.applied), btCoexSmpsSent, btCoexSmpsAcked, btCoexSmpsFailed,
+             btCoexReducedTxp ? 1 : 0, btCoexErrors);
+    IORegistryEntry::getRegistryRoot()->setProperty("ITLBtCoexState", state);
+    // While Bluetooth is on: the signal, the channel or its width may change without another report, and an
+    // unanswered frame is sent again.
+    if (itlBtCoexFlag && generation == sc->sc_generation && !awdlStopping && !(sc->sc_flags & IWX_FLAG_SHUTDOWN) &&
+        sc->sc_ic.ic_state == IEEE80211_S_RUN &&
+        (btCoexNotif.activity != ItlBtCoex::kOff || btCoexSmps.applied != ItlBtCoex::Smps::Off))
+        timeout_add_msec(&btCoexTimer, 2000);
+}
+
+// iwl_mvm_bt_coex_notif_handle() for the one station there is. In the gate, from the timer.
+void ItlIwx::
+btCoexUpdate(struct iwx_softc *sc)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
+    const int generation = sc->sc_generation;
+    auto associated = [&] {
+        return generation == sc->sc_generation && ic->ic_opmode == IEEE80211_M_STA && ic->ic_state == IEEE80211_S_RUN &&
+            in != NULL && in == (struct iwx_node *)ic->ic_bss && in->in_phyctxt == &sc->sc_phyctxt[0] &&
+            in->in_phyctxt->channel != NULL && awdlCoexStationTransitionGen != sc->sc_generation;
+    };
+    if (!associated())
+        return;
+    if (btCoexChainsDue) {
+        btCoexChainsDue = false;
+        if (iwx_phy_ctxt_update(sc, in->in_phyctxt, in->in_phyctxt->channel, 2, 2, 0))
+            ++btCoexErrors;
+        if (!associated())
+            return;
+    }
+    struct ieee80211_channel *chan = in->in_phyctxt->channel;
+    const bool on2GHz = IEEE80211_IS_CHAN_2GHZ(chan);
+    const unsigned phyId = in->in_phyctxt->id;
+
+    // iwlwifi doesn't send these two from AX210 on.
+    if (sc->sc_device_family < IWX_DEVICE_FAMILY_AX210) {
+        const int rssi = in->in_ni.ni_rssi ? int(in->in_ni.ni_rssi) + IWX_MIN_DBM : -100;
+        btCoexRssi = btCoexRssi ? (btCoexRssi * 3 + rssi) / 4 : rssi;
+        const uint32_t lut = le32toh(btCoexCi.primary_ch_phy_id) == phyId ? btCoexNotif.primaryLut :
+            uint32_t(ItlBtCoex::kTxDisallowed);
+        const bool reduced = ItlBtCoex::reducedTxPower(btCoexNotif, lut, on2GHz, btCoexRssi, btCoexReducedTxp);
+        if (reduced != btCoexReducedTxp)
+            (void)btCoexSetReducedTxp(this, sc, reduced);
+        struct iwx_bt_coex_ci_cmd ci = {};
+        if (on2GHz) {
+            const bool wide = in->in_ni.ni_chw >= IEEE80211_CHAN_WIDTH_40;
+            const unsigned side = !wide ? 0 : in->in_ni.ni_chan->ic_center_freq1 > chan->ic_freq ? 2 : 1;
+            ci.bt_primary_ci = htole64(ItlBtCoex::channelMask(ieee80211_chan2ieee(ic, chan), side));
+            ci.primary_ch_phy_id = htole32(phyId);
+        }
+        if (memcmp(&ci, &btCoexCi, sizeof(ci))) {
+            const int err = iwx_send_cmd_pdu(sc, IWX_BT_COEX_CI, 0, sizeof(ci), &ci);
+            if (generation != sc->sc_generation)
+                return;
+            btCoexCi = ci;      // as iwlwifi, also when it failed: not the same command over and over
+            if (err)
+                ++btCoexErrors;
+            if (!associated())
+                return;
+        }
+    }
+
+    const bool usable = on2GHz && (in->in_ni.ni_flags & IEEE80211_NODE_HT) && iwx_mimo_enabled(sc) &&
+        iwx_num_of_ant(iwx_fw_valid_rx_ant(sc)) > 1;
+    const ItlBtCoex::Smps want = ItlBtCoex::wantedSmps(btCoexNotif, usable,
+        isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_COEX_SCHEMA_2), phyId);
+    if (btCoexSmps.next(want, awdlUptimeUS() / 1000)) {
+        const uint8_t control = uint8_t(btCoexSmps.pending);
+        ++btCoexSmpsSent;
+        if (IEEE80211_SEND_ACTION(ic, &in->in_ni, IEEE80211_CATEG_HT, IEEE80211_ACTION_SM_PWRSAVE, control)) {
+            ++btCoexSmpsFailed;
+            (void)btCoexSmps.onResult(control, false);
+        }
+    }
 }
 
 // Forgets a channel switch in progress: it belongs to the access point and the firmware run it was announced in.
@@ -24586,6 +24757,10 @@ iwx_newstate_task(void *psc)
             case IEEE80211_S_RUN:
                 // A channel switch this access point announced must not move the next one's PHY context.
                 csaReset(sc);
+                // The next access point knows nothing of this one's SM power save, and gets its own transmit power.
+                if (btCoexReducedTxp)
+                    (void)btCoexSetReducedTxp(that, sc, false);
+                btCoexReset(false);
                 // The follower's session goes first: removing a binding with a session still on it asserts
                 // the firmware. Ticks stay off until the station is up again (awdlCoexStationTransitionGen).
                 (void)that->awdlSchedSpCancel(sc);
@@ -24679,6 +24854,8 @@ out:
                 awdlCoexStationTransitionOwner == stationTransition.owner) {
                 awdlCoexStationReadyGen = generation;
                 stationTransition.finish();
+                if (itlBtCoexFlag && btCoexTimer)
+                    timeout_add_msec(&btCoexTimer, 1);
                 // Probe failure never fails Wi-Fi. A concurrent exit cancels and
                 // waits for this add just like any other listener operation.
                 if (awdlCoexProbe && awdlCoexWant)
@@ -24886,6 +25063,7 @@ iwx_send_bt_init_conf(struct iwx_softc *sc)
 {
     XYLog("%s\n", __FUNCTION__);
     struct iwx_bt_coex_cmd bt_cmd;
+    btCoexReset(true);
     
     // The default was IWX_BT_COEX_WIFI with no modules (OpenBSD's choice), which starves Bluetooth on a shared
     // antenna: on an AX201, A2DP queue overruns and Bluetooth audio dropouts whenever the station was busy.
@@ -26073,6 +26251,9 @@ iwx_stop(struct _ifnet *ifp)
     iwx_del_task(sc, systq, &sc->mac_ctxt_task);
     iwx_del_task(sc, systq, &sc->chan_ctxt_task);
     csaReset(sc);
+    if (btCoexTimer)
+        timeout_del(&btCoexTimer);
+    btCoexReset(true);
     KASSERT(sc->task_refs.refs >= 1, "sc->task_refs.refs >= 1");
     //    refcnt_finalize(&sc->task_refs, "iwxstop");
     
@@ -26768,6 +26949,10 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_MFUART_LOAD_NOTIFICATION:
                 break;
                 
+            case IWX_BT_PROFILE_NOTIFICATION:
+                iwx_rx_bt_coex_notif(sc, pkt);
+                break;
+
             case IWX_ALIVE: {
                 struct iwx_alive_resp_v4 *resp4;
                 struct iwx_alive_resp_v5 *resp5;
@@ -26879,6 +27064,8 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_REMOVE_STA:
             case IWX_TXPATH_FLUSH:
             case IWX_BT_CONFIG:
+            case IWX_BT_COEX_CI:
+            case IWX_BT_COEX_UPDATE_REDUCED_TXP:
             case IWX_MCC_UPDATE_CMD:
             case IWX_TIME_EVENT_CMD:
             case IWX_STATISTICS_CMD:
@@ -29091,6 +29278,8 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         timeout_set(&mccProbeTimer, mccProbeTimeout, sc);
         timeout_set(&csaTimer, csaTimeout, sc);
         timeout_set(&csaPmTimer, csaPmTimeout, sc);
+        timeout_set(&btCoexTimer, btCoexTimeout, sc);
+        itlBtCoexFlag = PE_parse_boot_argn("-itlwmbtcoex", &dummy, sizeof(dummy));
         timeout_set(&rfkillPollTimer, rfkillPollTimeout, sc);
         rfkillReportPower = PE_parse_boot_argn("-itlwmrfkillpower", &dummy, sizeof(dummy));
         itlPsmFlag = !PE_parse_boot_argn("-itlwmnopsm", &dummy, sizeof(dummy));

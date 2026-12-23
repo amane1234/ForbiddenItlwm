@@ -1397,6 +1397,7 @@ enum iwx_msix_ivar_for_cause {
 #define IWX_UCODE_TLV_CAPA_CS_MODIFY                49
 #define IWX_UCODE_TLV_CAPA_SET_LTR_GEN2             50
 #define IWX_UCODE_TLV_CAPA_SET_PPAG                 52
+#define IWX_UCODE_TLV_CAPA_COEX_SCHEMA_2        45
 #define IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD         54
 #define IWX_UCODE_TLV_CAPA_EXTENDED_DTS_MEASURE        64
 #define IWX_UCODE_TLV_CAPA_SHORT_PM_TIMEOUTS        65
@@ -1953,6 +1954,7 @@ struct iwx_tx_queue_cfg_rsp {
 #define IWX_BT_COEX_PROT_ENV    0xcd
 #define IWX_BT_PROFILE_NOTIFICATION    0xce
 #define IWX_BT_COEX_CI    0x5d
+#define IWX_BT_COEX_UPDATE_REDUCED_TXP    0x5c
 
 #define IWX_REPLY_SF_CFG_CMD        0xd1
 #define IWX_REPLY_BEACON_FILTERING_CMD    0xd2
@@ -7846,6 +7848,26 @@ struct iwx_bt_coex_cmd {
     uint32_t mode;
     uint32_t enabled_modules;
 } __packed; /* BT_COEX_CMD_API_S_VER_6 */
+
+/**
+ * struct iwx_bt_coex_ci_cmd - Bluetooth channels to avoid, for each PHY context on 2.4 GHz
+ */
+struct iwx_bt_coex_ci_cmd {
+    uint64_t bt_primary_ci;
+    uint32_t primary_ch_phy_id;
+    uint64_t bt_secondary_ci;
+    uint32_t secondary_ch_phy_id;
+} __packed; /* BT_CI_MSG_API_S_VER_2 */
+
+#define IWX_BT_REDUCED_TX_POWER_BIT    (1 << 7)
+
+/**
+ * struct iwx_bt_coex_reduced_txp_update_cmd - lower transmit power to one station
+ * @reduced_txp: the station, with %IWX_BT_REDUCED_TX_POWER_BIT to turn it on
+ */
+struct iwx_bt_coex_reduced_txp_update_cmd {
+    uint32_t reduced_txp;
+} __packed; /* BT_COEX_UPDATE_REDUCED_TX_POWER_API_S_VER_1 */
 
 
 /*

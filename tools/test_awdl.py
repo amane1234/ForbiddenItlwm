@@ -34,6 +34,12 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-power-") as directory:
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
                     str(root / "tests" / "power_request.cpp"), "-o", str(output)], check=True)
     subprocess.run([str(output)], check=True)
+# Sharing the 2.4 GHz antenna with Bluetooth (-itlwmbtcoex).
+with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-btcoex-") as directory:
+    output = Path(directory) / "bt_coex"
+    subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
+                    str(root / "tests" / "bt_coex.cpp"), "-o", str(output)], check=True)
+    subprocess.run([str(output)], check=True)
 # No two-stream HT rates for an access point in static SM power save (iwlwifi's rs_fw_set_supp_rates).
 with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tlc-") as directory:
     output = Path(directory) / "tlc_rates"
