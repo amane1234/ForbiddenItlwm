@@ -194,6 +194,7 @@ with tempfile.TemporaryDirectory(prefix="forbidden-lqm-") as directory:
     subprocess.run([output], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_tx_park.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_amsdu_send.py")], check=True)
+subprocess.run(["python3", str(root / "tests/iwx_ba_sessions.py")], check=True)
 
 # Plain LAR policy (#149): no firmware country override or source 9, beacon hints and channel substitution intact.
 subprocess.run(["python3", str(root / "tests/country_lar_policy.py")], check=True)
