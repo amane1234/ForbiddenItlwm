@@ -14,6 +14,35 @@ const FC1_ORDER: u8 = 0x80;
 /// The length of a header without address 4, QoS and HT control fields
 pub(crate) const HEADER: usize = 24;
 
+/// Takes a TLV of AWDL off the front of `rest`: a type byte, a 16-bit length and the value. None, with `rest` as it was,
+/// when what is left isn't a whole one.
+pub(crate) fn take_tlv<'a>(rest: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
+    let (&[ty, low, high], after) = rest.split_first_chunk()?;
+    let (value, after) = after.split_at_checked(usize::from(u16::from_le_bytes([low, high])))?;
+    *rest = after;
+    Some((ty, value))
+}
+
+/// Takes an information element off the front of `rest`: the ID, a length byte and the body. None as above.
+pub(crate) fn take_element<'a>(rest: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
+    let (&[id, length], after) = rest.split_first_chunk()?;
+    let (body, after) = after.split_at_checked(usize::from(length))?;
+    *rest = after;
+    Some((id, body))
+}
+
+/// Moves the header, the first `length` bytes of `frame`, `by` bytes towards the end, over what is behind it. None, with
+/// nothing changed, when the frame is too short.
+pub(crate) fn move_header(frame: &mut [u8], length: usize, by: usize) -> Option<()> {
+    let front = frame.get_mut(..length + by)?;
+    // from the end, because the old and the new place overlap
+    for i in (0..length).rev() {
+        let byte = *front.get(i)?;
+        *front.get_mut(i + by)? = byte;
+    }
+    Some(())
+}
+
 /// The 16-bit field at `at`, or None when the bytes end before
 pub(crate) fn le16_at(b: &[u8], at: usize) -> Option<u16> {
     b.get(at..)?.first_chunk::<2>().map(|b| u16::from_le_bytes(*b))

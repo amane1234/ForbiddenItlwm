@@ -6,7 +6,7 @@
 //! header and the IV must be in the bytes passed.
 
 use crate::dot11::{
-    header_length, tid, FC1_MORE_DATA, FC1_PROTECTED, FC1_PWR_MGT, FC1_RETRY, HEADER, TYPE_DATA, TYPE_MASK,
+    header_length, move_header, tid, FC1_MORE_DATA, FC1_PROTECTED, FC1_PWR_MGT, FC1_RETRY, HEADER, TYPE_DATA, TYPE_MASK,
 };
 use crate::ffi::{Bytes, BytesMut, Out};
 
@@ -66,9 +66,13 @@ fn hwdecrypt(frame: &mut [u8], tkip: bool, same_pn: bool, tids: &mut [u64; 16], 
     if pn < *last || (pn == *last && !same_pn) {
         return HWDECRYPT_REPLAY;
     }
+    if let Some(flags) = frame.get_mut(1) {
+        *flags &= !FC1_PROTECTED;
+    }
+    if move_header(frame, header_length(fc), IV_SIZE).is_none() {
+        return HWDECRYPT_BAD;
+    }
     *last = pn;
-    frame[1] &= !FC1_PROTECTED;
-    frame.copy_within(0..header_length(fc), IV_SIZE);
     IV_SIZE as i32
 }
 

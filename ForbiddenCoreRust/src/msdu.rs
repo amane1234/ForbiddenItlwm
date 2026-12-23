@@ -64,7 +64,8 @@ fn next_subframe(
     let mut strip = 0;
     if let Some(t) = front.last_chunk::<SNAP_FRAME>().and_then(snap_type) {
         front[12..14].copy_from_slice(&t);
-        front.copy_within(..ETHERNET, SNAP_FRAME);
+        let ethernet = *front.first_chunk::<ETHERNET>()?;
+        front[SNAP_FRAME..].copy_from_slice(&ethernet);
         strip = SNAP_FRAME;
         length -= SNAP_FRAME;
     }

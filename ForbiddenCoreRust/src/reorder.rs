@@ -188,6 +188,29 @@ impl ReorderBuffer {
             PLACE_STORE
         }
     }
+
+    fn release(&self, nssn: u16) -> Release {
+        Release { next: self.head_sn, nssn, behind: is_sn_less(nssn, self.head_sn, self.buf_size) }
+    }
+
+    /// itl_reorder_expired()
+    fn expired(&self, used: u64, expired: u64) -> Option<u16> {
+        let mut release_to = None;
+        let mut follows = false;
+        for i in 0..self.buf_size.min(SLOTS) {
+            let Some(slot) = self.slot(self.head_sn.wrapping_add(i)) else { break };
+            if used >> slot & 1 == 0 {
+                follows = false;
+                continue;
+            }
+            if !follows && expired >> slot & 1 == 0 {
+                break;
+            }
+            follows = true;
+            release_to = Some(self.head_sn.wrapping_add(i + 1) & 0xfff);
+        }
+        release_to
+    }
 }
 
 /// The 802.11 header (`frame`) and the descriptor. None: a group frame, a data frame without QoS or without data, or
@@ -300,7 +323,7 @@ pub extern "C" fn itl_reorder_place(buf: Option<&mut ReorderBuffer>, f: Option<&
 #[no_mangle]
 pub extern "C" fn itl_reorder_release_begin(buf: Option<&ReorderBuffer>, nssn: u16, out: Option<Out<Release>>) {
     if let (Some(buf), Some(out)) = (buf, out) {
-        out.write(Release { next: buf.head_sn, nssn, behind: is_sn_less(nssn, buf.head_sn, buf.buf_size) });
+        out.write(buf.release(nssn));
     }
 }
 
@@ -340,21 +363,7 @@ pub extern "C" fn itl_reorder_expired(
     sn: Option<Out<u16>>,
 ) -> bool {
     let (Some(buf), Some(sn)) = (buf, sn) else { return false };
-    let mut release_to = None;
-    let mut follows = false;
-    for i in 0..buf.buf_size.min(SLOTS) {
-        let Some(slot) = buf.slot(buf.head_sn.wrapping_add(i)) else { break };
-        if used >> slot & 1 == 0 {
-            follows = false;
-            continue;
-        }
-        if !follows && expired >> slot & 1 == 0 {
-            break;
-        }
-        follows = true;
-        release_to = Some(buf.head_sn.wrapping_add(i + 1) & 0xfff);
-    }
-    match release_to {
+    match buf.expired(used, expired) {
         Some(v) => {
             sn.write(v);
             true
@@ -403,10 +412,7 @@ mod tests {
     }
 
     fn release(b: &mut ReorderBuffer, nssn: u16, stored: &mut [u16; 64]) -> (Vec<i32>, i32) {
-        let mut r = MaybeUninit::uninit();
-        itl_reorder_release_begin(Some(b), nssn, Some(&mut r));
-        // SAFETY: written above
-        let mut r = unsafe { r.assume_init() };
+        let mut r = b.release(nssn);
         let (mut slots, mut n) = (vec![], 0);
         loop {
             let slot = itl_reorder_release_next(Some(b), Some(&mut r), n);
@@ -460,15 +466,9 @@ mod tests {
     #[test]
     fn expiry() {
         let b = buffer(62, 64);
-        let run = |used, expired| {
-            let mut sn = MaybeUninit::new(0xffff);
-            let r = itl_reorder_expired(Some(&b), used, expired, Some(&mut sn));
-            // SAFETY: initialised above
-            r.then_some(unsafe { sn.assume_init() })
-        };
-        assert_eq!(run(1 << 63 | 1 | 1 << 3, 1 << 63), Some(65)); // 63 waited too long, 64 follows, 67 is after a hole
-        assert_eq!(run(1 << 63 | 1, 1), None); // the first frame didn't
-        assert_eq!(run(0, 0), None);
+        assert_eq!(b.expired(1 << 63 | 1 | 1 << 3, 1 << 63), Some(65)); // 63 waited too long, 64 follows, 67 is after a hole
+        assert_eq!(b.expired(1 << 63 | 1, 1), None); // the first frame didn't
+        assert_eq!(b.expired(0, 0), None);
     }
 
     #[test]

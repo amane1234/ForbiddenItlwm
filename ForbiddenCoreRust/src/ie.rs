@@ -7,6 +7,7 @@
 //! The two C loops differ only in what they look for, so `beacon` selects the extra elements of the first (SSID, CSA,
 //! DS parameters, ERP, RSN, RSNXE, TIM, the WPA vendor element) and its stricter HT operation check.
 
+use crate::dot11::take_element;
 use crate::ffi::{Bytes, Out};
 
 const SSID: u8 = 0;
@@ -88,17 +89,11 @@ pub fn scan(data: &[u8], beacon: bool, chan: u8) -> IeScan {
         dtim_period: 0,
         toosmall: 0,
     };
-    let len = data.len();
-    let mut pos = 0;
-    while pos + 2 <= len {
-        let count = usize::from(data[pos + 1]);
-        if pos + 2 + count > len {
-            r.toosmall += 1;
-            break;
-        }
-        let at = pos as u32;
-        let body = &data[pos + 2..pos + 2 + count];
-        match data[pos] {
+    let mut rest = data;
+    loop {
+        let at = (data.len() - rest.len()) as u32;
+        let Some((id, body)) = take_element(&mut rest) else { break };
+        match id {
             RATES => r.rates = at,
             XRATES => r.xrates = at,
             EDCAPARMS => r.edca = at,
@@ -109,64 +104,52 @@ pub fn scan(data: &[u8], beacon: bool, chan: u8) -> IeScan {
             CSA if beacon => r.csa = at,
             RSN if beacon => r.rsn = at,
             RSNXE if beacon => r.rsnxe = at,
-            DSPARMS if beacon => {
-                if count < 1 {
-                    r.toosmall += 1;
-                } else {
-                    r.chan = body[0];
-                }
-            }
-            ERP if beacon => {
-                if count < 1 {
-                    r.toosmall += 1;
-                } else {
-                    r.erp = body[0];
-                }
-            }
-            HTOP => {
-                if !beacon {
+            DSPARMS if beacon => match body {
+                [chan, ..] => r.chan = *chan,
+                [] => r.toosmall += 1,
+            },
+            ERP if beacon => match body {
+                [erp, ..] => r.erp = *erp,
+                [] => r.toosmall += 1,
+            },
+            HTOP if beacon => match body.first_chunk::<22>() {
+                Some(&[chan, ..]) => {
                     r.htop = at;
-                } else if count < 22 {
-                    r.toosmall += 1;
-                } else {
-                    r.htop = at;
-                    r.chan = body[0];
+                    r.chan = chan;
                 }
-            }
+                None => r.toosmall += 1,
+            },
+            HTOP => r.htop = at,
             TIM if beacon => {
-                if count > 3 {
-                    r.dtim_count = body[0];
-                    r.dtim_period = body[1];
+                if let &[count, period, _, _, ..] = body {
+                    r.dtim_count = count;
+                    r.dtim_period = period;
                 }
             }
-            VENDOR => {
-                if count < 4 {
-                    r.toosmall += 1;
-                } else if body[..3] == MICROSOFT_OUI {
-                    if beacon && body[3] == 1 {
-                        r.wpa = at;
-                    } else if count >= 5 && body[3] == 2 && body[4] == 1 {
-                        r.wmm = at;
-                    }
-                }
-            }
-            EXTENSION => {
-                if count >= 1 {
-                    match body[0] {
-                        EXT_HE_MU_EDCA => {
-                            if count == 14 {
-                                r.he_mu_edca = at + 3;
-                            }
+            VENDOR => match body {
+                &[a, b, c, ty, ref more @ ..] => {
+                    if [a, b, c] == MICROSOFT_OUI {
+                        if beacon && ty == 1 {
+                            r.wpa = at;
+                        } else if ty == 2 && more.first() == Some(&1) {
+                            r.wmm = at;
                         }
-                        EXT_HE_CAPABILITY => r.hecap = at,
-                        EXT_HE_OPERATION => r.heopmode = at,
-                        _ => {}
                     }
                 }
-            }
+                _ => r.toosmall += 1,
+            },
+            EXTENSION => match body.first() {
+                Some(&EXT_HE_MU_EDCA) if body.len() == 14 => r.he_mu_edca = at + 3,
+                Some(&EXT_HE_CAPABILITY) => r.hecap = at,
+                Some(&EXT_HE_OPERATION) => r.heopmode = at,
+                _ => {}
+            },
             _ => {}
         }
-        pos += 2 + count;
+    }
+    // an element that ends after the frame
+    if rest.len() >= 2 {
+        r.toosmall += 1;
     }
     r
 }

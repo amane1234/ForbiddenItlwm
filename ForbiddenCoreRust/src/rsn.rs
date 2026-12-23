@@ -50,15 +50,25 @@ pub struct RsnParams {
     pub rsn_pmkids: *const u8,
 }
 
-fn read16(data: &[u8], pos: usize) -> u16 {
-    u16::from(data[pos]) | (u16::from(data[pos + 1]) << 8)
+/// The next N bytes of the element
+fn take<'a, const N: usize>(rest: &mut &'a [u8]) -> Option<&'a [u8; N]> {
+    let (field, after) = rest.split_first_chunk()?;
+    *rest = after;
+    Some(field)
+}
+
+/// The next `n` selectors of a list
+fn take_selectors<'a>(rest: &mut &'a [u8], n: u16) -> Option<impl Iterator<Item = &'a [u8; 4]>> {
+    let (list, after) = rest.split_at_checked(usize::from(n) * 4)?;
+    *rest = after;
+    Some(list.chunks_exact(4).filter_map(|s| s.first_chunk()))
 }
 
 /// ieee80211_parse_rsn_cipher()
-pub fn cipher(selector: &[u8]) -> u32 {
-    let wpa = selector[..3] == MICROSOFT_OUI;
-    if wpa || selector[..3] == IEEE80211_OUI {
-        match selector[3] {
+pub fn cipher(&[a, b, c, suite]: &[u8; 4]) -> u32 {
+    let wpa = [a, b, c] == MICROSOFT_OUI;
+    if wpa || [a, b, c] == IEEE80211_OUI {
+        match suite {
             0 => return CIPHER_USEGROUP,
             1 => return CIPHER_WEP40,
             2 => return CIPHER_TKIP,
@@ -72,15 +82,15 @@ pub fn cipher(selector: &[u8]) -> u32 {
 }
 
 /// ieee80211_parse_rsn_akm()
-pub fn akm(selector: &[u8]) -> u32 {
-    if selector[..3] == MICROSOFT_OUI {
-        match selector[3] {
+pub fn akm(&[a, b, c, suite]: &[u8; 4]) -> u32 {
+    if [a, b, c] == MICROSOFT_OUI {
+        match suite {
             1 => return AKM_8021X,
             2 => return AKM_PSK,
             _ => {}
         }
-    } else if selector[..3] == IEEE80211_OUI {
-        match selector[3] {
+    } else if [a, b, c] == IEEE80211_OUI {
+        match suite {
             1 => return AKM_8021X,
             2 => return AKM_PSK,
             5 => return AKM_SHA256_8021X,
@@ -94,15 +104,12 @@ pub fn akm(selector: &[u8]) -> u32 {
 
 /// ieee80211_parse_rsn_body(): an IEEE80211_STATUS_* value; rsn_pmkids points into `data`
 pub fn parse_body(data: &[u8], rsn: &mut RsnParams) -> i32 {
-    let len = data.len();
-    if len < 2 {
-        return STATUS_IE_INVALID;
-    }
+    let mut rest = data;
     // check Version field
-    if read16(data, 0) != 1 {
+    let Some(&version) = take(&mut rest) else { return STATUS_IE_INVALID };
+    if u16::from_le_bytes(version) != 1 {
         return STATUS_RSN_IE_VER_UNSUP;
     }
-    let mut pos = 2;
 
     // all fields after the Version field are optional
 
@@ -120,32 +127,19 @@ pub fn parse_body(data: &[u8], rsn: &mut RsnParams) -> i32 {
     rsn.rsn_npmkids = 0;
 
     // read Group Data Cipher Suite field
-    if pos + 4 > len {
-        return STATUS_SUCCESS;
-    }
-    rsn.rsn_groupcipher = cipher(&data[pos..]);
+    let Some(group) = take(&mut rest) else { return STATUS_SUCCESS };
+    rsn.rsn_groupcipher = cipher(group);
     if rsn.rsn_groupcipher == CIPHER_NONE || rsn.rsn_groupcipher == CIPHER_USEGROUP || rsn.rsn_groupcipher == CIPHER_BIP {
         return STATUS_BAD_GROUP_CIPHER;
     }
-    pos += 4;
 
     // read Pairwise Cipher Suite Count field
-    if pos + 2 > len {
-        return STATUS_SUCCESS;
-    }
-    let m = read16(data, pos);
-    rsn.rsn_nciphers = m;
-    pos += 2;
+    let Some(&count) = take(&mut rest) else { return STATUS_SUCCESS };
+    rsn.rsn_nciphers = u16::from_le_bytes(count);
 
     // read Pairwise Cipher Suite List
-    if pos + usize::from(m) * 4 > len {
-        return STATUS_IE_INVALID;
-    }
-    rsn.rsn_ciphers = CIPHER_NONE;
-    for _ in 0..m {
-        rsn.rsn_ciphers |= cipher(&data[pos..]);
-        pos += 4;
-    }
+    let Some(ciphers) = take_selectors(&mut rest, rsn.rsn_nciphers) else { return STATUS_IE_INVALID };
+    rsn.rsn_ciphers = ciphers.fold(CIPHER_NONE, |all, s| all | cipher(s));
     if rsn.rsn_ciphers & CIPHER_USEGROUP != 0 {
         if rsn.rsn_ciphers != CIPHER_USEGROUP {
             return STATUS_BAD_PAIRWISE_CIPHER;
@@ -156,53 +150,35 @@ pub fn parse_body(data: &[u8], rsn: &mut RsnParams) -> i32 {
     }
 
     // read AKM Suite List Count field
-    if pos + 2 > len {
-        return STATUS_SUCCESS;
-    }
-    let n = read16(data, pos);
-    rsn.rsn_nakms = n;
-    pos += 2;
+    let Some(&count) = take(&mut rest) else { return STATUS_SUCCESS };
+    rsn.rsn_nakms = u16::from_le_bytes(count);
 
     // read AKM Suite List
-    if pos + usize::from(n) * 4 > len {
-        return STATUS_IE_INVALID;
-    }
-    rsn.rsn_akms = AKM_NONE;
-    for _ in 0..n {
-        rsn.rsn_akms |= akm(&data[pos..]);
-        pos += 4;
-    }
+    let Some(akms) = take_selectors(&mut rest, rsn.rsn_nakms) else { return STATUS_IE_INVALID };
+    rsn.rsn_akms = akms.fold(AKM_NONE, |all, s| all | akm(s));
 
     // read RSN Capabilities field
-    if pos + 2 > len {
-        return STATUS_SUCCESS;
-    }
-    rsn.rsn_caps = read16(data, pos);
-    pos += 2;
+    let Some(&caps) = take(&mut rest) else { return STATUS_SUCCESS };
+    rsn.rsn_caps = u16::from_le_bytes(caps);
 
     // read PMKID Count field
-    if pos + 2 > len {
-        return STATUS_SUCCESS;
-    }
-    let s = usize::from(read16(data, pos));
-    pos += 2;
+    let Some(&count) = take(&mut rest) else { return STATUS_SUCCESS };
+    let count = u16::from_le_bytes(count);
 
     // read PMKID List. The whole 16-bit count has to fit in the element: rsn_npmkids is 8 bits wide, and it used to be
     // set from the count cut to 8 bits, which went on to read a list the element did not announce.
-    if s > 255 || pos + s * PMKID_LEN > len {
+    let (Ok(n), Some((pmkids, after))) = (u8::try_from(count), rest.split_at_checked(usize::from(count) * PMKID_LEN)) else {
         return STATUS_IE_INVALID;
-    }
-    rsn.rsn_npmkids = s as u8;
-    if s != 0 {
-        rsn.rsn_pmkids = data[pos..].as_ptr();
-        pos += s * PMKID_LEN;
+    };
+    rest = after;
+    rsn.rsn_npmkids = n;
+    if n != 0 {
+        rsn.rsn_pmkids = pmkids.as_ptr();
     }
 
     // read Group Management Cipher Suite field
-    if pos + 4 > len {
-        return STATUS_SUCCESS;
-    }
-    rsn.rsn_groupmgmtcipher = cipher(&data[pos..]);
+    let Some(group) = take(&mut rest) else { return STATUS_SUCCESS };
+    rsn.rsn_groupmgmtcipher = cipher(group);
     if rsn.rsn_groupmgmtcipher != CIPHER_BIP {
         return STATUS_BAD_GROUP_CIPHER;
     }

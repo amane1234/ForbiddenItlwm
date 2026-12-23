@@ -289,9 +289,7 @@ pub extern "C" fn itl_iwm_nvm_parse(
     out: Option<Out<Nvm>>,
 ) -> i32 {
     let (Some(sections), Some(out)) = (sections, out) else { return EINVAL };
-    let sections = sections.map(|s| s.get());
-    let nvm = if family_7000 { parse_7000(&sections, sdp) } else { parse_8000(&sections) };
-    match nvm {
+    match parse(sections, family_7000, sdp) {
         Some(nvm) => {
             out.write(nvm);
             0
@@ -300,13 +298,26 @@ pub extern "C" fn itl_iwm_nvm_parse(
     }
 }
 
+fn parse(sections: &[Bytes; SECTIONS], family_7000: bool, sdp: bool) -> Option<Nvm> {
+    let sections = sections.map(|s| s.get());
+    if family_7000 {
+        parse_7000(&sections, sdp)
+    } else {
+        parse_8000(&sections)
+    }
+}
+
 /// The MAC address in the two WFMP registers
 #[no_mangle]
 pub extern "C" fn itl_iwm_nvm_wfmp_address(reg0: u32, reg1: u32, out: Option<Out<[u8; 6]>>) {
-    let (a, b) = (reg0.to_be_bytes(), reg1.to_be_bytes());
     if let Some(out) = out {
-        out.write([a[0], a[1], a[2], a[3], b[2], b[3]]);
+        out.write(wfmp_address(reg0, reg1));
     }
+}
+
+fn wfmp_address(reg0: u32, reg1: u32) -> [u8; 6] {
+    let (a, b) = (reg0.to_be_bytes(), reg1.to_be_bytes());
+    [a[0], a[1], a[2], a[3], b[2], b[3]]
 }
 
 /// The answer to an NVM read (struct iwm_nvm_access_resp and the bytes after it): copies the data to `out`, which has the
@@ -314,37 +325,32 @@ pub extern "C" fn itl_iwm_nvm_wfmp_address(reg0: u32, reg1: u32, out: Option<Out
 /// than what was asked for or longer than the buffer it is in.
 #[no_mangle]
 pub extern "C" fn itl_iwm_nvm_read_response(resp: Bytes, offset: u16, out: BytesMut, len: Option<Out<u16>>) -> i32 {
-    let (Some((header, data)), Some(out), Some(len)) = (resp.or_empty().split_first_chunk::<8>(), out.get(), len) else {
-        return EINVAL;
-    };
+    let (Some(out), Some(len)) = (out.get(), len) else { return EINVAL };
+    let Some(n) = read_response(resp.or_empty(), offset, out) else { return EINVAL };
+    len.write(n);
+    0
+}
+
+fn read_response(resp: &[u8], offset: u16, out: &mut [u8]) -> Option<u16> {
+    let (header, data) = resp.split_first_chunk::<8>()?;
     let head = le32(header);
     let (resp_offset, resp_length) = (head as u16, (head >> 16) as u16);
     let status = word(header, 3);
     if status != 0 || resp_offset != offset {
-        return EINVAL;
+        return None;
     }
     let n = usize::from(resp_length);
-    let (Some(from), Some(to)) = (data.get(..n), out.get_mut(..n)) else { return EINVAL };
-    to.copy_from_slice(from);
-    len.write(resp_length);
-    0
+    out.get_mut(..n)?.copy_from_slice(data.get(..n)?);
+    Some(resp_length)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::mem::MaybeUninit;
 
-    fn parse(sections: &[Option<Vec<u8>>; SECTIONS], family_7000: bool, sdp: bool) -> Result<Nvm, i32> {
-        // SAFETY: null, length 0
-        let absent = unsafe { Bytes::from_raw(core::ptr::null(), 0) };
-        let raw: [Bytes; SECTIONS] = core::array::from_fn(|i| sections[i].as_deref().map_or(absent, Bytes::from));
-        let mut out = MaybeUninit::uninit();
-        match itl_iwm_nvm_parse(Some(&raw), family_7000, sdp, Some(&mut out)) {
-            // SAFETY: written when 0 is returned
-            0 => Ok(unsafe { out.assume_init() }),
-            e => Err(e),
-        }
+    fn parse(sections: &[Option<Vec<u8>>; SECTIONS], family_7000: bool, sdp: bool) -> Option<Nvm> {
+        let raw = core::array::from_fn(|i| sections[i].as_deref().map_or(Bytes::default(), Bytes::from));
+        super::parse(&raw, family_7000, sdp)
     }
 
     fn put(section: &mut [u8], index: usize, value: u16) {
@@ -354,7 +360,7 @@ mod tests {
     #[test]
     fn family_7000() {
         let mut s: [Option<Vec<u8>>; SECTIONS] = Default::default();
-        assert_eq!(parse(&s, true, false), Err(ENOENT));
+        assert_eq!(parse(&s, true, false), None);
         let mut hw = vec![0; 64];
         hw[HW_ADDR * 2..HW_ADDR * 2 + 6].copy_from_slice(&[0x11, 0x00, 0x33, 0x22, 0x55, 0x44]);
         let mut sw = vec![0; 256];
@@ -370,7 +376,7 @@ mod tests {
         let (a, b) = (nvm.channels[0], nvm.channels[1]);
         assert_eq!((a.number, a.flags), (1, 0x20 | 0x40 | 0x400 | 0x80 | CHAN_HT20 | CHAN_HT40U));
         assert_eq!((b.number, b.flags), (40, 0x100 | 0x40 | CHAN_PASSIVE | CHAN_HT20 | CHAN_HT40D | CHAN_DFS));
-        assert_eq!(parse(&s, true, true), Err(ENOENT));
+        assert_eq!(parse(&s, true, true), None);
     }
 
     #[test]
@@ -379,7 +385,7 @@ mod tests {
         s[SW] = Some(vec![]);
         s[REGULATORY] = Some(vec![0xff; 3]);
         s[PHY_SKU] = Some(vec![0xff; 8]);
-        assert_eq!(parse(&s, false, false), Err(ENOENT));
+        assert_eq!(parse(&s, false, false), None);
         s[MAC_OVERRIDE] = Some(vec![0, 0, 2, 1, 2, 3, 4, 5]);
         let nvm = parse(&s, false, false).unwrap();
         assert_eq!((nvm.address_source, nvm.hw_addr), (ADDRESS_FOUND, [2, 1, 2, 3, 4, 5]));
@@ -393,26 +399,17 @@ mod tests {
     #[test]
     fn read_response() {
         let mut out = [0u8; 4];
-        let mut run = |resp: &[u8], offset| {
-            let mut len = MaybeUninit::new(0xffff);
-            let to = unsafe { core::mem::transmute::<Bytes, BytesMut>(Bytes::from_raw(out.as_mut_ptr(), 4)) };
-            let r = itl_iwm_nvm_read_response(resp.into(), offset, to, Some(&mut len));
-            // SAFETY: initialised above
-            (r, unsafe { len.assume_init() })
-        };
-        assert_eq!(run(&[0, 0, 3, 0, 1, 0, 0, 0, 7, 8, 9], 0), (0, 3));
-        assert_eq!(run(&[0, 0, 3, 0, 1, 0, 0, 0, 7, 8], 0).0, EINVAL); // cut
-        assert_eq!(run(&[0, 0, 5, 0, 1, 0, 0, 0, 7, 8, 9, 10, 11], 0).0, EINVAL); // more than asked for
-        assert_eq!(run(&[0, 0, 0, 0, 1, 0, 1, 0], 0).0, EINVAL); // status
-        assert_eq!(run(&[2, 0, 0, 0, 1, 0, 0, 0], 0).0, EINVAL); // offset
+        let mut run = |resp: &[u8], offset| super::read_response(resp, offset, &mut out);
+        assert_eq!(run(&[0, 0, 3, 0, 1, 0, 0, 0, 7, 8, 9], 0), Some(3));
+        assert_eq!(run(&[0, 0, 3, 0, 1, 0, 0, 0, 7, 8], 0), None); // cut
+        assert_eq!(run(&[0, 0, 5, 0, 1, 0, 0, 0, 7, 8, 9, 10, 11], 0), None); // more than asked for
+        assert_eq!(run(&[0, 0, 0, 0, 1, 0, 1, 0], 0), None); // status
+        assert_eq!(run(&[2, 0, 0, 0, 1, 0, 0, 0], 0), None); // offset
         assert_eq!(out, [7, 8, 9, 0]);
     }
 
     #[test]
     fn wfmp() {
-        let mut out = MaybeUninit::uninit();
-        itl_iwm_nvm_wfmp_address(0x0011_2233, 0xffff_4455, Some(&mut out));
-        // SAFETY: written above
-        assert_eq!(unsafe { out.assume_init() }, [0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert_eq!(wfmp_address(0x0011_2233, 0xffff_4455), [0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
     }
 }

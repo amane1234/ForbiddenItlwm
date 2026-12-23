@@ -22,12 +22,12 @@
 //!   - btle.rs, kcsym.rs: BTLEAdvFixup's HCI readers (BTLEAdvIrk.hpp, BTLEAdvSwIrk.hpp) and the Boot KC symbol lookup
 //!     (BTLEAdvKcSymbol.hpp)
 //!
-//! `no_std`, no allocation, no globals; the object needs nothing from the kernel except memcpy/memset.
-//! `panic=abort` with a trapping panic handler. tests/awdl_parser_diff.cpp compares it with the C++ it replaced.
+//! `no_std`, no allocation, no globals; the object needs nothing from the kernel except memcpy/memset, and no code in it can
+//! panic (build-object.sh checks both). The only `unsafe` code is what makes slices from the buffers of C, in ffi.rs.
+//! tests/awdl_parser_diff.cpp compares it with the C++ it replaced.
 
 #![cfg_attr(not(test), no_std)]
 #![allow(clippy::missing_safety_doc)]
-#![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod amsdu;
 pub mod awdl;
@@ -55,14 +55,26 @@ pub mod rx_ba;
 pub mod rx_crypto;
 pub mod rx_desc;
 
+/// Never part of the object for the kernel: build-object.sh refuses one that has a panic left in it.
 #[cfg(not(test))]
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
-    // Nothing here should panic. Should one slip in, trap (a kernel panic with a fault address) instead of hanging.
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        core::arch::asm!("ud2", options(noreturn))
-    }
-    #[cfg(not(target_arch = "x86_64"))]
     loop {}
+}
+
+#[cfg(test)]
+mod tests {
+    /// The two in ffi.rs that make slices from what C passes are all there is
+    #[test]
+    fn unsafe_code_is_only_in_ffi() {
+        let word = concat!("un", "safe");
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+            let path = file.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let code = text.lines().map(|l| l.split("//").next().unwrap());
+            let found = code.flat_map(|l| l.split(|c: char| !c.is_alphanumeric() && c != '_')).filter(|w| *w == word).count();
+            let allowed = if path.ends_with("ffi.rs") { 2 } else { 0 };
+            assert_eq!(found, allowed, "{}", path.display());
+        }
+    }
 }

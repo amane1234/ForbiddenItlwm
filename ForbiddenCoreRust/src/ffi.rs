@@ -1,7 +1,8 @@
 //! Where the C ABI meets safe Rust. What a C caller promises is in the parameter types, so the entry points are safe
 //! functions: a pointer to one object is `Option<&T>`, `Option<&[T; N]>` or, for a result, `Option<Out<T>>`, which have the
 //! ABI of a C pointer with null as `None`; a buffer is a `Slice` or `SliceMut`, a pointer and a length in one struct. Those
-//! two are the only place where a C buffer becomes a Rust slice.
+//! two are the only place where a C buffer becomes a Rust slice, and their `get()` have the only `unsafe` of the crate
+//! (a test in lib.rs checks that).
 
 use core::marker::PhantomData;
 use core::mem::{size_of, MaybeUninit};
@@ -42,13 +43,14 @@ impl<'a, T> From<&'a [T]> for Slice<'a, T> {
     }
 }
 
-impl<'a, T> Slice<'a, T> {
-    /// # Safety
-    /// The invariant above holds.
-    pub(crate) unsafe fn from_raw(data: *const T, len: usize) -> Self {
-        Slice { data, len, life: PhantomData }
+/// No buffer: {NULL, 0}
+impl<T> Default for Slice<'_, T> {
+    fn default() -> Self {
+        Slice { data: core::ptr::null(), len: 0, life: PhantomData }
     }
+}
 
+impl<'a, T> Slice<'a, T> {
     /// The elements, or None for a null pointer (or a length no buffer can have). An empty slice keeps the address.
     pub(crate) fn get(self) -> Option<&'a [T]> {
         if self.data.is_null() || !fits::<T>(self.len) {

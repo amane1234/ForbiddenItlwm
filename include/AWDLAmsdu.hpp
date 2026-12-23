@@ -155,7 +155,12 @@ inline bool amsduWellFormed(const uint8_t *f, size_t length, unsigned maxSubfram
 inline size_t buildAmsdu(const uint8_t *const *frames, const size_t *lengths, unsigned count, uint8_t tid,
                          uint16_t sequence, uint8_t *out, size_t capacity) {
 #if defined(ITL_RUST)
-    return itl_amsdu_build(frames, {lengths, count}, tid, sequence, {out, capacity});
+    itl_bytes list[8];
+    if (!frames || !lengths || count > 8)
+        return 0;
+    for (unsigned i = 0; i < count; ++i)
+        list[i] = {frames[i], lengths[i]};
+    return itl_amsdu_build({list, count}, tid, sequence, {out, capacity});
 #else
     if (!frames || !lengths || !out || count < 1 || count > 8 || tid >= 8)
         return 0;

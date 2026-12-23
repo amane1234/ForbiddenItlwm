@@ -9,7 +9,7 @@
 //!   - a frame is the last of its buffer when no complete packet follows; the C only looked at the start of what follows
 //!     and copied the buffer once more than needed
 
-use crate::dot11::{has_addr4, has_qos, header_length, le16_at, qos_offset, FC1_RETRY, TYPE_MASK};
+use crate::dot11::{has_addr4, has_qos, header_length, le16_at, move_header, qos_offset, FC1_RETRY, TYPE_MASK};
 use crate::ffi::{Bytes, BytesMut, Out};
 use crate::fw::le32;
 
@@ -162,11 +162,7 @@ fn remove_padding(frame: &mut [u8], status: u32) -> Option<usize> {
     if status & STATUS_CIPHER == STATUS_CCMP {
         header += CCMP_HEADER;
     }
-    if header + PADDING > frame.len() {
-        return None;
-    }
-    frame.copy_within(..header, PADDING);
-    Some(PADDING)
+    move_header(frame, header, PADDING).map(|()| PADDING)
 }
 
 /// The hardware splits an A-MSDU but leaves the 'A-MSDU present' bit in the header of each part, and on some cards address
@@ -177,16 +173,16 @@ fn fix_amsdu_header(frame: &mut [u8], reversed: bool) {
         return;
     }
     // with an address 4 that the frame doesn't have, the C goes on as if there were none
-    let addr4 = has_addr4(fc) && frame.len() >= 32;
-    let qos = if addr4 { qos_offset(fc) } else { 24 };
-    if frame.len() < qos + 2 {
-        return;
-    }
-    frame[qos] &= !QOS_AMSDU;
-    if reversed {
-        frame[16..22].reverse();
-        if addr4 {
-            frame[24..30].reverse();
+    if let Some(h) = frame.first_chunk_mut::<32>().filter(|_| has_addr4(fc)) {
+        h[30] &= !QOS_AMSDU;
+        if reversed {
+            h[16..22].reverse();
+            h[24..30].reverse();
+        }
+    } else if let Some(h) = frame.first_chunk_mut::<26>() {
+        h[24] &= !QOS_AMSDU;
+        if reversed {
+            h[16..22].reverse();
         }
     }
 }
@@ -204,7 +200,7 @@ pub extern "C" fn itl_rx_mpdu_fix_header(frame: BytesMut, flags2: u8, status: u3
         0
     };
     if flags2 & FLAGS2_AMSDU != 0 {
-        fix_amsdu_header(&mut frame[cut..], reversed);
+        fix_amsdu_header(frame.get_mut(cut..).unwrap_or(&mut []), reversed);
     }
     cut as i32
 }

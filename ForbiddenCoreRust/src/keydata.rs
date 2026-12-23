@@ -6,6 +6,7 @@
 //! One walk returns the offsets of everything those three handlers look for (the last of each kind, as the C
 //! loops did; the first two for RSN elements), and each handler uses the ones it needs.
 
+use crate::dot11::take_element;
 use crate::ffi::{Bytes, Out};
 
 /// IEEE80211_ELEMID_*
@@ -41,50 +42,37 @@ pub struct KeyData {
 
 pub fn scan(data: &[u8], allow_rsn: bool, allow_wpa: bool, mfp: bool) -> KeyData {
     let mut out = KeyData { pmkid: NONE, rsnie1: NONE, rsnie2: NONE, rsnxe: NONE, gtk: NONE, igtk: NONE };
-    let len = data.len();
-    let mut pos = 0;
-    while pos + 2 <= len {
-        let count = usize::from(data[pos + 1]);
-        if pos + 2 + count > len {
-            break;
-        }
-        let at = pos as u32;
-        match data[pos] {
-            ELEMID_RSN => {
-                if allow_rsn {
-                    if out.rsnie1 == NONE {
-                        out.rsnie1 = at;
-                    } else if out.rsnie2 == NONE {
-                        out.rsnie2 = at;
-                    }
-                    // ignore others if more than two RSN IEs
+    let mut rest = data;
+    loop {
+        let at = (data.len() - rest.len()) as u32;
+        let Some((id, body)) = take_element(&mut rest) else { return out };
+        match id {
+            ELEMID_RSN if allow_rsn => {
+                if out.rsnie1 == NONE {
+                    out.rsnie1 = at;
+                } else if out.rsnie2 == NONE {
+                    out.rsnie2 = at;
                 }
+                // ignore others if more than two RSN IEs
             }
             ELEMID_RSNXE => out.rsnxe = at,
             ELEMID_VENDOR => {
-                if count >= 4 {
-                    if data[pos + 2..pos + 5] == IEEE80211_OUI {
-                        match data[pos + 5] {
-                            KDE_PMKID => out.pmkid = at,
-                            KDE_GTK => out.gtk = at,
-                            KDE_IGTK => {
-                                if mfp {
-                                    out.igtk = at;
-                                }
-                            }
-                            _ => {}
-                        }
-                    } else if data[pos + 2..pos + 5] == MICROSOFT_OUI && data[pos + 5] == 1 && allow_wpa {
-                        // WPA element
-                        out.rsnie1 = at;
+                let Some(&[a, b, c, kind]) = body.first_chunk() else { continue };
+                if [a, b, c] == IEEE80211_OUI {
+                    match kind {
+                        KDE_PMKID => out.pmkid = at,
+                        KDE_GTK => out.gtk = at,
+                        KDE_IGTK if mfp => out.igtk = at,
+                        _ => {}
                     }
+                } else if [a, b, c] == MICROSOFT_OUI && kind == 1 && allow_wpa {
+                    // WPA element
+                    out.rsnie1 = at;
                 }
             }
             _ => {}
         }
-        pos += 2 + count;
     }
-    out
 }
 
 /// itl_keydata_scan(): see struct itl_keydata

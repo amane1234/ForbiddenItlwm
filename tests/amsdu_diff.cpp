@@ -72,7 +72,9 @@ static void testBuild() {
     Bytes oa(cap + 8, 0xA5), ob(cap + 8, 0xA5);
     const uint8_t *const *fp = count ? ptrs.data() : nullptr;
     size_t ra = buildAmsdu(fp, lens.data(), count, tid, seq, oa.data(), cap);
-    size_t rb = itl_amsdu_build(fp, {lens.data(), count}, tid, seq, {ob.data(), cap});
+    std::vector<itl_bytes> list(count);
+    for (unsigned i = 0; i < count; ++i) list[i] = {ptrs[i], lens[i]};
+    size_t rb = itl_amsdu_build({count ? list.data() : nullptr, count}, tid, seq, {ob.data(), cap});
     assert(ra == rb && oa == ob);
     if (ra) {
         built++;

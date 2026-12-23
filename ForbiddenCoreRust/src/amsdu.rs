@@ -32,26 +32,27 @@ fn lengths_of(lengths: Slice<'_, usize>) -> Option<&[usize]> {
     lengths.get()
 }
 
-fn mpdu_length(lengths: &[usize]) -> usize {
-    let mut total = QOS_HEADER;
-    for (i, &len) in lengths.iter().enumerate() {
+fn mpdu_length(lengths: impl Iterator<Item = usize>) -> usize {
+    let (mut total, mut padding) = (QOS_HEADER + FCS, 0);
+    for len in lengths {
         if len <= DATA_HEADER {
             return 0;
         }
         let sub = SUB_HEADER + (len - DATA_HEADER);
-        let padding = if i + 1 < lengths.len() { pad(sub) } else { 0 };
-        total = match total.checked_add(sub).and_then(|t| t.checked_add(padding)) {
+        // the subframe before this one is padded, the last one isn't
+        total = match total.checked_add(padding).and_then(|t| t.checked_add(sub)) {
             Some(t) => t,
             None => return 0,
         };
+        padding = pad(sub);
     }
-    total.checked_add(FCS).unwrap_or(0)
+    total
 }
 
 /// amsduMpduLength(): the MPDU length (FCS included) of an A-MSDU of frames with these lengths, 0 if any is too short
 #[no_mangle]
 pub extern "C" fn itl_amsdu_mpdu_length(lengths: Slice<usize>) -> usize {
-    lengths_of(lengths).map_or(0, mpdu_length)
+    lengths_of(lengths).map_or(0, |lengths| mpdu_length(lengths.iter().copied()))
 }
 
 fn may_use(l: &AmsduLimits, tid: u8) -> bool {
@@ -70,7 +71,7 @@ pub extern "C" fn itl_amsdu_allowed(l: Option<&AmsduLimits>, tid: u8, lengths: S
 }
 
 fn allowed(l: &AmsduLimits, lengths: &[usize]) -> bool {
-    let mpdu = mpdu_length(lengths);
+    let mpdu = mpdu_length(lengths.iter().copied());
     if mpdu == 0 {
         return false;
     }
@@ -89,14 +90,14 @@ pub extern "C" fn itl_amsdu_room_for_next(l: Option<&AmsduLimits>, tid: u8, leng
     room_for_next(l, lengths)
 }
 
-/// `lengths` is not empty
 fn room_for_next(l: &AmsduLimits, lengths: &[usize]) -> usize {
-    let now = mpdu_length(lengths);
+    let now = mpdu_length(lengths.iter().copied());
     if now == 0 {
         return 0;
     }
     // Adding a frame of total length L (body L - 24): the current last subframe gets its padding, then 14 + body.
-    let last_sub = SUB_HEADER + (lengths[lengths.len() - 1] - DATA_HEADER);
+    let Some(last) = lengths.last() else { return 0 };
+    let last_sub = SUB_HEADER + (last - DATA_HEADER);
     let base = match now.checked_add(pad(last_sub)).and_then(|b| b.checked_add(SUB_HEADER)) {
         Some(b) => b,
         None => return 0,
@@ -124,104 +125,79 @@ pub extern "C" fn itl_amsdu_well_formed(f: Bytes, max_subframes: u32) -> bool {
 }
 
 fn well_formed(f: &[u8], max_subframes: u32) -> bool {
-    let length = f.len();
-    if length < QOS_HEADER + SUB_HEADER + 1 {
+    let Some((h, mut rest)) = f.split_first_chunk::<QOS_HEADER>() else { return false };
+    if h[0] != 0x88 || (h[1] & 0x03) != 0 || (h[24] & 0x80) == 0 || (h[4] & 1) != 0 {
         return false;
     }
-    if f[0] != 0x88 || (f[1] & 0x03) != 0 || (f[24] & 0x80) == 0 || (f[4] & 1) != 0 {
-        return false;
-    }
-    let mut at = QOS_HEADER;
     let mut n = 0u32;
-    while at < length {
+    while !rest.is_empty() {
         n = n.saturating_add(1);
-        if length - at < SUB_HEADER || n > max_subframes {
+        let Some((sub, after)) = rest.split_first_chunk::<SUB_HEADER>() else { return false };
+        if n > max_subframes || sub[..12] != h[4..16] {
             return false;
         }
-        if f[at..at + 6] != f[4..10] || f[at + 6..at + 12] != f[10..16] {
-            return false;
-        }
-        let body = (usize::from(f[at + 12]) << 8) | usize::from(f[at + 13]);
-        if body == 0 || body > length - at - SUB_HEADER {
-            return false;
-        }
-        at += SUB_HEADER + body;
-        if at < length {
-            at += pad(SUB_HEADER + body);
-            if at >= length {
-                return false; // padding is only ever followed by another subframe; the last one has none
-            }
+        let body = usize::from(u16::from_be_bytes([sub[12], sub[13]]));
+        let Some(after) = after.get(body..).filter(|_| body != 0) else { return false };
+        rest = after;
+        if !rest.is_empty() {
+            // padding is only ever followed by another subframe; the last one has none
+            let Some(next) = rest.get(pad(SUB_HEADER + body)..).filter(|next| !next.is_empty()) else { return false };
+            rest = next;
         }
     }
-    at == length && n >= 2
+    n >= 2
 }
 
-/// buildAmsdu(): one QoS data MPDU carrying `count` frames as A-MSDU subframes. Returns its length without FCS, or 0 with
-/// nothing written if a frame isn't a candidate, the headers differ or it doesn't fit `capacity`.
-///
-/// # Safety
-/// `frames` is null or points to as many frame pointers as there are lengths, and frame i to lengths[i] readable bytes.
+/// buildAmsdu(): one QoS data MPDU carrying the frames (1 to 8) as A-MSDU subframes. Returns its length without FCS, or 0
+/// with nothing written if a frame isn't a candidate, the headers differ or it doesn't fit `out`.
 #[no_mangle]
-pub unsafe extern "C" fn itl_amsdu_build(frames: *const *const u8, lengths: Slice<usize>, tid: u8, sequence: u16, out: BytesMut) -> usize {
-    let count = lengths.len();
-    if frames.is_null() || count < 1 || count > 8 || tid >= 8 {
+pub extern "C" fn itl_amsdu_build(frames: Slice<Bytes>, tid: u8, sequence: u16, out: BytesMut) -> usize {
+    let (Some(frames), Some(out)) = (frames.get(), out.get()) else { return 0 };
+    if frames.len() > 8 || tid >= 8 {
         return 0;
     }
-    let (Some(lens), Some(out)) = (lengths.get(), out.get()) else { return 0 };
-    let mut slices: [&[u8]; 8] = [&[]; 8];
-    for (i, (slice, &len)) in slices.iter_mut().zip(lens).enumerate() {
-        // SAFETY: the contract above; i < count
-        *slice = unsafe { Slice::from_raw(*frames.add(i), len) }.or_empty();
-        if slice.len() <= DATA_HEADER {
-            return 0;
-        }
-    }
-    build(&slices[..count], lens, tid, sequence, out)
+    build(frames, tid, sequence, out)
 }
 
-/// `frames` holds 1 to 8 frames, each longer than DATA_HEADER, and `lens` their lengths. Writes nothing when it returns 0.
-fn build(frames: &[&[u8]], lens: &[usize], tid: u8, sequence: u16, out: &mut [u8]) -> usize {
-    let first = frames[0];
+/// Writes nothing when it returns 0
+fn build(frames: &[Bytes], tid: u8, sequence: u16, out: &mut [u8]) -> usize {
+    let Some(first) = frames.first().and_then(|f| f.or_empty().first_chunk::<DATA_HEADER>()) else { return 0 };
     for f in frames {
         // plain no-DS unicast data
-        if f[0] != 0x08 || (f[1] & 0x03) != 0 || (f[4] & 1) != 0 {
+        let Some(h) = f.or_empty().first_chunk::<DATA_HEADER>() else { return 0 };
+        if h[0] != 0x08 || (h[1] & 0x03) != 0 || (h[4] & 1) != 0 {
             return 0;
         }
         // the same receiver, transmitter and BSSID
-        if first[4..22] != f[4..22] {
+        if first[4..22] != h[4..22] {
             return 0;
         }
     }
-    let mpdu = mpdu_length(lens);
-    if mpdu == 0 || mpdu - FCS > out.len() {
+    // 0 as well when a frame has no body
+    let Some(length) = mpdu_length(frames.iter().map(|f| f.or_empty().len())).checked_sub(FCS) else { return 0 };
+    let Some((header, mut rest)) = out.get_mut(..length).and_then(|o| o.split_first_chunk_mut::<QOS_HEADER>()) else {
         return 0;
+    };
+    header[..DATA_HEADER].copy_from_slice(first);
+    header[0] = 0x88;
+    header[22..24].copy_from_slice(&((sequence & 0xfff) << 4).to_le_bytes());
+    header[24] = (tid & 7) | 0x80;
+    header[25] = 0;
+    let mut padding = 0;
+    for f in frames {
+        // these all succeed: `length` is the sum of what is taken here
+        let Some((h, body)) = f.or_empty().split_first_chunk::<DATA_HEADER>() else { return 0 };
+        let Some((gap, after)) = rest.split_at_mut_checked(padding) else { return 0 };
+        let Some((sub, after)) = after.split_first_chunk_mut::<SUB_HEADER>() else { return 0 };
+        let Some((to, after)) = after.split_at_mut_checked(body.len()) else { return 0 };
+        gap.fill(0);
+        sub[..12].copy_from_slice(&h[4..16]); // DA = addr1 (no-DS), SA = addr2
+        sub[12..].copy_from_slice(&(body.len() as u16).to_be_bytes());
+        to.copy_from_slice(body);
+        rest = after;
+        padding = pad(SUB_HEADER + body.len());
     }
-    let o = &mut out[..mpdu - FCS];
-    o[..DATA_HEADER].copy_from_slice(&first[..DATA_HEADER]);
-    o[0] = 0x88;
-    let seq_ctl = (sequence & 0xfff) << 4;
-    o[22] = seq_ctl as u8;
-    o[23] = (seq_ctl >> 8) as u8;
-    o[24] = (tid & 7) | 0x80;
-    o[25] = 0;
-    let mut at = QOS_HEADER;
-    for (i, f) in frames.iter().enumerate() {
-        let body = f.len() - DATA_HEADER;
-        o[at..at + 6].copy_from_slice(&f[4..10]); // DA = addr1 (no-DS)
-        o[at + 6..at + 12].copy_from_slice(&f[10..16]); // SA = addr2
-        o[at + 12] = (body >> 8) as u8;
-        o[at + 13] = body as u8;
-        o[at + SUB_HEADER..at + SUB_HEADER + body].copy_from_slice(&f[DATA_HEADER..]);
-        at += SUB_HEADER + body;
-        if i + 1 < frames.len() {
-            let p = pad(SUB_HEADER + body);
-            for b in &mut o[at..at + p] {
-                *b = 0;
-            }
-            at += p;
-        }
-    }
-    at
+    length
 }
 
 #[cfg(test)]
@@ -239,19 +215,19 @@ mod tests {
     #[test]
     fn build_and_check() {
         let (a, b) = (frame(61), frame(100));
-        let frames = [&a[..], &b[..]];
+        let frames = [Bytes::from(&a[..]), Bytes::from(&b[..])];
         let lens = [a.len(), b.len()];
         let mut out = [0u8; 400];
-        let n = build(&frames, &lens, 5, 7, &mut out);
-        assert_eq!(n, mpdu_length(&lens) - FCS);
+        let n = build(&frames, 5, 7, &mut out);
+        assert_eq!(n, mpdu_length(lens.into_iter()) - FCS);
         assert!(well_formed(&out[..n], 2));
         assert!(!well_formed(&out[..n - 1], 2));
         assert!(!well_formed(&out[..n], 1));
-        assert_eq!(build(&frames, &lens, 5, 7, &mut out[..n - 1]), 0);
+        assert_eq!(build(&frames, 5, 7, &mut out[..n - 1]), 0);
     }
 
     #[test]
     fn absurd_lengths_are_refused() {
-        assert_eq!(mpdu_length(&[usize::MAX, usize::MAX]), 0);
+        assert_eq!(mpdu_length([usize::MAX, usize::MAX].into_iter()), 0);
     }
 }

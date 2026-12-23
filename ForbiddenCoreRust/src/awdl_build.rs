@@ -6,6 +6,8 @@
 //! As in the C++, an input and an output buffer must not overlap (both stay owned by the caller).
 
 use crate::awdl::{NOT_AWDL, MALFORMED, UNSUPPORTED, VALID};
+use crate::dot11::take_tlv;
+use crate::ffi::{Bytes, BytesMut, Out};
 
 /// BuildResult in AWDLFrameBuilder.hpp
 pub const INVALID: u32 = 0;
@@ -70,23 +72,6 @@ pub struct DataFrameView<'a> {
     pub wifi_sequence: u16,
 }
 
-fn read16(p: &[u8]) -> u16 {
-    u16::from(p[0]) | (u16::from(p[1]) << 8)
-}
-
-fn write16(p: &mut [u8], v: u16) {
-    p[0] = v as u8;
-    p[1] = (v >> 8) as u8;
-}
-
-fn write32(p: &mut [u8], v: u32) {
-    for (i, b) in p[..4].iter_mut().enumerate() {
-        *b = (v >> (8 * i)) as u8;
-    }
-}
-
-use crate::ffi::{Bytes, BytesMut, Out};
-
 /// Finishes a builder: READY with `*written` set, or the refusal with nothing written
 fn finish(result: Result<usize, u32>, written: Out<usize>) -> u32 {
     match result {
@@ -110,26 +95,38 @@ fn build_transport_probe(local: &[u8; 6], time: u32, out: &mut [u8]) -> Result<u
     if !nonzero || local[0] & 1 != 0 {
         return Err(INVALID);
     }
-    if out.len() < 40 {
-        return Err(NO_SPACE);
-    }
-    let out = &mut out[..40];
-    out.fill(0);
-    out[0] = 0xd0;
-    for i in 0..6 {
-        out[4 + i] = 0xff; // broadcast: do not solicit an ACK from a peer
-        out[10 + i] = local[i];
-        out[16 + i] = AWDL_ADDRESS[i];
-    }
-    out[24] = 0x7f;
-    out[26] = 0x17;
-    out[27] = 0xf2;
-    out[28] = 8;
-    out[29] = 0x10;
-    out[30] = 3;
-    write32(&mut out[32..], time);
-    write32(&mut out[36..], time);
+    // broadcast: do not solicit an ACK from a peer
+    let header = action_header(&[0xff; 6], local, 3, 0, time, time);
+    out.first_chunk_mut::<40>().ok_or(NO_SPACE)?.copy_from_slice(&header);
     Ok(40)
+}
+
+/// An AWDL action frame up to its TLVs
+fn action_header(receiver: &[u8; 6], source: &[u8; 6], subtype: u8, sequence: u16, phy_time: u32, target_time: u32) -> [u8; 40] {
+    let mut h = [0; 40];
+    h[0] = 0xd0;
+    h[4..10].copy_from_slice(receiver);
+    h[10..16].copy_from_slice(source);
+    h[16..22].copy_from_slice(&AWDL_ADDRESS);
+    h[22..24].copy_from_slice(&(sequence << 4).to_le_bytes());
+    h[24..30].copy_from_slice(&[0x7f, 0, 0x17, 0xf2, 8, 0x10]);
+    h[30] = subtype;
+    h[32..36].copy_from_slice(&phy_time.to_le_bytes());
+    h[36..40].copy_from_slice(&target_time.to_le_bytes());
+    h
+}
+
+/// Writes the parts one after another to the start of `out` and returns their length. NO_SPACE, with nothing written, when
+/// they don't fit.
+fn put(out: &mut [u8], parts: &[&[u8]]) -> Result<usize, u32> {
+    let length = parts.iter().map(|p| p.len()).sum();
+    let mut to = out.get_mut(..length).ok_or(NO_SPACE)?;
+    for part in parts {
+        let (now, after) = to.split_at_mut_checked(part.len()).ok_or(NO_SPACE)?;
+        now.copy_from_slice(part);
+        to = after;
+    }
+    Ok(length)
 }
 
 /// buildLocalFrame()
@@ -159,43 +156,15 @@ fn local_frame_valid(p: &LocalFrame) -> bool {
 fn build_local_frame(p: &LocalFrame, sync: &[u8], tlvs: &[u8], out: &mut [u8]) -> Result<usize, u32> {
     // The dedicated synchronization payload is inserted once. Refuse malformed or duplicate synchronization TLVs in
     // the native static-template stream.
-    let mut offset = 0;
-    while offset < tlvs.len() {
-        if tlvs.len() - offset < 3 {
+    let mut rest = tlvs;
+    while !rest.is_empty() {
+        if !take_tlv(&mut rest).is_some_and(|(ty, _)| ty != 4) {
             return Err(INVALID);
         }
-        let length = usize::from(read16(&tlvs[offset + 1..]));
-        if tlvs[offset] == 4 || length > tlvs.len() - offset - 3 {
-            return Err(INVALID);
-        }
-        offset += 3 + length;
     }
-    let required = 43 + sync.len() + tlvs.len();
-    if out.len() < required {
-        return Err(NO_SPACE);
-    }
-    let out = &mut out[..required];
-    out.fill(0);
-    out[0] = 0xd0;
-    for i in 0..6 {
-        out[4 + i] = p.receiver[i];
-        out[10 + i] = p.source[i];
-        out[16 + i] = AWDL_ADDRESS[i];
-    }
-    write16(&mut out[22..], p.sequence << 4);
-    out[24] = 0x7f;
-    out[26] = 0x17;
-    out[27] = 0xf2;
-    out[28] = 8;
-    out[29] = 0x10;
-    out[30] = p.subtype;
-    write32(&mut out[32..], p.phy_time);
-    write32(&mut out[36..], p.target_time);
-    out[40] = 4;
-    write16(&mut out[41..], sync.len() as u16);
-    out[43..43 + sync.len()].copy_from_slice(sync);
-    out[43 + sync.len()..].copy_from_slice(tlvs);
-    Ok(required)
+    let header = action_header(&p.receiver, &p.source, p.subtype, p.sequence, p.phy_time, p.target_time);
+    let [low, high] = (sync.len() as u16).to_le_bytes();
+    put(out, &[&header, &[4, low, high], sync, tlvs])
 }
 
 /// setSyncFrameChannel(): the channel a sync frame goes out on, as tx and master channel of its sync TLV
@@ -205,10 +174,8 @@ pub extern "C" fn itl_awdl_set_sync_frame_channel(frame: BytesMut, channel: u8) 
 }
 
 fn set_sync_frame_channel(f: &mut [u8], channel: u8) -> bool {
-    if channel == 0 || f.len() < 47 {
-        return false;
-    }
-    if f[0] != 0xd0 || f[24] != 0x7f || f[40] != 4 || usize::from(read16(&f[41..])) < 4 {
+    let Some(f) = f.first_chunk_mut::<47>().filter(|_| channel != 0) else { return false };
+    if f[0] != 0xd0 || f[24] != 0x7f || f[40] != 4 || u16::from_le_bytes([f[41], f[42]]) < 4 {
         return false;
     }
     f[43] = channel;
@@ -223,10 +190,11 @@ pub extern "C" fn itl_awdl_set_sync_frame_phy_time(frame: BytesMut, phy_time: u3
 }
 
 fn set_sync_frame_phy_time(f: &mut [u8], phy_time: u32) -> bool {
-    if f.len() < 40 || f[0] != 0xd0 || f[24] != 0x7f {
+    let Some(f) = f.first_chunk_mut::<40>() else { return false };
+    if f[0] != 0xd0 || f[24] != 0x7f {
         return false;
     }
-    write32(&mut f[32..], phy_time);
+    f[32..36].copy_from_slice(&phy_time.to_le_bytes());
     true
 }
 
@@ -242,20 +210,17 @@ fn build_sync_prefix(p: &SyncPrefix, out: &mut [u8]) -> Result<usize, u32> {
     if !master_set || p.master[0] & 1 != 0 || p.next_channel == 0 || p.master_channel == 0 || p.aw_period == 0 || p.af_period == 0 {
         return Err(INVALID);
     }
-    if out.len() < 27 {
-        return Err(NO_SPACE);
-    }
-    let out = &mut out[..27];
+    let out = out.first_chunk_mut::<27>().ok_or(NO_SPACE)?;
     out[0] = p.next_channel;
-    write16(&mut out[1..], p.tx_down_counter);
+    out[1..3].copy_from_slice(&p.tx_down_counter.to_le_bytes());
     out[3] = p.master_channel;
     out[4] = p.guard_time;
-    write16(&mut out[5..], p.aw_period);
-    write16(&mut out[7..], p.af_period);
-    write16(&mut out[9..], p.flags);
-    write16(&mut out[11..], p.extension_length);
-    write16(&mut out[13..], p.common_length);
-    write16(&mut out[15..], p.remaining_aw);
+    out[5..7].copy_from_slice(&p.aw_period.to_le_bytes());
+    out[7..9].copy_from_slice(&p.af_period.to_le_bytes());
+    out[9..11].copy_from_slice(&p.flags.to_le_bytes());
+    out[11..13].copy_from_slice(&p.extension_length.to_le_bytes());
+    out[13..15].copy_from_slice(&p.common_length.to_le_bytes());
+    out[15..17].copy_from_slice(&p.remaining_aw.to_le_bytes());
     out[17] = p.min_extension;
     out[18] = p.multicast_extension;
     out[19] = p.unicast_extension;
@@ -266,8 +231,9 @@ fn build_sync_prefix(p: &SyncPrefix, out: &mut [u8]) -> Result<usize, u32> {
 
 fn valid_ipv6(p: &[u8]) -> bool {
     // Initial transport supports a 1500-byte IPv6 MTU and no jumbograms.
-    let n = p.len();
-    n >= 40 && n <= 1500 && (p[0] >> 4) == 6 && ((usize::from(p[4]) << 8) | usize::from(p[5])) == n - 40
+    p.len() <= 1500
+        && p.split_first_chunk::<40>()
+            .is_some_and(|(h, body)| h[0] >> 4 == 6 && usize::from(u16::from_be_bytes([h[4], h[5]])) == body.len())
 }
 
 /// validIPv6Payload()
@@ -287,16 +253,9 @@ fn build_ipv6_data_payload(ip: &[u8], sequence: u16, out: &mut [u8]) -> Result<u
     if !valid_ipv6(ip) {
         return Err(INVALID);
     }
-    if out.len() < ip.len() + 16 {
-        return Err(NO_SPACE);
-    }
+    let [low, high] = sequence.to_le_bytes();
     // 3 and 4: the values macOS sends with its default settings.
-    const PREFIX: [u8; 16] = [0xaa, 0xaa, 3, 0, 0x17, 0xf2, 8, 0, 3, 4, 0, 0, 0, 0, 0x86, 0xdd];
-    let out = &mut out[..ip.len() + 16];
-    out[..16].copy_from_slice(&PREFIX);
-    write16(&mut out[10..], sequence);
-    out[16..].copy_from_slice(ip);
-    Ok(16 + ip.len())
+    put(out, &[&[0xaa, 0xaa, 3, 0, 0x17, 0xf2, 8, 0, 3, 4, low, high, 0, 0, 0x86, 0xdd], ip])
 }
 
 /// buildPlainIPv6DataPayload(): plain RFC 1042 LLC/SNAP (8 bytes) and the IPv6 packet
@@ -310,18 +269,11 @@ fn build_plain_ipv6_data_payload(ip: &[u8], out: &mut [u8]) -> Result<usize, u32
     if !valid_ipv6(ip) {
         return Err(INVALID);
     }
-    if out.len() < ip.len() + 8 {
-        return Err(NO_SPACE);
-    }
-    const PREFIX: [u8; 8] = [0xaa, 0xaa, 3, 0, 0, 0, 0x86, 0xdd];
-    let out = &mut out[..ip.len() + 8];
-    out[..8].copy_from_slice(&PREFIX);
-    out[8..].copy_from_slice(ip);
-    Ok(8 + ip.len())
+    put(out, &[&[0xaa, 0xaa, 3, 0, 0, 0, 0x86, 0xdd], ip])
 }
 
 fn has_outer_data_header(f: &[u8]) -> bool {
-    f.len() >= 8 && f[..6] == [0xaa, 0xaa, 3, 0, 0, 0]
+    matches!(f, [0xaa, 0xaa, 3, 0, 0, 0, _, _, ..])
 }
 
 /// hasOuterDataHeader()
@@ -345,37 +297,33 @@ pub extern "C" fn itl_awdl_parse_ipv6_data_payload<'a>(frame: Bytes<'a>, output:
 
 /// The view points into `f`
 fn parse_ipv6_data_payload(mut f: &[u8]) -> Result<Ipv6PayloadView<'_>, u32> {
-    if f.len() < 8 {
-        return Err(MALFORMED);
-    }
+    let Some((&[.., t0, t1], after)) = f.split_first_chunk::<8>() else { return Err(MALFORMED) };
     if has_outer_data_header(f) {
         // Plain RFC 1042 IPv6 (llw0 / Continuity Camera): ethertype 0x86dd directly.
-        if f[6] == 0x86 && f[7] == 0xdd {
-            if !valid_ipv6(&f[8..]) {
+        if [t0, t1] == [0x86, 0xdd] {
+            if !valid_ipv6(after) {
                 return Err(MALFORMED);
             }
-            return Ok(Ipv6PayloadView { packet: f[8..].into(), sequence: 0, min_extension: 0, presence: 0, low_latency: true });
+            return Ok(Ipv6PayloadView { packet: after.into(), sequence: 0, min_extension: 0, presence: 0, low_latency: true });
         }
         // A different length could mean several packets in one frame, which isn't handled.
-        if ((usize::from(f[6]) << 8) | usize::from(f[7])) != f.len() - 8 {
+        if usize::from(u16::from_be_bytes([t0, t1])) != after.len() {
             return Err(UNSUPPORTED);
         }
-        f = &f[8..];
+        f = after;
     }
-    if f.len() < 16 {
-        return Err(MALFORMED);
-    }
-    const LLC: [u8; 8] = [0xaa, 0xaa, 3, 0, 0x17, 0xf2, 8, 0];
-    if f[..8] != LLC {
+    let Some((h, ip)) = f.split_first_chunk::<16>() else { return Err(MALFORMED) };
+    if h[..8] != [0xaa, 0xaa, 3, 0, 0x17, 0xf2, 8, 0] {
         return Err(NOT_AWDL);
     }
-    if read16(&f[12..]) != 0 || f[14] != 0x86 || f[15] != 0xdd {
+    if h[12..] != [0, 0, 0x86, 0xdd] {
         return Err(UNSUPPORTED);
     }
-    if !valid_ipv6(&f[16..]) {
+    if !valid_ipv6(ip) {
         return Err(MALFORMED);
     }
-    Ok(Ipv6PayloadView { packet: f[16..].into(), sequence: read16(&f[10..]), min_extension: f[8], presence: f[9], low_latency: false })
+    let sequence = u16::from_le_bytes([h[10], h[11]]);
+    Ok(Ipv6PayloadView { packet: ip.into(), sequence, min_extension: h[8], presence: h[9], low_latency: false })
 }
 
 /// copyDataEthernet(): the Ethernet frame (destination, source, ethertype, packet) of a decoded data frame
@@ -386,20 +334,11 @@ pub extern "C" fn itl_awdl_copy_data_ethernet(p: Option<&DataFrameView>, out: By
     finish(copy_data_ethernet(dst, src, ip, out), written)
 }
 
-fn copy_data_ethernet(dst: &[u8; 6], src: &[u8; 6], ip: &[u8], o: &mut [u8]) -> Result<usize, u32> {
+fn copy_data_ethernet(dst: &[u8; 6], src: &[u8; 6], ip: &[u8], out: &mut [u8]) -> Result<usize, u32> {
     if !valid_ipv6(ip) {
         return Err(INVALID);
     }
-    if o.len() < 14 + ip.len() {
-        return Err(NO_SPACE);
-    }
-    let o = &mut o[..14 + ip.len()];
-    o[..6].copy_from_slice(dst);
-    o[6..12].copy_from_slice(src);
-    o[12] = 0x86;
-    o[13] = 0xdd;
-    o[14..].copy_from_slice(ip);
-    Ok(14 + ip.len())
+    put(out, &[dst, src, &[0x86, 0xdd], ip])
 }
 
 /// parseDataFrame(): a ParseResult; `out` is written only for VALID. Input excludes radiotap; FCS presence is explicit.
@@ -417,33 +356,35 @@ pub extern "C" fn itl_awdl_parse_data_frame<'a>(f: Bytes<'a>, includes_fcs: bool
 
 /// The view points into `fr`
 fn parse_data_frame(fr: &[u8], includes_fcs: bool) -> Result<DataFrameView<'_>, u32> {
-    if fr.len() < if includes_fcs { 28 } else { 24 } {
-        return Err(MALFORMED);
-    }
-    let length = fr.len() - if includes_fcs { 4 } else { 0 };
-    if fr[0] != 0x08 && fr[0] != 0x88 {
+    let fcs = if includes_fcs { 4 } else { 0 };
+    let Some((frame, _)) = fr.len().checked_sub(fcs).and_then(|n| fr.split_at_checked(n)) else { return Err(MALFORMED) };
+    let Some((h, body)) = frame.split_first_chunk::<24>() else { return Err(MALFORMED) };
+    if h[0] != 0x08 && h[0] != 0x88 {
         return Err(NOT_AWDL);
     }
-    if fr[16..22] != AWDL_ADDRESS {
+    if h[16..22] != AWDL_ADDRESS {
         return Err(NOT_AWDL);
     }
-    if (fr[1] & 0xc7) != 0 || (fr[22] & 15) != 0 {
+    if (h[1] & 0xc7) != 0 || (h[22] & 15) != 0 {
         return Err(UNSUPPORTED);
     }
-    let src = fr[10..16].iter().any(|&b| b != 0);
-    let dst = fr[4..10].iter().any(|&b| b != 0);
-    if !src || !dst || (fr[10] & 1) != 0 {
+    let src = h[10..16].iter().any(|&b| b != 0);
+    let dst = h[4..10].iter().any(|&b| b != 0);
+    if !src || !dst || (h[10] & 1) != 0 {
         return Err(MALFORMED);
     }
-    let header = if fr[0] == 0x88 { 26 } else { 24 };
-    if length < header {
-        return Err(MALFORMED);
-    }
-    if header == 26 && (fr[24] & 0x80) != 0 {
-        return Err(UNSUPPORTED);
-    }
-    let ip = parse_ipv6_data_payload(&fr[header..length])?;
-    Ok(DataFrameView { ip, source: fr[10..].first_chunk(), destination: fr[4..].first_chunk(), wifi_sequence: read16(&fr[22..]) >> 4 })
+    let payload = if h[0] == 0x88 {
+        let Some((qos, payload)) = body.split_first_chunk::<2>() else { return Err(MALFORMED) };
+        if (qos[0] & 0x80) != 0 {
+            return Err(UNSUPPORTED);
+        }
+        payload
+    } else {
+        body
+    };
+    let ip = parse_ipv6_data_payload(payload)?;
+    let wifi_sequence = u16::from_le_bytes([h[22], h[23]]) >> 4;
+    Ok(DataFrameView { ip, source: h[10..16].first_chunk(), destination: h[4..10].first_chunk(), wifi_sequence })
 }
 
 #[cfg(test)]

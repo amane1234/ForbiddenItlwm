@@ -445,8 +445,38 @@ mod tests {
     }
 
     fn parse(raw: &[u8]) -> (i32, IwxFw, [IwxImage; IMAGES], Debug) {
-        // SAFETY: plain numbers and raw pointers, for which zero is a value
-        let (mut fw, mut debug): (IwxFw, Debug) = unsafe { (core::mem::zeroed(), core::mem::zeroed()) };
+        let mut fw = IwxFw {
+            capaflags: 0,
+            max_probe_len: 0,
+            n_scan_channels: 0,
+            phy_config: 0,
+            n_cmd_versions: 0,
+            n_stations: 0,
+            api: [0; 16],
+            capa: [0; 16],
+            calib: [Calib { flow_trigger: 0, event_trigger: 0 }; IMAGES],
+            version: [0; 3],
+            umac_error_table: 0,
+            lmac_error_table: 0,
+            error_tables: 0,
+            fseq_version: null(),
+            iml: null(),
+            iml_length: 0,
+            valid_stations: 0,
+            stop: 0,
+            tlv_type: 0,
+            n_unknown: 0,
+            unknown_type: 0,
+            left: 0,
+        };
+        let mut debug = Debug {
+            found: 0,
+            version: null(),
+            n_registers: 0,
+            destination: null(),
+            configs: [null(); MAX_DEBUG_CONFIGS],
+            config_lengths: [0; MAX_DEBUG_CONFIGS],
+        };
         let mut images = [EMPTY; IMAGES];
         let mut versions = [[0; 4]; MAX_CMD_VERSIONS];
         let err =

@@ -9,6 +9,8 @@
 # It fails if the object needs a symbol the kernel does not export: the compiler may call the memory
 # functions below (they are in libkern); anything else (panic, unwinding, formatting, 128-bit division, ...)
 # means a code change pulled in the Rust runtime.
+# It fails as well if anything in the object can still panic: there is nothing to do about a panic in the kernel. Then
+# an index, a slice range or a copy is not proven to be in bounds; use get(), first_chunk() or split_at_checked().
 set -eu
 cd "$(dirname "$0")"
 out=${OUT:-target/obj/itl_core.o}
@@ -27,4 +29,9 @@ for symbol in $undefined; do
         *) echo "unexpected undefined symbol: $symbol" >&2; exit 1 ;;
     esac
 done
+symbols=$(nm "$out") # stops here when nm can't read the object
+if echo "$symbols" | grep panicking >&2; then
+    echo "the object has code that can panic" >&2
+    exit 1
+fi
 echo "exported symbols: $(nm -g --defined-only "$out" | awk '{print $NF}' | sort | tr '\n' ' ')"

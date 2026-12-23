@@ -33,20 +33,18 @@ pub struct AddbaAnswer {
     amsdu: bool,
 }
 
-fn le16(f: &[u8], at: usize) -> u16 {
-    u16::from(f[at]) | (u16::from(f[at + 1]) << 8)
-}
-
-/// a management action frame of category 3 and `action`, to `own`, at least `min` bytes long
-fn is_ba_action(f: &[u8], own: &[u8; 6], min: usize, action: u8) -> bool {
-    f.len() >= min && f[0] == 0xd0 && f[4..10] == *own && f[24] == 3 && f[25] == action
+/// The first N bytes of a management action frame of category 3 and `action`, to `own`
+fn ba_action<'a, const N: usize>(f: &'a [u8], own: &[u8; 6], action: u8) -> Option<&'a [u8; N]> {
+    let h = f.first_chunk::<26>()?;
+    if h[0] != 0xd0 || h[4..10] != *own || h[24] != 3 || h[25] != action {
+        return None;
+    }
+    f.first_chunk()
 }
 
 fn parse_addba_request(f: &[u8], own: &[u8; 6]) -> Option<AddbaRequest> {
-    if !is_ba_action(f, own, 33, 0) {
-        return None;
-    }
-    let params = le16(f, 27);
+    let f = ba_action::<ADDBA_LENGTH>(f, own, 0)?;
+    let params = u16::from_le_bytes([f[27], f[28]]);
     let tid = (params >> 2) & 15;
     if tid >= 8 {
         return None;
@@ -60,18 +58,16 @@ fn parse_addba_request(f: &[u8], own: &[u8; 6]) -> Option<AddbaRequest> {
         immediate: params & 2 != 0,
         amsdu: params & 1 != 0,
         window: if asked == 0 || asked > BA_WINDOW_MAX { BA_WINDOW_MAX } else { asked },
-        ssn: le16(f, 31) >> 4,
+        ssn: u16::from_le_bytes([f[31], f[32]]) >> 4,
     })
 }
 
 fn parse_addba_answer(f: &[u8], own: &[u8; 6]) -> Option<AddbaAnswer> {
-    if !is_ba_action(f, own, 33, 1) {
-        return None;
-    }
-    let params = le16(f, 29);
+    let f = ba_action::<ADDBA_LENGTH>(f, own, 1)?;
+    let params = u16::from_le_bytes([f[29], f[30]]);
     Some(AddbaAnswer {
         token: f[26],
-        status: le16(f, 27),
+        status: u16::from_le_bytes([f[27], f[28]]),
         tid: ((params >> 2) & 15) as u8,
         window: params >> 6,
         immediate: params & 2 != 0,
@@ -80,10 +76,8 @@ fn parse_addba_answer(f: &[u8], own: &[u8; 6]) -> Option<AddbaAnswer> {
 }
 
 fn parse_delba(f: &[u8], own: &[u8; 6]) -> Option<(bool, u8)> {
-    if !is_ba_action(f, own, 28, 2) {
-        return None;
-    }
-    let params = le16(f, 26);
+    let f = ba_action::<28>(f, own, 2)?;
+    let params = u16::from_le_bytes([f[26], f[27]]);
     Some((params & (1 << 11) != 0, (params >> 12) as u8))
 }
 
@@ -138,15 +132,13 @@ pub extern "C" fn itl_ba_parse_delba(
 /// isAddbaFrame(): exactly the frames the driver writes, an answer or a request
 #[no_mangle]
 pub extern "C" fn itl_ba_is_addba_frame(f: Bytes) -> bool {
-    let f = f.or_empty();
-    !f.is_empty() && f.len() == ADDBA_LENGTH && f[0] == 0xd0 && f[24] == 3 && (f[25] == 0 || f[25] == 1)
+    <&[u8; ADDBA_LENGTH]>::try_from(f.or_empty()).is_ok_and(|f| f[0] == 0xd0 && f[24] == 3 && f[25] <= 1)
 }
 
 /// isDelbaFrame()
 #[no_mangle]
 pub extern "C" fn itl_ba_is_delba_frame(f: Bytes) -> bool {
-    let f = f.or_empty();
-    !f.is_empty() && f.len() == DELBA_LENGTH && f[0] == 0xd0 && f[24] == 3 && f[25] == 2
+    <&[u8; DELBA_LENGTH]>::try_from(f.or_empty()).is_ok_and(|f| f[0] == 0xd0 && f[24] == 3 && f[25] == 2)
 }
 
 #[cfg(test)]

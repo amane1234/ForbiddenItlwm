@@ -33,61 +33,46 @@ pub struct IrkTranslation {
     privacy_length: usize,
 }
 
-fn opcode(cmd: &[u8]) -> u16 {
-    if cmd.len() >= 2 {
-        u16::from(cmd[0]) | (u16::from(cmd[1]) << 8)
-    } else {
-        0
-    }
-}
-
 fn translate_irk_command(cmd: &[u8]) -> IrkTranslation {
     let mut t = IrkTranslation { kind: KIND_NONE, command: [0; 42], length: 0, privacy_command: [0; 11], privacy_length: 0 };
-    if cmd.len() < 3 || opcode(cmd) != OP_VENDOR_LE_META {
+    let Some((&[low, high, plen], p)) = cmd.split_first_chunk() else { return t };
+    if u16::from_le_bytes([low, high]) != OP_VENDOR_LE_META {
         return t;
     }
-    let plen = usize::from(cmd[2]);
     t.kind = KIND_UNKNOWN;
-    if plen < 1 || cmd.len() < 3 + plen {
-        return t;
-    }
-    let p = &cmd[3..];
-    match p[0] {
+    let Some((&sub, p)) = p.get(..usize::from(plen)).and_then(|p| p.split_first()) else { return t };
+    match sub {
         SUB_ADD => {
-            if plen != 24 {
-                return t;
-            }
+            // the peer's IRK, the type of its address, the address
+            let Ok(p) = <&[u8; 23]>::try_from(p) else { return t };
             // an all-zero peer IRK resolves no address: answered with success, nothing sent
-            if p[1..17].iter().all(|&b| b == 0) {
+            if p[..16].iter().all(|&b| b == 0) {
                 t.kind = KIND_SKIP;
                 return t;
             }
             t.command[..3].copy_from_slice(&[OP_RESOLVING_ADD as u8, (OP_RESOLVING_ADD >> 8) as u8, 39]);
-            t.command[3] = u8::from(p[17] != 0);
-            t.command[4..10].copy_from_slice(&p[18..24]);
-            t.command[10..26].copy_from_slice(&p[1..17]);
+            t.command[3] = u8::from(p[16] != 0);
+            t.command[4..10].copy_from_slice(&p[17..23]);
+            t.command[10..26].copy_from_slice(&p[..16]);
             // the local IRK (26..42) stays zero
             t.length = 3 + 39;
             t.privacy_command[..3].copy_from_slice(&[OP_PRIVACY_MODE as u8, (OP_PRIVACY_MODE >> 8) as u8, 8]);
             t.privacy_command[3] = t.command[3];
-            let address: [u8; 6] = [p[18], p[19], p[20], p[21], p[22], p[23]];
-            t.privacy_command[4..10].copy_from_slice(&address);
+            t.privacy_command[4..10].copy_from_slice(&p[17..23]);
             t.privacy_command[10] = PRIVACY_MODE_DEVICE;
             t.privacy_length = 3 + 8;
             t.kind = KIND_ADD;
         }
         SUB_REMOVE => {
-            if plen != 8 {
-                return t;
-            }
+            let Ok(p) = <&[u8; 7]>::try_from(p) else { return t };
             t.command[..3].copy_from_slice(&[OP_RESOLVING_REMOVE as u8, (OP_RESOLVING_REMOVE >> 8) as u8, 7]);
-            t.command[3] = u8::from(p[1] != 0);
-            t.command[4..10].copy_from_slice(&p[2..8]);
+            t.command[3] = u8::from(p[0] != 0);
+            t.command[4..10].copy_from_slice(&p[1..7]);
             t.length = 3 + 7;
             t.kind = KIND_REMOVE;
         }
         SUB_CLEAR => {
-            if plen != 1 {
+            if !p.is_empty() {
                 return t;
             }
             t.command[..3].copy_from_slice(&[OP_RESOLVING_CLEAR as u8, (OP_RESOLVING_CLEAR >> 8) as u8, 0]);
@@ -110,14 +95,13 @@ pub extern "C" fn itl_btle_translate_irk_command(cmd: Bytes, out: Option<Out<Irk
 /// irkCompletionStatus(): the status of a Command Complete for `op`, or -1
 #[no_mangle]
 pub extern "C" fn itl_btle_irk_completion_status(event: Bytes, op: u16) -> i32 {
-    let e = event.or_empty();
-    if e.len() < 6 || e[0] != EVT_COMMAND_COMPLETE || e[1] < 4 {
-        return -1;
-    }
-    if u16::from(e[3]) | (u16::from(e[4]) << 8) == op {
-        i32::from(e[5])
-    } else {
-        -1
+    match *event.or_empty() {
+        [EVT_COMMAND_COMPLETE, length, _, low, high, status, ..]
+            if length >= 4 && u16::from_le_bytes([low, high]) == op =>
+        {
+            i32::from(status)
+        }
+        _ => -1,
     }
 }
 
@@ -125,61 +109,36 @@ const EVT_LE_META: u8 = 0x3e;
 const SUB_ADV_REPORT: u8 = 0x02;
 const SUB_EXT_ADV_REPORT: u8 = 0x0d;
 
-fn is_rpa(addr: &[u8]) -> bool {
+fn is_rpa(addr: &[u8; 6]) -> bool {
     addr[5] & 0xc0 == 0x40
 }
 
 /// the connectable random resolvable private addresses of an LE (Extended) Advertising Report, at most `rpas.len()`
 fn extract_adv_rpas(event: &[u8], rpas: &mut [[u8; 6]]) -> usize {
-    let size = event.len();
-    if rpas.is_empty() || size < 4 || event[0] != EVT_LE_META {
-        return 0;
-    }
-    let num_reports = event[3];
-    if num_reports == 0 {
-        return 0;
-    }
+    let Some((&[EVT_LE_META, _, sub, num_reports], mut rest)) = event.split_first_chunk() else { return 0 };
     let mut found = 0;
-    let mut off = 4;
-    if event[2] == SUB_EXT_ADV_REPORT {
-        for _ in 0..num_reports {
-            if found >= rpas.len() || off + 9 > size {
-                break;
+    for _ in 0..num_reports {
+        let Some(slot) = rpas.get_mut(found) else { break };
+        // the address if the report is of a connectable device with a random one, where the length of the data is, and
+        // how many bytes follow the data
+        let (address, length_at, after) = match sub {
+            SUB_EXT_ADV_REPORT => {
+                let Some(&[event_type, _, address_type, ref address @ ..]) = rest.first_chunk::<9>() else { break };
+                (Some(address).filter(|_| event_type & 1 != 0 && address_type == 0x01), 23, 0)
             }
-            let event_type = u16::from(event[off]) | (u16::from(event[off + 1]) << 8);
-            let addr = &event[off + 3..off + 9];
-            if event_type & 1 != 0 && event[off + 2] == 0x01 && is_rpa(addr) {
-                rpas[found].copy_from_slice(addr);
-                found += 1;
+            SUB_ADV_REPORT => {
+                let Some(&[event_type, address_type, ref address @ ..]) = rest.first_chunk::<8>() else { break };
+                (Some(address).filter(|_| event_type <= 1 && address_type == 0x01), 8, 1)
             }
-            if off + 24 > size {
-                break;
-            }
-            let data_len = usize::from(event[off + 23]);
-            if off + 24 + data_len > size {
-                break;
-            }
-            off += 24 + data_len;
+            _ => break,
+        };
+        if let Some(address) = address.filter(|a| is_rpa(a)) {
+            *slot = *address;
+            found += 1;
         }
-    } else if event[2] == SUB_ADV_REPORT {
-        for _ in 0..num_reports {
-            if found >= rpas.len() || off + 8 > size {
-                break;
-            }
-            let addr = &event[off + 2..off + 8];
-            if event[off] <= 1 && event[off + 1] == 0x01 && is_rpa(addr) {
-                rpas[found].copy_from_slice(addr);
-                found += 1;
-            }
-            if off + 9 > size {
-                break;
-            }
-            let data_len = usize::from(event[off + 8]);
-            if off + 9 + data_len + 1 > size {
-                break;
-            }
-            off += 9 + data_len + 1;
-        }
+        let Some(&data_len) = rest.get(length_at) else { break };
+        let Some(next) = rest.get(length_at + 1 + usize::from(data_len) + after..) else { break };
+        rest = next;
     }
     found
 }

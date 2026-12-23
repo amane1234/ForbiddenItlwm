@@ -3,6 +3,9 @@
 //! radiotap or FCS, taken from the air, so every offset and length in it is untrusted; every access is
 //! checked, and on any failure the caller's output stays untouched.
 
+use crate::dot11::take_tlv;
+use crate::ffi::{Bytes, Out};
+
 /// ParseResult in AWDLFrameParser.hpp
 pub const NOT_AWDL: u32 = 0;
 pub const MALFORMED: u32 = 1;
@@ -35,71 +38,45 @@ pub struct ActionFrame {
     pub master_address: [u8; 6],
 }
 
-fn read16(p: &[u8]) -> u16 {
-    u16::from(p[0]) | (u16::from(p[1]) << 8)
-}
-
-fn read32(p: &[u8]) -> u32 {
-    u32::from(p[0]) | (u32::from(p[1]) << 8) | (u32::from(p[2]) << 16) | (u32::from(p[3]) << 24)
-}
-
 /// parseAction(): the decoded frame, or why not (NOT_AWDL, MALFORMED or UNSUPPORTED)
 pub fn parse_action(frame: &[u8]) -> Result<ActionFrame, u32> {
-    let length = frame.len();
-    if length < 29 || frame[0] != 0xd0 {
-        return Err(NOT_AWDL);
-    }
-    if frame[16..22] != AWDL_BSSID {
-        return Err(NOT_AWDL);
-    }
-    if frame[24] != 0x7f || frame[25] != 0 || frame[26] != 0x17 || frame[27] != 0xf2 || frame[28] != 8 {
+    let Some(h) = frame.first_chunk::<29>() else { return Err(NOT_AWDL) };
+    if h[0] != 0xd0 || h[16..22] != AWDL_BSSID || h[24..29] != [0x7f, 0, 0x17, 0xf2, 8] {
         return Err(NOT_AWDL);
     }
     // Protected or HT-control-bearing management frames need a different layout/decryption path. Never
     // interpret those bytes as a plain header.
-    if (frame[1] & 0xc7) != 0 || (frame[22] & 0x0f) != 0 {
+    if (h[1] & 0xc7) != 0 || (h[22] & 0x0f) != 0 {
         return Err(UNSUPPORTED);
     }
-    if length < FIRST_TLV {
-        return Err(MALFORMED);
-    }
-    if frame[29] != 0x10 || (frame[30] != 0 && frame[30] != 3) {
+    let Some((h, mut rest)) = frame.split_first_chunk::<FIRST_TLV>() else { return Err(MALFORMED) };
+    if h[29] != 0x10 || (h[30] != 0 && h[30] != 3) {
         return Err(UNSUPPORTED);
     }
     let mut decoded = ActionFrame {
-        subtype: frame[30],
-        phy_tx_time: read32(&frame[32..]),
-        target_tx_time: read32(&frame[36..]),
+        subtype: h[30],
+        phy_tx_time: u32::from_le_bytes([h[32], h[33], h[34], h[35]]),
+        target_tx_time: u32::from_le_bytes([h[36], h[37], h[38], h[39]]),
         ..ActionFrame::default()
     };
-    let mut offset = FIRST_TLV;
-    while offset < length {
-        if length - offset < 3 {
-            return Err(MALFORMED);
-        }
-        let kind = frame[offset];
-        let count = usize::from(read16(&frame[offset + 1..]));
-        offset += 3;
-        if count > length - offset {
-            return Err(MALFORMED);
-        }
+    while !rest.is_empty() {
+        let Some((kind, value)) = take_tlv(&mut rest) else { return Err(MALFORMED) };
         if kind == TLV_SYNC {
             // Only the fixed 27-byte synchronization prefix is decoded. An appended channel sequence
             // remains opaque for now.
-            if count < SYNC_PREFIX || decoded.has_sync {
+            let Some(p) = value.first_chunk::<SYNC_PREFIX>() else { return Err(MALFORMED) };
+            if decoded.has_sync {
                 return Err(MALFORMED);
             }
-            let p = &frame[offset..offset + count];
             decoded.has_sync = true;
             decoded.next_channel = p[0];
-            decoded.tx_down_counter = read16(&p[1..]);
+            decoded.tx_down_counter = u16::from_le_bytes([p[1], p[2]]);
             decoded.master_channel = p[3];
-            decoded.aw_period = read16(&p[5..]);
-            decoded.af_period = read16(&p[7..]);
-            decoded.remaining_aw = read16(&p[15..]);
-            decoded.master_address.copy_from_slice(&p[21..27]);
+            decoded.aw_period = u16::from_le_bytes([p[5], p[6]]);
+            decoded.af_period = u16::from_le_bytes([p[7], p[8]]);
+            decoded.remaining_aw = u16::from_le_bytes([p[15], p[16]]);
+            decoded.master_address = [p[21], p[22], p[23], p[24], p[25], p[26]];
         }
-        offset += count;
     }
     Ok(decoded)
 }
@@ -112,31 +89,21 @@ pub fn trim_zero_padding(frame: &[u8]) -> usize {
     if length <= FIRST_TLV || parse_action(frame) != Err(MALFORMED) {
         return length;
     }
-    let (mut offset, mut end) = (FIRST_TLV, FIRST_TLV);
-    while length - offset >= 3 {
-        let count = usize::from(read16(&frame[offset + 1..]));
-        if count > length - offset - 3 {
-            break;
+    let mut rest = frame.get(FIRST_TLV..).unwrap_or(&[]);
+    let mut end = FIRST_TLV;
+    while let Some((kind, value)) = take_tlv(&mut rest) {
+        if kind != 0 || !value.is_empty() {
+            end = length - rest.len();
         }
-        if frame[offset] != 0 || count != 0 {
-            end = offset + 3 + count;
-        }
-        offset += 3 + count;
     }
     if end == FIRST_TLV {
         return length;
     }
-    if frame[end..].iter().any(|&b| b != 0) {
-        return length;
-    }
-    if parse_action(&frame[..end]).is_ok() {
-        end
-    } else {
-        length
+    match frame.split_at_checked(end) {
+        Some((kept, padding)) if padding.iter().all(|&b| b == 0) && parse_action(kept).is_ok() => end,
+        _ => length,
     }
 }
-
-use crate::ffi::{Bytes, Out};
 
 /// ItlAWDL::parseAction(): a ParseResult; `out` is written only for VALID
 #[no_mangle]

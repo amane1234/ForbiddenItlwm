@@ -18,6 +18,7 @@ extern "C" {
 struct itl_bytes { const uint8_t *data; size_t length; };
 struct itl_bytes_mut { uint8_t *data; size_t length; };
 struct itl_sizes { const size_t *data; size_t count; };
+struct itl_byte_lists { const struct itl_bytes *data; size_t count; };
 struct itl_addresses_mut { uint8_t *data; size_t count; }; // `count` 6-byte addresses
 // the bytes of a NUL-terminated string, without the NUL
 static inline struct itl_bytes itl_cstring(const char *s) {
@@ -75,7 +76,7 @@ size_t itl_amsdu_mpdu_length(struct itl_sizes lengths);
 bool itl_amsdu_allowed(const struct itl_amsdu_limits *l, uint8_t tid, struct itl_sizes lengths);
 size_t itl_amsdu_room_for_next(const struct itl_amsdu_limits *l, uint8_t tid, struct itl_sizes lengths);
 bool itl_amsdu_well_formed(struct itl_bytes f, unsigned max_subframes);
-size_t itl_amsdu_build(const uint8_t *const *frames, struct itl_sizes lengths, uint8_t tid, uint16_t sequence, struct itl_bytes_mut out);
+size_t itl_amsdu_build(struct itl_byte_lists frames, uint8_t tid, uint16_t sequence, struct itl_bytes_mut out);
 
 // The framing of the TLV firmware images on its own, for tests/fw_walk_diff.cpp (the driver uses itl_iwm_fw_parse() and
 // itl_iwx_fw_parse()): header check (0 or EINVAL; ver is the header's ver field) and the walk. itl_fw_tlv_read() takes a TLV header from the bytes left at *cursor, returns ITL_FW_TLV_OK, _END
@@ -641,11 +642,14 @@ void itl_btle_translate_irk_command(struct itl_bytes cmd, struct itl_btle_irk_tr
 int32_t itl_btle_irk_completion_status(struct itl_bytes event, uint16_t opcode);
 // returns how many addresses were written to `rpas`
 size_t itl_btle_extract_adv_rpas(struct itl_bytes event, struct itl_addresses_mut rpas);
-// BTLEAdv::KcReader; returns len readable bytes at addr, or NULL
-typedef const uint8_t *(*itl_btle_kc_reader)(void *ctx, uint64_t addr, uint64_t len);
+// `read` returns {bytes, len}: len readable bytes at addr, or NULL. It gets `ctx` as it is.
+struct itl_btle_kc_reader {
+    struct itl_bytes (*read)(void *ctx, uint64_t addr, uint64_t len);
+    void *ctx;
+};
 // BTLEAdv::kcFindSymbol(): 1 found, 2 no header, 3 no entry, 4 bad entry, 5 no symtab, 6 bad symtab, 7 no symbol,
 // 8 bad symbol. *value is 0 unless found. The two names come without their NUL: itl_cstring().
-uint32_t itl_btle_kc_find_symbol(void *ctx, itl_btle_kc_reader read, uint64_t kc_header, struct itl_bytes entry_id,
+uint32_t itl_btle_kc_find_symbol(struct itl_btle_kc_reader reader, uint64_t kc_header, struct itl_bytes entry_id,
                                  struct itl_bytes symbol, uint64_t *value);
 // `code`: the function's first 6 bytes
 bool itl_btle_route_by_address_would_panic(const uint8_t *code);

@@ -97,8 +97,13 @@ inline bool inSegment(const Commands &c, uint64_t start, uint64_t len, bool code
 inline uint32_t kcFindSymbol(void *ctx, KcReader read, uint64_t kcHeader, const char *entryId, const char *symbol,
                              uint64_t &value) {
 #if defined(ITL_RUST)
+    struct Source { void *ctx; KcReader read; } source = {ctx, read};
+    const itl_btle_kc_reader reader = {[](void *from, uint64_t addr, uint64_t len) -> itl_bytes {
+        const Source *s = static_cast<const Source *>(from);
+        return {s->read(s->ctx, addr, len), size_t(len)};
+    }, &source};
     value = 0;
-    return itl_btle_kc_find_symbol(ctx, read, kcHeader, itl_cstring(entryId), itl_cstring(symbol), &value);
+    return itl_btle_kc_find_symbol(reader, kcHeader, itl_cstring(entryId), itl_cstring(symbol), &value);
 #else
     using namespace kcdetail;
     value = 0;

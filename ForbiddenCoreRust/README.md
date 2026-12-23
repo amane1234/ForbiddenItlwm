@@ -47,13 +47,18 @@ damaged input under ASan/UBSan. The parsers from `iwx_fw.rs` down in the table a
 versions of the driver functions that call them out of the source, so the C around the Rust is tested too. Names after it
 run single tests (`python3 tests/rust_port_diff.py rx_desc_iwx`). `cargo test --lib` runs the unit tests.
 
-**Where the unsafe code is.** The crate denies `unsafe_op_in_unsafe_fn`. What a C caller
-promises is in the parameter types, so all but two `itl_*` entry points are safe functions. A pointer to one object is
-`Option<&T>`, `Option<&[u8; 6]>` or, for a result, `Option<Out<T>>` (`&mut MaybeUninit<T>`), which are C pointers in the ABI
-with null as `None`. A buffer is a `Slice` or `SliceMut` (`src/ffi.rs`; `struct itl_bytes` and the like in `ItlCore.h`): a
-pointer and its length in one struct, which safe Rust can only make from a slice. The `unsafe` blocks left are the two in
-`ffi.rs` that turn those into Rust slices, the call of the Boot KC reader callback, the array of frame pointers of
-`itl_amsdu_build()`, and the trap in the panic handler. The safe functions check every length themselves. A view that points into the input
-(`Ipv6PayloadView`, `DataFrameView`) is made from the input slice, so its addresses are those the C++ returned.
+**Where the unsafe code is.** Two expressions, both in `src/ffi.rs`: they turn a pointer and a length from C into a
+Rust slice, which no safe code can do. Everything else is safe Rust, the tests included, and a unit test fails if
+`unsafe` appears anywhere else. What a C caller promises is in the parameter types, so all `itl_*` entry points are safe
+functions. A pointer to one object is `Option<&T>`, `Option<&[u8; 6]>` or, for a result, `Option<Out<T>>`
+(`&mut MaybeUninit<T>`), which are C pointers in the ABI with null as `None`. A buffer is a `Slice` or `SliceMut`
+(`struct itl_bytes` and the like in `ItlCore.h`): a pointer and its length in one struct, which safe Rust can only make
+from a slice. The Boot KC reader is a struct with a callback that returns such a buffer. The compiler can't check that C
+keeps these promises: a wrong length from C is still a wrong read. A view that points into the input (`Ipv6PayloadView`,
+`DataFrameView`) is made from the input slice, so its addresses are those the C++ returned.
+
+**No panics.** `build-object.sh` fails if anything in the object can panic, so an index or a range that the compiler can't
+prove to be in bounds doesn't get into the kext. Use `get()`, `first_chunk()`, `split_at_checked()` or a pattern, and decide
+what happens when the bytes aren't there.
 
 Not tested on hardware: the kext builds, but receiving real AWDL frames needs a machine with an Intel card.

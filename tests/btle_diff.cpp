@@ -124,7 +124,10 @@ static void testKc() {
     const uint64_t header = below(10) ? kBase : kBase + below(0x9000);
     uint64_t va = 0x1234, vc = 0x1234;
     const uint32_t ra = kcFindSymbol(&im, readImage, header, entry, sym, va);
-    const uint32_t rc = itl_btle_kc_find_symbol(&im, readImage, header, itl_cstring(entry), itl_cstring(sym), &vc);
+    const itl_btle_kc_reader reader = {[](void *ctx, uint64_t addr, uint64_t len) -> itl_bytes {
+        return {readImage(ctx, addr, len), size_t(len)};
+    }, &im};
+    const uint32_t rc = itl_btle_kc_find_symbol(reader, header, itl_cstring(entry), itl_cstring(sym), &vc);
     assert(ra == rc && va == vc);
     ++kcResults[ra];
 }

@@ -70,15 +70,18 @@ pub extern "C" fn itl_fw_tlv_read(
     tlv_len: Option<Out<usize>>,
 ) -> i32 {
     let (Some(cursor), Some(tlv_type), Some(tlv_len)) = (cursor, tlv_type, tlv_len) else { return TLV_END };
-    let Some((header, rest)) = cursor.or_empty().split_first_chunk() else { return TLV_END };
-    let (ty, length) = tlv_header(header);
+    let Some((status, ty, length)) = tlv_read(cursor) else { return TLV_END };
     tlv_type.write(ty);
     tlv_len.write(length);
+    status
+}
+
+/// TLV_OK or TLV_TOO_SHORT, the type and the length; None: TLV_END
+fn tlv_read(cursor: &mut Bytes) -> Option<(i32, u32, usize)> {
+    let (header, rest) = cursor.or_empty().split_first_chunk()?;
+    let (ty, length) = tlv_header(header);
     *cursor = rest.into();
-    if rest.len() < length {
-        return TLV_TOO_SHORT;
-    }
-    TLV_OK
+    Some((if rest.len() < length { TLV_TOO_SHORT } else { TLV_OK }, ty, length))
 }
 
 /// Moves past the value, padded to 4 bytes. False when the padded length doesn't fit (a missing pad at the end of the
@@ -95,7 +98,6 @@ pub extern "C" fn itl_fw_tlv_skip(cursor: Option<&mut Bytes>, tlv_len: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::mem::MaybeUninit;
 
     fn image(tlvs: &[(u32, &[u8])]) -> Vec<u8> {
         let mut v = vec![0u8; HEADER_SIZE];
@@ -115,10 +117,7 @@ mod tests {
     /// the two walk functions on a cursor into `img`
     fn read(img: &[u8]) -> (i32, u32, usize, &[u8]) {
         let mut cursor = Bytes::from(img);
-        let (mut t, mut l) = (MaybeUninit::new(0), MaybeUninit::new(0));
-        let status = itl_fw_tlv_read(Some(&mut cursor), Some(&mut t), Some(&mut l));
-        // SAFETY: both are initialised above
-        let (t, l) = unsafe { (t.assume_init(), l.assume_init()) };
+        let (status, t, l) = tlv_read(&mut cursor).unwrap_or((TLV_END, 0, 0));
         (status, t, l, cursor.or_empty())
     }
 
@@ -151,7 +150,7 @@ mod tests {
     fn short_and_lying() {
         let img = image(&[(1, &[0; 4])]);
         for n in 0..HEADER_SIZE {
-            let mut ver = MaybeUninit::uninit();
+            let mut ver = core::mem::MaybeUninit::uninit();
             assert_eq!(itl_fw_check_header(img[..n].into(), Some(&mut ver)), EINVAL);
         }
         let mut bad = img.clone();
