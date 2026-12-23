@@ -2035,8 +2035,10 @@ UInt32 ItlAWDLInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 
     UInt32 accepted = 0;
     for (; accepted < count && transmitDoneCount < transmitFrameCount; ++accepted) {
         UInt32 length = 0;
-        const auto *bytes = itlPacketFrame(reinterpret_cast<ItlSkywalkPacketView *>(packets[accepted]), &length);
-        if (!bytes || !queueTransmit(bytes, length, false)) ++transmitDropped;
+        auto *packet = reinterpret_cast<ItlSkywalkPacketView *>(packets[accepted]);
+        const auto *bytes = itlPacketFrame(packet, &length);
+        if (!bytes || !queueTransmit(bytes, length, false, uint8_t(itlPacketGetTrafficClass(packet) & 3)))
+            ++transmitDropped;
         transmitDone[transmitDoneCount++] = packets[accepted];
     }
     transmitAccepted += accepted;
@@ -2045,11 +2047,11 @@ UInt32 ItlAWDLInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 
 
 // Copies one Ethernet frame to the end of its queue: the real-time queue for llw0's frames and awdl0's video and voice
 // packets (realTimeFrame), the bulk queue for the rest. False when that queue is full or the frame isn't usable.
-bool ItlAWDLInterface::queueTransmit(const uint8_t *bytes, size_t length, bool lowLatency)
+bool ItlAWDLInterface::queueTransmit(const uint8_t *bytes, size_t length, bool lowLatency, uint8_t packetClass)
 {
     if (!transmitFrames || !bytes || length < 14 || length > sizeof(transmitFrames->bytes))
         return false;
-    const bool urgent = urgentFrames && ItlAWDL::realTimeFrame(bytes, length, lowLatency);
+    const bool urgent = urgentFrames && ItlAWDL::realTimeFrame(bytes, length, lowLatency, packetClass);
     TransmitFrame *ring = urgent ? urgentFrames : transmitFrames;
     const unsigned capacity = urgent ? urgentFrameCount : transmitFrameCount;
     unsigned &queued = urgent ? urgentQueued : transmitQueued;
@@ -2062,6 +2064,7 @@ bool ItlAWDLInterface::queueTransmit(const uint8_t *bytes, size_t length, bool l
     memcpy(frame.bytes, bytes, length);
     frame.length = uint16_t(length);
     frame.lowLatency = lowLatency;
+    frame.packetClass = packetClass;
     ++queued;
     if (urgent) {
         ++urgentAccepted;
@@ -2070,9 +2073,9 @@ bool ItlAWDLInterface::queueTransmit(const uint8_t *bytes, size_t length, bool l
     return true;
 }
 
-bool ItlAWDLInterface::enqueueLowLatencyTransmit(const uint8_t *bytes, size_t length)
+bool ItlAWDLInterface::enqueueLowLatencyTransmit(const uint8_t *bytes, size_t length, uint8_t packetClass)
 {
-    if (!dataTransmitEnabled || !queueTransmit(bytes, length, true)) {
+    if (!dataTransmitEnabled || !queueTransmit(bytes, length, true, packetClass)) {
         ++transmitDropped;
         return false;
     }
@@ -2135,6 +2138,7 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
                                                            transmitSequence, output, available, written)
                 : ItlAWDL::buildDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
                                                       transmitSequence, output, available, written);
+            poppedClass = frame.packetClass;
             if (peer.lastUrgent == index)
                 peer.lastUrgent = kNoFrame;   // that was the last of its real-time frames
             peer.first = frame.next;
@@ -2202,6 +2206,7 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
                     slot.next = kNoFrame;
                     slot.order = ++parkedSerial;
                     slot.lowLatency = frame.lowLatency;
+                    slot.packetClass = frame.packetClass;
                     memcpy(slot.bytes, frame.bytes, frame.length);
                     if (parkedAt >= 0) {
                         auto &peer = parkedPeerTable[parkedAt];
@@ -2243,6 +2248,7 @@ bool ItlAWDLInterface::popTransmit(uint8_t *output, size_t available, size_t *wr
                 }
                 return false;
             }
+            poppedClass = frame.packetClass;
             ringHead = (ringHead + 1) % ringCount;
             --ringQueued;
             ++transmitPopped;
@@ -2271,6 +2277,10 @@ bool ItlAWDLInterface::popTransmitFor(uint8_t *output, size_t available, size_t 
     const auto &frame = urgent ? urgentFrames[urgentHead] : transmitFrames[transmitHead];
     if (frame.length < 14 || !ItlAWDL::sameAddress(frame.bytes, destination))
         return false;
+    // Only what goes on TID 0 may be packed with a TID 0 frame. Without the real-time queue (-itlawdlnortprio) every
+    // frame does.
+    if (urgentFrames && ItlAWDL::tidForClass(frame.packetClass, frame.lowLatency))
+        return false;
     size_t length = 0;
     const auto result = frame.lowLatency
         ? ItlAWDL::buildPlainDataFrameFromEthernet(frame.bytes, frame.length, localFrameAddress,
@@ -2287,6 +2297,7 @@ bool ItlAWDLInterface::popTransmitFor(uint8_t *output, size_t available, size_t 
         transmitHead = (transmitHead + 1) % transmitFrameCount;
         --transmitQueued;
     }
+    poppedClass = frame.packetClass;
     ++transmitPopped;
     ++transmitSequence;
     *written = length;
@@ -2921,8 +2932,10 @@ UInt32 ItlLLWInterface::acceptTransmit(IOSkywalkPacket *const *packets, UInt32 c
     UInt32 accepted = 0;
     for (; accepted < count && transmitDoneCount < transmitDoneCapacity; ++accepted) {
         UInt32 length = 0;
-        const auto *bytes = itlPacketFrame(reinterpret_cast<ItlSkywalkPacketView *>(packets[accepted]), &length);
-        if (bytes && length >= 14 && parentAWDL && parentAWDL->enqueueLowLatencyTransmit(bytes, length)) {
+        auto *packet = reinterpret_cast<ItlSkywalkPacketView *>(packets[accepted]);
+        const auto *bytes = itlPacketFrame(packet, &length);
+        if (bytes && length >= 14 && parentAWDL &&
+            parentAWDL->enqueueLowLatencyTransmit(bytes, length, uint8_t(itlPacketGetTrafficClass(packet) & 3))) {
             ++txAccepted;
         } else {
             ++txDropped;
@@ -3581,6 +3594,7 @@ IOReturn AirportItlwm::buildAWDLTransmit(mbuf_t *packet, const uint8_t *holdPayl
     interface->retain();
     const bool ready = interface->popTransmit(static_cast<uint8_t *>(mbuf_data(result)), mbuf_maxlen(result), &length, holdPayloadFor,
                                                  holdEverySize, pass, holdList);
+    const uint8_t packetClass = interface->poppedPacketClass();
     interface->release();
     if (!ready) {
         mbuf_freem(result);
@@ -3588,6 +3602,7 @@ IOReturn AirportItlwm::buildAWDLTransmit(mbuf_t *packet, const uint8_t *holdPayl
     }
     mbuf_setlen(result, length);
     mbuf_pkthdr_setlen(result, length);
+    (void)mbuf_set_traffic_class(result, mbuf_traffic_class_t(packetClass & 3));   // read by the pump (ItlIwx.cpp)
     *packet = result;
     return kIOReturnSuccess;
 }
@@ -3612,6 +3627,7 @@ IOReturn AirportItlwm::buildAWDLTransmitFor(mbuf_t *packet, const uint8_t *desti
     interface->retain();
     const bool ready = interface->popTransmitFor(static_cast<uint8_t *>(mbuf_data(result)), mbuf_maxlen(result), &length,
                                                  destination, maxLength);
+    const uint8_t packetClass = interface->poppedPacketClass();
     interface->release();
     if (!ready) {
         mbuf_freem(result);
@@ -3619,6 +3635,7 @@ IOReturn AirportItlwm::buildAWDLTransmitFor(mbuf_t *packet, const uint8_t *desti
     }
     mbuf_setlen(result, length);
     mbuf_pkthdr_setlen(result, length);
+    (void)mbuf_set_traffic_class(result, mbuf_traffic_class_t(packetClass & 3));   // read by the pump (ItlIwx.cpp)
     *packet = result;
     return kIOReturnSuccess;
 }

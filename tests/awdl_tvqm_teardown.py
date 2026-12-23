@@ -200,6 +200,7 @@ static inline bool awdlCoexOrphanMatches(const struct iwx_softc *sc, int qid, bo
 static inline void *awdlPeerForTxQueueInGen(const struct iwx_softc *sc, int qid, bool allowPrevious = false) {
     return awdlGenMatches(sc, awdlCoexBaGen, allowPrevious) ? awdlPeerForTxQueue(qid) : nullptr;
 }
+static inline void *awdlFlowForTxQueueInGen(const struct iwx_softc *, int, bool = false) { return nullptr; }
 static int bus_dmamap_create(DmaTag *, int, int, int, int, int, void **m) { *m = nullptr; return 0; }
 static uint32_t IWX_AGG_SSN_TO_TXQ_IDX(uint32_t w, int n) { return n ? w % uint32_t(n) : 0; }
 
