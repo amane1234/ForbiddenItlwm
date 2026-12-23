@@ -214,6 +214,88 @@ int main() {
         assert(!t.findByIdentity(0, id)->injectedInFal);
     }
 
+    // 9. The Filter Accept List follows the RPA without another add from bluetoothd.
+    {
+        BTLEAdv::SwIrkTable t {};
+        const uint8_t id[6] = {1, 2, 3, 4, 5, 6}, id2[6] = {9, 2, 3, 4, 5, 6};
+        const uint8_t r1[6] = {1, 1, 1, 1, 1, 0x41}, r2[6] = {2, 2, 2, 2, 2, 0x42};
+        uint8_t type = 0xff, addr[6] = {}, rpa[6] = {}, old[6] = {};
+        bool removeOld = false;
+        size_t at = 0;
+        auto stale = [&] { at = 0; return t.nextStaleFal(at, type, addr, rpa, &removeOld, old); };
+        // bluetoothd's add comes first, then the key, then the device's first RPA.
+        t.noteFalIdentity(true, 0, id);
+        t.noteFalIdentity(true, 0, id);
+        assert(t.add(0, id, irkLe) && t.add(1, id2, irkLe) && !stale());
+        t.commitResolvedRpa(0, id, r1);
+        t.commitResolvedRpa(1, id2, r1);                                // not in bluetoothd's list: never offered
+        assert(stale() && type == 0 && !memcmp(addr, id, 6) && !memcmp(rpa, r1, 6) && !removeOld);
+        assert(!t.nextStaleFal(at, type, addr, rpa, &removeOld, old));  // each entry once per pass
+        t.commitFalAdd(0, id, r1);
+        assert(!stale());
+        // The RPA changes.
+        t.commitResolvedRpa(0, id, r2);
+        assert(stale() && removeOld && !memcmp(old, r1, 6) && !memcmp(rpa, r2, 6));
+        t.commitFalAdd(0, id, r2);
+        // Refused with 0x0c: offered again. Refused for good (0x07, list full): only once something changes.
+        t.falAddRefused(0, id, r2, 0x0c);
+        assert(stale() && !removeOld && !memcmp(rpa, r2, 6));
+        t.commitFalAdd(0, id, r2);
+        t.falAddRefused(0, id, r2, 0x07);
+        assert(!stale());
+        t.noteFalIdentity(true, 1, id2);
+        t.noteFalIdentity(false, 1, id2);                               // a place is free
+        assert(stale());
+        t.commitFalAdd(0, id, r2);
+        t.falAddRefused(0, id, r2, 0x07);
+        t.commitResolvedRpa(0, id, r1);                                 // a new RPA
+        assert(stale());
+        // The key is replaced: the address is still in the list. bluetoothd takes it out: nothing to follow.
+        assert(t.remove(0, id) && t.add(0, id, irkLe) && t.commitResolvedRpa(0, id, r1) && stale());
+        t.noteFalIdentity(false, 0, id);
+        assert(!stale());
+        // RPAs whose remove was refused stay owed, once each, unless they're wanted again.
+        uint8_t left[BTLEAdv::SwIrkTable::kLeftoverCap][6] = {};
+        t.addLeftover(r2);
+        t.addLeftover(r2);
+        t.addLeftover(r1);
+        t.commitFalAdd(0, id, r2);
+        t.addLeftover(r2);
+        assert(t.takeLeftovers(left) == 1 && !memcmp(left[0], r1, 6) && t.takeLeftovers(left) == 0);
+        for (uint8_t i = 0; i < BTLEAdv::SwIrkTable::kLeftoverCap + 2; ++i) {
+            const uint8_t x[6] = {i, 7, 7, 7, 7, 0x47};
+            t.addLeftover(x);
+        }
+        assert(t.takeLeftovers(left) == BTLEAdv::SwIrkTable::kLeftoverCap);
+        // Emptying the list forgets the addresses but not the keys; clearing the keys not the addresses.
+        t.noteFalIdentity(true, 0, id);
+        t.addLeftover(r1);
+        t.clearFal();
+        assert(!t.identityInFal(0, id) && !t.leftoverCount && t.count() == 2 && !t.findByIdentity(0, id)->injectedInFal);
+        t.noteFalIdentity(true, 0, id);
+        t.clear();
+        assert(t.identityInFal(0, id) && !t.count());
+        t.reset();
+        assert(!t.identityInFal(0, id));
+        // More addresses than places: the extra one isn't followed, nothing else breaks.
+        for (uint8_t i = 0; i <= BTLEAdv::SwIrkTable::kFalCap; ++i) {
+            const uint8_t x[6] = {i, 8, 8, 8, 8, 8};
+            t.noteFalIdentity(true, 0, x);
+            assert(t.identityInFal(0, x) == (i < BTLEAdv::SwIrkTable::kFalCap));
+        }
+        // The queue hands bluetoothd's own entries back with their address and status, and never expires early.
+        BTLEAdv::FalCommandQueue q {};
+        assert(q.push(BTLEAdv::kOpFalAdd, false, 100, 1, id) && q.push(BTLEAdv::kOpFalAdd, false, 100));
+        q.expire(99);
+        assert(q.count == 2 && q.expired == 0);
+        uint8_t cc[6] = {0x0e, 0x04, 0x01, 0x11, 0x20, 0x0c}, st = 0;
+        size_t len = 6;
+        BTLEAdv::FalCommandQueue::Item own {};
+        assert(q.take(cc, &len, 101, &own, &st) == 1 && len == 6 && cc[3] == 0x11 && st == 0x0c);
+        assert(!own.ours && own.hasIdentity && own.idType == 1 && !memcmp(own.idAddr, id, 6) && q.refused == 0);
+        assert(q.take(cc, &len, 101, &own, &st) == 1 && !own.hasIdentity);
+    }
+
     std::puts("PASS: btleadv_swirk");
     return 0;
 }

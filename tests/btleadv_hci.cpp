@@ -238,6 +238,59 @@ int main(){
         const uint32_t exp=d.expired;
         assert(extraRemoteReads(d,rst,3,t0)==0&&d.aborts==2&&d.expired==exp);
     }
+    {   // A clock read before another thread armed the entry isn't an expiry.
+        DataLengthState d{};uint8_t r[5]={0x16,0x20,0x02,0x53,0x00};
+        const uint64_t armed=5000000000ULL;
+        assert(extraRemoteReads(d,r,5,armed)==2);
+        assert(wrapRead(d,armed-1,64)&&d.expired==0&&dataLengthPending(d));
+        assert(!expireLinks(d,armed+kDataLengthExpiryNs+1)&&d.expired==1);
+
+        // A link that is gone gets no made-up events, whichever completion says so.
+        const uint8_t ok[14]={0x3e,12,0x04,0x00,0x53,0x00,0x01,0,0,0,0,0,0,0};
+        uint8_t bad[14],ev[14];
+        for (uint8_t status:{0x02,0x08,0x13,0x14,0x15,0x16,0x22,0x28,0x3d,0x3e}) for (int before=0;before<3;++before) {
+            d=DataLengthState{};extraRemoteReads(d,r,5,armed);
+            for (int i=0;i<before;++i){memcpy(ev,ok,14);rewriteEvent(d,ev,14);}
+            memcpy(bad,ok,14);bad[3]=status;memcpy(ev,bad,14);
+            assert(rewriteEvent(d,ev,14)==14&&!memcmp(ev,bad,14)&&!dataLengthPending(d));
+            memcpy(ev,bad,14);assert(rewriteEvent(d,ev,14)==14&&!memcmp(ev,bad,14));
+        }
+        // An older device's 0x1a (Unsupported Remote Feature) leaves the link up: bluetoothd still needs both events.
+        d=DataLengthState{};extraRemoteReads(d,r,5,armed);memcpy(bad,ok,14);bad[3]=0x1a;
+        memcpy(ev,bad,14);assert(rewriteEvent(d,ev,14)==14&&!memcmp(ev,bad,14));
+        memcpy(ev,bad,14);assert(rewriteEvent(d,ev,14)==8&&ev[2]==0x0c);
+        memcpy(ev,bad,14);assert(rewriteEvent(d,ev,14)==13&&ev[2]==0x07&&!dataLengthPending(d));
+        // Disconnection Complete: only its own link, only when it succeeded, and the event is untouched.
+        uint8_t rB[5]={0x16,0x20,0x02,0x40,0x00};
+        extraRemoteReads(d,r,5,armed);extraRemoteReads(d,rB,5,armed);
+        const uint8_t failed[6]={0x05,4,0x0c,0x53,0x00,0x13},gone[6]={0x05,4,0x00,0x53,0x00,0x13};
+        memcpy(ev,failed,6);assert(rewriteEvent(d,ev,6)==6&&findLink(d,0x53));
+        memcpy(ev,gone,6);assert(rewriteEvent(d,ev,6)==6&&!memcmp(ev,gone,6)&&!findLink(d,0x53)&&findLink(d,0x40));
+        memcpy(ev,ok,14);assert(rewriteEvent(d,ev,14)==14&&!memcmp(ev,ok,14));
+    }
+    {   // Scans, and the commands ahead of which owed ones go out.
+        ScanState s{};
+        uint8_t p[3+8]={0x41,0x20,8,1,1,1},on[9]={0x42,0x20,6,1,0,0,0,0,0},off[9]={0x42,0x20,6,0};
+        noteScan(s,p,sizeof(p));assert(!s.scanning&&s.usesAcceptList);
+        noteScan(s,on,sizeof(on));assert(s.scanning);
+        noteScan(s,off,sizeof(off));assert(!s.scanning);
+        p[4]=2;noteScan(s,p,sizeof(p));assert(!s.usesAcceptList);      // extended, not the list
+        on[5]=10;noteScan(s,on,sizeof(on));assert(!s.scanning);         // ends by itself
+        on[7]=1;noteScan(s,on,sizeof(on));assert(s.scanning);           // periodic: goes on
+        uint8_t lp[10]={0x0b,0x20,7,1,0,0,0,0,1,1},lon[5]={0x0c,0x20,2,1,0},loff[5]={0x0c,0x20,2,0,0};
+        s=ScanState{};noteScan(s,lp,10);noteScan(s,lon,5);assert(s.scanning&&s.usesAcceptList);
+        noteScan(s,loff,5);assert(!s.scanning);
+        noteScan(s,lon,5);uint8_t rst[3]={0x03,0x0c,0};noteScan(s,rst,3);assert(!s.scanning&&!s.usesAcceptList);
+        noteScan(s,nullptr,0);
+        assert(startsActivity(p,sizeof(p))&&startsActivity(on,9)&&!startsActivity(off,9));
+        assert(startsActivity(lp,10)&&startsActivity(lon,5)&&!startsActivity(loff,5));
+        uint8_t conn[13]={0x43,0x20,10},lconn[28]={0x0d,0x20,25};
+        assert(startsActivity(conn,13)&&startsActivity(lconn,28));
+        uint8_t adv[9]={0x39,0x20,6,1,1},ladv[4]={0x0a,0x20,1,1};
+        assert(startsActivity(adv,9)&&startsActivity(ladv,4));
+        adv[3]=ladv[3]=0;assert(!startsActivity(adv,9)&&!startsActivity(ladv,4));
+        assert(!startsActivity(rst,3)&&!startsActivity(nullptr,0));
+    }
     {   // Resolving-list use is only counted.
         PrivacyStats p{};
         const uint8_t add[3+39] = {0x27,0x20,39};

@@ -180,6 +180,7 @@ struct SwIrkEntry {
     uint8_t lastRpa[6];
     bool injectedInFal;
     uint8_t falRpa[6];
+    bool falGaveUp;         // the controller refused this RPA for a reason that stays (list full): not offered again
 };
 
 struct SwIrkKeySnapshot {
@@ -191,6 +192,17 @@ struct SwIrkKeySnapshot {
 struct SwIrkTable {
     static constexpr size_t kCap = 16;
     SwIrkEntry entries[kCap];
+    // The identity addresses bluetoothd has in the controller's Filter Accept List, from the controller's own answers.
+    // bluetoothd adds an identity once and the device's RPA changes about every 15 minutes, so the RPA beside it has
+    // to follow without another add from bluetoothd. Kept apart from entries: bluetoothd can add the address before
+    // the key, or replace the key. One that doesn't fit only gets its RPA at bluetoothd's own adds.
+    static constexpr size_t kFalCap = 32;
+    struct FalIdentity { bool used; uint8_t idType; uint8_t idAddr[6]; };
+    FalIdentity falIdentities[kFalCap];
+    // RPAs whose remove didn't go through: still in the controller's list, removed at a later moment.
+    static constexpr size_t kLeftoverCap = 8;
+    uint8_t leftovers[kLeftoverCap][6];
+    uint8_t leftoverCount;
 
     static bool isZero(const uint8_t irk[16]) {
         uint8_t acc = 0;
@@ -211,6 +223,94 @@ struct SwIrkTable {
         memset(entries, 0, sizeof(entries));
     }
 
+    // A controller reset: its Filter Accept List is empty too.
+    void reset() {
+        clear();
+        clearFal();
+    }
+
+    // The controller's Filter Accept List was emptied.
+    void clearFal() {
+        clearFalFlags();
+        memset(falIdentities, 0, sizeof(falIdentities));
+        leftoverCount = 0;
+    }
+
+    bool identityInFal(uint8_t idType, const uint8_t idAddr[6]) const {
+        for (const auto &f : falIdentities)
+            if (f.used && f.idType == (idType ? 1 : 0) && memcmp(f.idAddr, idAddr, 6) == 0)
+                return true;
+        return false;
+    }
+
+    // bluetoothd's own add, once the controller accepted it, or its own remove.
+    void noteFalIdentity(bool added, uint8_t idType, const uint8_t idAddr[6]) {
+        if (added) {
+            if (identityInFal(idType, idAddr))
+                return;
+            for (auto &f : falIdentities)
+                if (!f.used) {
+                    f.used = true;
+                    f.idType = idType ? 1 : 0;
+                    memcpy(f.idAddr, idAddr, 6);
+                    return;
+                }
+            return;
+        }
+        for (auto &f : falIdentities)
+            if (f.used && f.idType == (idType ? 1 : 0) && memcmp(f.idAddr, idAddr, 6) == 0)
+                f.used = false;
+        for (auto &e : entries)     // there's room again
+            e.falGaveUp = false;
+    }
+
+    // The next entry, from index on, whose identity is in the list without its current RPA. Moves index past it, so
+    // one pass offers each entry once. Outputs as prepareFalAdd.
+    bool nextStaleFal(size_t &index, uint8_t &idType, uint8_t idAddr[6], uint8_t outRpa[6], bool *needRemoveOld,
+                      uint8_t outOldRpa[6]) {
+        while (index < kCap) {
+            const SwIrkEntry &e = entries[index++];
+            if (!e.used || e.falGaveUp || !identityInFal(e.idType, e.idAddr))
+                continue;
+            if (prepareFalAdd(e.idType, e.idAddr, outRpa, needRemoveOld, outOldRpa)) {
+                idType = e.idType;
+                memcpy(idAddr, e.idAddr, 6);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void addLeftover(const uint8_t rpa[6]) {
+        for (const auto &e : entries)
+            if (e.used && e.injectedInFal && memcmp(e.falRpa, rpa, 6) == 0)
+                return;     // wanted there again
+        for (uint8_t i = 0; i < leftoverCount; ++i)
+            if (memcmp(leftovers[i], rpa, 6) == 0)
+                return;
+        if (leftoverCount < kLeftoverCap)
+            memcpy(leftovers[leftoverCount++], rpa, 6);
+    }
+
+    void dropLeftover(const uint8_t rpa[6]) {
+        for (uint8_t i = 0; i < leftoverCount; ++i)
+            if (memcmp(leftovers[i], rpa, 6) == 0) {
+                --leftoverCount;
+                if (i != leftoverCount)
+                    memcpy(leftovers[i], leftovers[leftoverCount], 6);
+                return;
+            }
+    }
+
+    // Hands the leftovers over; one that still can't be removed comes back through addLeftover.
+    size_t takeLeftovers(uint8_t out[][6]) {
+        const size_t n = leftoverCount;
+        for (size_t i = 0; i < n; ++i)
+            memcpy(out[i], leftovers[i], 6);
+        leftoverCount = 0;
+        return n;
+    }
+
     size_t snapshotFalRpas(uint8_t out[][6], size_t cap) const {
         if (!out || !cap)
             return 0;
@@ -225,8 +325,10 @@ struct SwIrkTable {
     }
 
     void clearFalFlags() {
-        for (auto &e : entries)
+        for (auto &e : entries) {
             e.injectedInFal = false;
+            e.falGaveUp = false;
+        }
     }
 
     SwIrkEntry *findByIdentity(uint8_t idType, const uint8_t idAddr[6]) {
@@ -245,6 +347,7 @@ struct SwIrkTable {
             if (memcmp(existing->irk, irk, 16) != 0) {
                 memcpy(existing->irk, irk, 16);
                 existing->hasRpa = false;
+                existing->falGaveUp = false;
             }
             return true;
         }
@@ -305,6 +408,7 @@ struct SwIrkTable {
         if (SwIrkEntry *e = findByIdentity(idType, idAddr)) {
             memcpy(e->falRpa, rpa, 6);
             e->injectedInFal = true;
+            dropLeftover(rpa);
         }
     }
 
@@ -318,6 +422,14 @@ struct SwIrkTable {
         if (SwIrkEntry *e = findByIdentity(idType, idAddr))
             if (e->injectedInFal && memcmp(e->falRpa, rpa, 6) == 0)
                 e->injectedInFal = false;
+    }
+
+    // The controller refused the RPA. 0x0c (Command Disallowed) passes; anything else would be the same next time.
+    void falAddRefused(uint8_t idType, const uint8_t idAddr[6], const uint8_t rpa[6], uint8_t status) {
+        clearFalEntryIf(idType, idAddr, rpa);
+        if (SwIrkEntry *e = findByIdentity(idType, idAddr))
+            if (status != 0x0c && e->hasRpa && memcmp(e->lastRpa, rpa, 6) == 0)
+                e->falGaveUp = true;
     }
 
     SwIrkEntry *findCachedRpa(const uint8_t rpa[6]) {
@@ -360,6 +472,8 @@ struct SwIrkTable {
         const bool newly = !e->hasRpa || memcmp(e->lastRpa, rpa, 6) != 0;
         memcpy(e->lastRpa, rpa, 6);
         e->hasRpa = true;
+        if (newly)
+            e->falGaveUp = false;
         return newly;
     }
 
@@ -440,6 +554,7 @@ struct FalCommandQueue {
         uint8_t idType;
         uint8_t idAddr[6];
         uint8_t rpa[6];
+        bool hasIdentity;
         uint64_t sentNs;
     };
     Item items[kCap];
@@ -458,7 +573,7 @@ struct FalCommandQueue {
         --count;
     }
     void expire(uint64_t nowNs) {
-        while (count && nowNs - items[head].sentNs > kExpiryNs) {
+        while (count && nowNs > items[head].sentNs && nowNs - items[head].sentNs > kExpiryNs) {
             head = uint8_t((head + 1) % kCap);
             --count;
             ++expired;
@@ -480,8 +595,10 @@ struct FalCommandQueue {
         it.op = op;
         it.ours = ours;
         it.idType = idType ? 1 : 0;
-        if (idAddr)
+        if (idAddr) {
             memcpy(it.idAddr, idAddr, 6);
+            it.hasIdentity = true;
+        }
         if (rpa)
             memcpy(it.rpa, rpa, 6);
         it.sentNs = nowNs;
@@ -505,7 +622,8 @@ struct FalCommandQueue {
         return n;
     }
     // 0: not a FAL Command Complete or nothing queued for it (passes unchanged); 1: bluetoothd's (passes unchanged);
-    // 2: ours, rewritten in place into the 0x0000 Command Complete, *length set to 5, *out filled, *status its status.
+    // 2: ours, rewritten in place into the 0x0000 Command Complete, *length set to 5. For 1 and 2, *out is the entry
+    // and *status its status.
     int take(uint8_t *event, size_t *length, uint64_t nowNs, Item *out, uint8_t *status) {
         if (!event || !length || *length < 6 || event[0] != 0x0e || event[1] < 4)
             return 0;
@@ -518,12 +636,12 @@ struct FalCommandQueue {
                 continue;
             const Item it = at(i);
             removeAt(i);
-            if (!it.ours)
-                return 1;
             if (out)
                 *out = it;
             if (status)
                 *status = event[5];
+            if (!it.ours)
+                return 1;
             if (event[5])
                 ++refused;
             ++swallowed;

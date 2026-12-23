@@ -42,7 +42,7 @@ static uint32_t localKeysPages {};
 static bool patchIrkList {};
 static bool patchSwIrk {};
 static BTLEAdv::SwIrkTable swIrkTable {};
-static uint32_t swIrkResolved {}, swIrkFalAdds {}, swIrkConnRewrites {}, swIrkFull {};
+static uint32_t swIrkResolved {}, swIrkFalAdds {}, swIrkFalRefreshes {}, swIrkConnRewrites {}, swIrkFull {};
 static BTLEAdv::FalCommandQueue falQueue {};           // FAL adds/removes in flight, ours and bluetoothd's (under lengthLock)
 static uint32_t falPaceTimeouts {}, falSwallowedSeen {}, falRefusedSeen {}, falExpiredSeen {};
 static uint32_t irkPages {};
@@ -53,6 +53,9 @@ static BTLEAdv::IrkMarkerQueue irkQueue {};           // answers owed to bluetoo
 static uint32_t irkRefusedSeen {}, irkMissedSeen {};
 static uint64_t irkMarkerSinceNs {};                   // when the oldest pending one went out
 static bool irkResolutionOn {};                  // LE Set Address Resolution Enable(1) sent since the last reset
+static BTLEAdv::ResolutionRetry resolutionRetry {};    // one the controller refused, owed to it (under lengthLock)
+static uint32_t irkResolutionRetries {};
+static BTLEAdv::ScanState scanState {};                // under lengthLock
 static int32_t irkLastAddStatus = -1, irkLastPrivacyStatus = -1, irkLastResolutionStatus = -1;   // the controller's own answers
 static constexpr uint64_t kIrkMarkerExpiryNs = 2000000000ULL;
 
@@ -355,6 +358,98 @@ static bool sendOwnFal(void *that, IOService *provider, const StandardUSB::Devic
     return false;
 }
 
+// Puts a paired device's current RPA into the Filter Accept List beside its identity address, the previous one out
+// first. An old RPA whose remove couldn't be sent stays recorded, and the new one isn't added beside it.
+static void injectOwnFal(void *that, IOService *provider, const StandardUSB::DeviceRequest &request, uint32_t timeout,
+                         uint8_t idType, const uint8_t *idAddr, const uint8_t rpa[6], bool needRemoveOld,
+                         const uint8_t oldRpa[6]) {
+    if (needRemoveOld && !sendOwnFal(that, provider, request, timeout, BTLEAdv::kOpFalRemove, idType, idAddr, oldRpa))
+        return;
+    // Recorded before it goes out: its Command Complete (a refusal clears it) can come first.
+    IOSimpleLockLock(lengthLock);
+    swIrkTable.commitFalAdd(idType, idAddr, rpa);
+    IOSimpleLockUnlock(lengthLock);
+    if (sendOwnFal(that, provider, request, timeout, BTLEAdv::kOpFalAdd, idType, idAddr, rpa)) {
+        noteHook("BTLEAdvSwIrkFalAdds", bumpCounter(swIrkFalAdds));
+    } else {
+        IOSimpleLockLock(lengthLock);
+        swIrkTable.clearFalEntryIf(idType, idAddr, rpa);
+        IOSimpleLockUnlock(lengthLock);
+    }
+}
+
+// An RPA to take out of the list. If the command can't be sent, it's owed and tried again in refreshOwnFal.
+static void removeOwnFal(void *that, IOService *provider, const StandardUSB::DeviceRequest &request, uint32_t timeout,
+                         const uint8_t rpa[6]) {
+    if (sendOwnFal(that, provider, request, timeout, BTLEAdv::kOpFalRemove, 0, nullptr, rpa) || !lengthLock)
+        return;
+    IOSimpleLockLock(lengthLock);
+    swIrkTable.addLeftover(rpa);
+    IOSimpleLockUnlock(lengthLock);
+}
+
+// -btleadvswirk, right before bluetoothd starts a scan, a connection or advertising: a paired device whose RPA changed
+// (or was first seen) since bluetoothd added it gets its current one into the Filter Accept List. Not while a scan
+// uses the list: the controller refuses changes to it then.
+static void refreshOwnFal(void *that, IOService *provider, const StandardUSB::DeviceRequest &request, uint32_t timeout) {
+    uint8_t leftovers[BTLEAdv::SwIrkTable::kLeftoverCap][6] = {};
+    size_t leftoverCount = 0;
+    IOSimpleLockLock(lengthLock);
+    const bool blocked = scanState.scanning && scanState.usesAcceptList;
+    if (!blocked)
+        leftoverCount = swIrkTable.takeLeftovers(leftovers);
+    IOSimpleLockUnlock(lengthLock);
+    if (blocked)
+        return;
+    for (size_t i = 0; i < leftoverCount; ++i)
+        removeOwnFal(that, provider, request, timeout, leftovers[i]);
+    bool sent = leftoverCount != 0;
+    for (size_t index = 0;;) {
+        uint8_t idType = 0, idAddr[6] = {}, rpa[6] = {}, oldRpa[6] = {};
+        bool needRemoveOld = false;
+        IOSimpleLockLock(lengthLock);
+        const bool stale = swIrkTable.nextStaleFal(index, idType, idAddr, rpa, &needRemoveOld, oldRpa);
+        IOSimpleLockUnlock(lengthLock);
+        if (!stale)
+            break;
+        noteHook("BTLEAdvSwIrkFalRefreshes", bumpCounter(swIrkFalRefreshes));
+        injectOwnFal(that, provider, request, timeout, idType, idAddr, rpa, needRemoveOld, oldRpa);
+        sent = true;
+    }
+    if (sent)
+        waitOwnFalAnswered();   // bluetoothd's command doesn't follow ours back to back
+}
+
+// -btleadvirklist, at the same moments: LE Set Address Resolution Enable again when the controller refused it
+// (BTLEAdv::ResolutionRetry).
+static void retryResolution(void *that, IOService *provider, const StandardUSB::DeviceRequest &request, uint32_t timeout) {
+    IOSimpleLockLock(lengthLock);
+    // With a key command still unanswered, an enable of its own can be on its way.
+    const bool send = !irkQueue.count && resolutionRetry.begin(scanState.scanning, nowNanoseconds());
+    if (send)
+        __atomic_store_n(&irkResolutionOn, true, __ATOMIC_RELAXED);   // before the answer, which can clear it
+    IOSimpleLockUnlock(lengthLock);
+    if (!send)
+        return;
+    if (sendExtra(that, provider, request, BTLEAdv::kIrkEnable, sizeof(BTLEAdv::kIrkEnable), timeout) != kIOReturnSuccess) {
+        IOSimpleLockLock(lengthLock);
+        resolutionRetry.sendFailed();
+        __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
+        IOSimpleLockUnlock(lengthLock);
+        noteHook("BTLEAdvIrkSendFailures", bumpCounter(irkSendFailures));
+        return;
+    }
+    noteHook("BTLEAdvIrkResolutionRetries", bumpCounter(irkResolutionRetries));
+    for (uint32_t ms = 0; ms < kFalPaceMS; ++ms) {   // as waitOwnFalAnswered
+        IOSimpleLockLock(lengthLock);
+        const bool pending = resolutionRetry.inFlight;
+        IOSimpleLockUnlock(lengthLock);
+        if (!pending)
+            return;
+        IOSleep(1);
+    }
+}
+
 // Per set: requested interval range (ms), primary channel map (bits 37/38/39), TX power (dBm, 127 = no preference),
 // primary PHY, enabled now, enable/disable counts. Then the last 16 commands: uptime ms, P (parameters: max interval
 // ms, channels, TX power) or E/D (enable/disable, handle 255 = all sets, duration in 10 ms units).
@@ -446,7 +541,7 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
             IOSimpleLockUnlock(lengthLock);
         }
         for (size_t i = 0; i < removeFalCount; ++i)
-            (void)sendOwnFal(that, provider, request, timeout, BTLEAdv::kOpFalRemove, 0, nullptr, removeFalRpas[i]);
+            removeOwnFal(that, provider, request, timeout, removeFalRpas[i]);
         if (removeFalCount)
             waitOwnFalAnswered();   // the marker doesn't follow a run of removes back to back
         auto *markerBuf = IOBufferMemoryDescriptor::withBytes(BTLEAdv::kIrkMarker, sizeof(BTLEAdv::kIrkMarker), kIODirectionOut);
@@ -559,6 +654,11 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
         finalLen = t.length;
         expectedOp = BTLEAdv::hciOpcode(t.command, t.length);
         useOwnStatus = true;
+        if (t.kind == BTLEAdv::kIrkClear && lengthLock) {
+            IOSimpleLockLock(lengthLock);
+            resolutionRetry.reset();   // no keys left to resolve with; the next add sends its own enable
+            IOSimpleLockUnlock(lengthLock);
+        }
     }
     // The final command goes out in its own buffer: IOBluetoothHostControllerUSBTransport passes a read-only
     // IOMemoryDescriptor, so writing into bluetoothd's descriptor returns 0 bytes. Everything that can fail is
@@ -717,8 +817,10 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 IOSimpleLockLock(lengthLock);
                 BTLEAdv::clearIrkMarkers(irkQueue);
                 irkMarkerSinceNs = 0;
+                resolutionRetry.reset();
+                scanState = BTLEAdv::ScanState{};
                 if (patchSwIrk) {
-                    swIrkTable.clear();
+                    swIrkTable.reset();
                     falQueue.reset();
                 }
                 IOSimpleLockUnlock(lengthLock);
@@ -727,7 +829,7 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         if (patchSwIrk && lengthLock) {
             if (op == BTLEAdv::kOpFalClear) {
                 IOSimpleLockLock(lengthLock);
-                swIrkTable.clearFalFlags();
+                swIrkTable.clearFal();
                 IOSimpleLockUnlock(lengthLock);
             } else if (op == BTLEAdv::kOpFalAdd && hciLength >= 10 && (hci[3] == 0x00 || hci[3] == 0x01)) {
                 uint8_t rpa[6] = {};
@@ -736,24 +838,8 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 IOSimpleLockLock(lengthLock);
                 const bool doInject = swIrkTable.prepareFalAdd(hci[3], hci + 4, rpa, &needRemoveOld, oldRpa);
                 IOSimpleLockUnlock(lengthLock);
-                if (doInject) {
-                    // An old RPA that couldn't be taken out stays recorded, and the new one isn't added beside it.
-                    const bool oldGone = !needRemoveOld ||
-                        sendOwnFal(that, provider, request, timeout, BTLEAdv::kOpFalRemove, hci[3], hci + 4, oldRpa);
-                    if (oldGone) {
-                        // Recorded before it goes out: its Command Complete (a refusal clears it) can come first.
-                        IOSimpleLockLock(lengthLock);
-                        swIrkTable.commitFalAdd(hci[3], hci + 4, rpa);
-                        IOSimpleLockUnlock(lengthLock);
-                        if (sendOwnFal(that, provider, request, timeout, BTLEAdv::kOpFalAdd, hci[3], hci + 4, rpa)) {
-                            noteHook("BTLEAdvSwIrkFalAdds", bumpCounter(swIrkFalAdds));
-                        } else {
-                            IOSimpleLockLock(lengthLock);
-                            swIrkTable.clearFalEntryIf(hci[3], hci + 4, rpa);
-                            IOSimpleLockUnlock(lengthLock);
-                        }
-                    }
-                }
+                if (doInject)
+                    injectOwnFal(that, provider, request, timeout, hci[3], hci + 4, rpa, needRemoveOld, oldRpa);
             } else if (op == BTLEAdv::kOpFalRemove && hciLength >= 10 && (hci[3] == 0x00 || hci[3] == 0x01)) {
                 uint8_t rpa[6] = {};
                 bool doRemove = false;
@@ -767,7 +853,7 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 }
                 IOSimpleLockUnlock(lengthLock);
                 if (doRemove)
-                    (void)sendOwnFal(that, provider, request, timeout, BTLEAdv::kOpFalRemove, hci[3], hci + 4, rpa);
+                    removeOwnFal(that, provider, request, timeout, rpa);
             }
         }
         if (op == BTLEAdv::kOpVendorLeMeta)
@@ -795,8 +881,10 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 lengthState.aborts = aborts;
                 BTLEAdv::clearIrkMarkers(irkQueue);
                 irkMarkerSinceNs = 0;
+                resolutionRetry.reset();
+                scanState = BTLEAdv::ScanState{};
                 if (patchSwIrk) {
-                    swIrkTable.clear();
+                    swIrkTable.reset();
                     falQueue.reset();
                 }
                 IOSimpleLockUnlock(lengthLock);
@@ -810,11 +898,17 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
             advLog.onCommand(hci, hciLength, nowNanoseconds() / 1000000ULL);
         IOLockUnlock(hciLock);
         if (lengthLock) {
-            const uint64_t now = nowNanoseconds();
             IOSimpleLockLock(lengthLock);
-            remoteReads = BTLEAdv::extraRemoteReads(lengthState, hci, hciLength, now);
+            remoteReads = BTLEAdv::extraRemoteReads(lengthState, hci, hciLength, nowNanoseconds());
             IOSimpleLockUnlock(lengthLock);
         }
+    }
+    // What the controller refused, or couldn't be told, while it was busy goes out before bluetoothd makes it busy again.
+    if (patchIrkList && lengthLock && BTLEAdv::startsActivity(hci, hciLength)) {
+        if (patchSwIrk)
+            refreshOwnFal(that, provider, request, timeout);
+        else
+            retryResolution(that, provider, request, timeout);
     }
     if (completion && (remoteReads || legacyScanAddress || action.sendSetAddress || action.sendEventMask ||
                        action.beforeCount))
@@ -862,13 +956,23 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         (forwardOp == BTLEAdv::kOpFalAdd || forwardOp == BTLEAdv::kOpFalRemove);
     if (falTheirs) {
         IOSimpleLockLock(lengthLock);
-        (void)falQueue.push(forwardOp, false, nowNanoseconds());
+        const bool identity = hciLength >= 10 && hci[3] <= 0x01;
+        (void)falQueue.push(forwardOp, false, nowNanoseconds(), hci[3], identity ? hci + 4 : nullptr);
+        // An address being removed gets no RPA beside it any more, whenever the answer comes; an add counts once
+        // it's accepted (rewriteCompletion).
+        if (identity && forwardOp == BTLEAdv::kOpFalRemove)
+            swIrkTable.noteFalIdentity(false, hci[3], hci + 4);
         IOSimpleLockUnlock(lengthLock);
     }
     const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, data, descriptor, length, completion, timeout);
     if (falTheirs && result != kIOReturnSuccess) {
         IOSimpleLockLock(lengthLock);
         falQueue.dropNewest(forwardOp, false);
+        IOSimpleLockUnlock(lengthLock);
+    }
+    if (patchIrkList && lengthLock && result == kIOReturnSuccess) {
+        IOSimpleLockLock(lengthLock);
+        BTLEAdv::noteScan(scanState, hci, hciLength);
         IOSimpleLockUnlock(lengthLock);
     }
     if (advLogOn && hciLength >= 3) {
@@ -988,7 +1092,7 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
     bool look = delayed->lengthWrapped || ((patchScanning || patchSwIrk) && status == kIOReturnSuccess);
     if (!look && patchIrkList && status == kIOReturnSuccess && lengthLock) {
         IOSimpleLockLock(lengthLock);
-        look = BTLEAdv::irkWantsEvents(irkQueue);
+        look = BTLEAdv::irkWantsEvents(irkQueue) || resolutionRetry.inFlight;
         IOSimpleLockUnlock(lengthLock);
     }
     if (!look) {
@@ -1093,10 +1197,17 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                 BTLEAdv::FalCommandQueue::Item own {};
                 uint8_t falStatus = 0;
                 IOSimpleLockLock(lengthLock);
-                if (falQueue.take(event, &rewritten, nowNanoseconds(), &own, &falStatus) == 2) {
+                const int taken = falQueue.take(event, &rewritten, nowNanoseconds(), &own, &falStatus);
+                if (taken == 2) {
                     falSwallowed = true;
                     if (falStatus && own.op == BTLEAdv::kOpFalAdd)
-                        swIrkTable.clearFalEntryIf(own.idType, own.idAddr, own.rpa);
+                        swIrkTable.falAddRefused(own.idType, own.idAddr, own.rpa, falStatus);
+                    else if (falStatus == BTLEAdv::kStatusCommandDisallowed)
+                        swIrkTable.addLeftover(own.rpa);   // still in the list
+                } else if (taken == 1 && own.hasIdentity &&
+                           falStatus == (own.op == BTLEAdv::kOpFalAdd ? 0 : BTLEAdv::kStatusCommandDisallowed)) {
+                    // An accepted add, or a remove the controller didn't do: the address is in the list.
+                    swIrkTable.noteFalIdentity(true, own.idType, own.idAddr);
                 }
                 falSwallowedNow = falQueue.swallowed;
                 falRefusedNow = falQueue.refused;
@@ -1115,8 +1226,10 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                     irkAdd = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpResolvingAdd);
                     irkPriv = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpPrivacyMode);
                     irkRes = BTLEAdv::irkCompletionStatus(event, size, BTLEAdv::kOpResolutionEnable);
-                    if (irkRes > 0)   // refused (e.g. 0x0c while scanning): tried again at the next add
+                    if (irkRes > 0)   // refused (e.g. 0x0c while scanning): sent again later (ResolutionRetry)
                         __atomic_store_n(&irkResolutionOn, false, __ATOMIC_RELAXED);
+                    if (irkRes >= 0)
+                        resolutionRetry.onAnswer(uint8_t(irkRes));
                     if (irkQueue.count) {
                         // -btleadvirklist: the head slot's final command completion becomes 0xFCE9's, carrying the
                         // status the controller gave the standard command.
@@ -1236,9 +1349,10 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
     DelayedCompletion *delayed = nullptr;
     bool poolFull = false;
     if (completion && dataBuffer && lengthLock && that == interruptPipe) {
-        const uint64_t now = nowNanoseconds();
         const size_t bufferLength = dataBuffer->getLength();
         IOSimpleLockLock(lengthLock);
+        // Read under the lock: a clock read before it can be older than an entry another thread queues meanwhile.
+        const uint64_t now = nowNanoseconds();
         // Only while a link waits, for a buffer that can hold the rewritten event, and at most
         // kMaxWrappedReads per round (PR #61). Entries expire after 2 s (audit BT03).
         lengthWrapped = BTLEAdv::wrapRead(lengthState, now, bufferLength);
@@ -1247,7 +1361,7 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
         // resolving-list completions; expire stuck markers after 2 s.
         bool irkExpired = false;
         if (patchIrkList) {
-            if (irkQueue.count && now - irkMarkerSinceNs > kIrkMarkerExpiryNs) {
+            if (BTLEAdv::irkMarkersExpired(irkQueue, irkMarkerSinceNs, now, kIrkMarkerExpiryNs)) {
                 BTLEAdv::clearIrkMarkers(irkQueue);
                 irkMarkerSinceNs = 0;
                 irkExpired = true;

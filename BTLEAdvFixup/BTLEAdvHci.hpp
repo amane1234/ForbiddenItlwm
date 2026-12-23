@@ -189,6 +189,48 @@ inline void notePrivacy(PrivacyStats &p, const uint8_t *hci, size_t length) {
         if (!p.resolutionEnabled && p.resolvingAdds) ++p.connectsWithoutResolution;
     }
 }
+// Whether bluetoothd is scanning, and whether that scan uses the Filter Accept List. The controller refuses LE Set
+// Address Resolution Enable (0x0c) during any scan, and changes to the list during a scan that uses it, so the commands
+// this kext still owes the controller wait for a moment when neither runs. Advertising and connecting can make it
+// refuse too; that isn't tracked here (a set can end by itself), a refused command just stays owed.
+enum : uint16_t {
+    kOpLeAdvEnable = 0x200a, kOpLeScanEnable = 0x200c, kOpLeExtScanParams = 0x2041, kOpLeExtScanEnable = 0x2042,
+};
+struct ScanState { bool scanning, usesAcceptList; };
+// Call it for a command that went out.
+inline void noteScan(ScanState &s, const uint8_t *hci, size_t length) {
+    if (!hci || length < 3) return;
+    switch (uint16_t(hci[0] | hci[1] << 8)) {
+    case kOpReset: s = ScanState{}; break;
+    // Scanning_Filter_Policy: bit 0 is "only devices in the Filter Accept List".
+    case kOpLeScanParams: if (length >= 10) s.usesAcceptList = hci[9] & 1; break;
+    case kOpLeExtScanParams: if (length >= 5) s.usesAcceptList = hci[4] & 1; break;
+    case kOpLeScanEnable: if (length >= 4) s.scanning = hci[3] == 1; break;
+    // Enable, Filter_Duplicates, Duration (2), Period (2). One with a duration and no period ends by itself, without
+    // another command: it doesn't count, since nothing would show that it's over.
+    case kOpLeExtScanEnable:
+        if (length >= 4)
+            s.scanning = hci[3] == 1 && !(length >= 9 && (hci[5] | hci[6]) && !(hci[7] | hci[8]));
+        break;
+    default: break;
+    }
+}
+// A command that starts (or sets up) a scan, a connection or advertising: the last moment before it to send what the
+// controller refuses once it runs.
+inline bool startsActivity(const uint8_t *hci, size_t length) {
+    if (!hci || length < 4) return false;
+    switch (uint16_t(hci[0] | hci[1] << 8)) {
+    case kOpLeScanParams:
+    case kOpLeExtScanParams:
+    case kOpLeCreateConnection:
+    case kOpLeExtCreateConnection: return true;
+    case kOpLeAdvEnable:
+    case kOpExtAdvEnable:
+    case kOpLeScanEnable:
+    case kOpLeExtScanEnable: return hci[3] == 1;
+    default: return false;
+    }
+}
 // Intel Bluetooth controllers never send an LE Data Length Change event on Tahoe, so bluetoothd
 // stays at LE_READY_WAIT_FOR_LENGTH after the link encrypts and a new BLE HID device (a mouse, a
 // keyboard) never binds: "No database exists". Already bonded devices skip GATT discovery, which
@@ -197,7 +239,7 @@ inline void notePrivacy(PrivacyStats &p, const uint8_t *hci, size_t length) {
 // two plugins hook the same function, so with this kext active that job is here instead.
 // OpenIntelWireless/IntelBluetoothFirmware#514.
 enum : uint16_t { kOpLeReadRemoteFeatures = 0x2016 };
-enum : uint8_t { kEvtLeMeta = 0x3e, kLeMetaReadRemoteFeaturesComplete = 0x04 };
+enum : uint8_t { kEvtLeMeta = 0x3e, kLeMetaReadRemoteFeaturesComplete = 0x04, kEvtDisconnectionComplete = 0x05 };
 // The link is up and encrypted when this runs, so the two events describe that link: the handle
 // comes from the completion being replaced. Values are IntelBTPatcher's: 27 octets, 328 us.
 enum : size_t { kPhyUpdateEventLength = 8, kDataLengthEventLength = 13 };
@@ -230,13 +272,14 @@ inline DataLengthLink *findLink(DataLengthState &s, uint16_t handle) {
             return &l;
     return nullptr;
 }
-// Frees the entries older than the expiry. Returns whether any entry is still waiting.
+// Frees the entries older than the expiry. Returns whether any entry is still waiting. A clock read before the
+// entry was armed (another thread armed it in between) is not an expiry.
 inline bool expireLinks(DataLengthState &s, uint64_t nowNs) {
     bool waiting = false;
     for (auto &l : s.links) {
         if (!l.outstanding)
             continue;
-        if (nowNs - l.armedNs > kDataLengthExpiryNs) {
+        if (nowNs > l.armedNs && nowNs - l.armedNs > kDataLengthExpiryNs) {
             l = DataLengthLink{};
             ++s.expired;
         } else {
@@ -315,17 +358,47 @@ inline void forgetRemoteRead(DataLengthState &s, const uint8_t *hci, size_t leng
     if (l && !--l->outstanding)
         *l = DataLengthLink{};
 }
+// The statuses that say the link itself is gone. Any other error leaves the link up and the events are still needed:
+// a Bluetooth 4.0 device answers the feature exchange with 0x1a (Unsupported Remote Feature), and bluetoothd waits
+// for the data length of that link too.
+inline bool linkGone(uint8_t status) {
+    switch (status) {
+    case 0x02:                          // Unknown Connection Identifier
+    case 0x08:                          // Connection Timeout
+    case 0x13: case 0x14: case 0x15:    // ended by the other device
+    case 0x16:                          // ended by this host
+    case 0x22:                          // LL Response Timeout
+    case 0x28:                          // Instant Passed
+    case 0x3d:                          // MIC Failure
+    case 0x3e:                          // Connection Failed to be Established
+        return true;
+    default:
+        return false;
+    }
+}
 // Rewrites one incoming event in place and returns its new size. Everything except a duplicate
 // LE Read Remote Features Complete for a link that is waiting passes through untouched; the first of
 // that link's two duplicates becomes PHY Update Complete, the second LE Data Length Change, as in
-// IntelBTPatcher.
+// IntelBTPatcher. A link that is gone (its Disconnection Complete, or a completion saying so) isn't waited for any
+// more, and its completions pass through: no PHY or data length event is made up for it.
 inline size_t rewriteEvent(DataLengthState &s, uint8_t *event, size_t length) {
-    if (!event || length < 6 || event[0] != kEvtLeMeta || event[2] != kLeMetaReadRemoteFeaturesComplete)
+    if (!event || length < 6)
+        return length;
+    if (event[0] == kEvtDisconnectionComplete && event[1] >= 4 && event[2] == 0x00) {
+        if (DataLengthLink *gone = findLink(s, dataLengthHandle(event[3], event[4])))
+            *gone = DataLengthLink{};
+        return length;
+    }
+    if (event[0] != kEvtLeMeta || event[2] != kLeMetaReadRemoteFeaturesComplete)
         return length;
     const uint8_t handleLow = event[4], handleHigh = event[5];
     DataLengthLink *l = findLink(s, dataLengthHandle(handleLow, handleHigh));
     if (!l)
         return length;
+    if (linkGone(event[3])) {
+        *l = DataLengthLink{};
+        return length;
+    }
     if (l->stage == 0) {  // the real completion goes to bluetoothd as it is
         l->stage = 1;
         return length;

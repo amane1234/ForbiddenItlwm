@@ -273,6 +273,42 @@ inline int noteIrkCommandCompletion(IrkMarkerQueue &q, const uint8_t *event, siz
 // event used to be wired, copied and checked, also with no IRK command anywhere near).
 inline bool irkWantsEvents(const IrkMarkerQueue &q) { return q.count != 0; }
 
+// Whether the oldest answer has been owed for longer than limitNs. sinceNs can be later than nowNs when another thread
+// queued a command after this one read the clock: that isn't an expiry.
+inline bool irkMarkersExpired(const IrkMarkerQueue &q, uint64_t sinceNs, uint64_t nowNs, uint64_t limitNs) {
+    return q.count && nowNs > sinceNs && nowNs - sinceNs > limitNs;
+}
+
+// LE Set Address Resolution Enable goes out with the first key. The controller takes a key during a scan or while
+// advertising, but refuses to turn resolution on then (0x0c Command Disallowed). The key is in the list, so bluetoothd
+// is told the add worked, but without resolution the list does nothing. The enable is then owed, and sent again before
+// a later scan, connection or advertising start (startsActivity) until the controller takes it. Another error wouldn't
+// go away by itself and isn't tried again.
+enum : uint8_t { kStatusCommandDisallowed = 0x0c };
+struct ResolutionRetry {
+    static constexpr uint64_t kAnswerNs = 1000000000ULL;   // an answer that hasn't come by then won't
+    bool owed, inFlight;
+    uint64_t sentNs;
+
+    void reset() { *this = ResolutionRetry{}; }
+    // The controller's answer to an enable, the first one or one sent again.
+    void onAnswer(uint8_t status) {
+        inFlight = false;
+        owed = status == kStatusCommandDisallowed;
+    }
+    // Whether to send it now. True marks it as sent; sendFailed() takes that back.
+    bool begin(bool scanning, uint64_t nowNs) {
+        if (inFlight && nowNs > sentNs && nowNs - sentNs > kAnswerNs)
+            inFlight = false;
+        if (!owed || inFlight || scanning)
+            return false;
+        inFlight = true;
+        sentNs = nowNs;
+        return true;
+    }
+    void sendFailed() { inFlight = false; }
+};
+
 // The marker's completion arrived: the oldest slot's answer, removed from the queue. False if none is pending.
 inline bool takeIrkMarker(IrkMarkerQueue &q, uint8_t &status) {
     if (!q.count)

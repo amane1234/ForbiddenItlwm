@@ -232,6 +232,37 @@ int main() {
                evMark[3] == 0xe9 && evMark[4] == 0xfc && evMark[5] == 0x1f && q.count == 0 && q.refused == 3 &&
                !irkWantsEvents(q));
     }
+    // The oldest answer's expiry; a clock read before the command was queued isn't one.
+    {
+        IrkMarkerQueue q {};
+        const uint64_t since = 5000000000ULL, limit = 2000000000ULL;
+        assert(!irkMarkersExpired(q, since, since + limit + 1, limit));     // nothing owed
+        reserveIrkMarker(q, true);
+        assert(!irkMarkersExpired(q, since, since - 1, limit) && !irkMarkersExpired(q, since, since, limit));
+        assert(!irkMarkersExpired(q, since, since + limit, limit) && irkMarkersExpired(q, since, since + limit + 1, limit));
+    }
+    // A refused LE Set Address Resolution Enable is owed until the controller takes it.
+    {
+        ResolutionRetry r {};
+        const uint64_t t = 5000000000ULL;
+        assert(!r.begin(false, t));                                     // nothing owed
+        r.onAnswer(0x0c);                                               // the first add's enable, refused during a scan
+        assert(r.owed && !r.begin(true, t));                            // still scanning
+        assert(r.begin(false, t) && r.inFlight && !r.begin(false, t));  // once, until answered
+        r.onAnswer(0x0c);                                               // refused again (advertising, say)
+        assert(!r.inFlight && r.begin(false, t + 1));
+        r.sendFailed();
+        assert(r.owed && r.begin(false, t + 2));
+        assert(!r.begin(false, t) && !r.begin(false, t + 2 + ResolutionRetry::kAnswerNs));   // older clock, not late yet
+        assert(r.begin(false, t + 3 + ResolutionRetry::kAnswerNs));     // that answer never came
+        r.onAnswer(0x00);
+        assert(!r.owed && !r.begin(false, t * 2));                      // done
+        r.onAnswer(0x01);                                               // another error: not tried again
+        assert(!r.owed);
+        r.onAnswer(0x0c);
+        r.reset();
+        assert(!r.owed && !r.inFlight);
+    }
     puts("BTLEAdvIrk: FCE9 add/remove/clear translation, unknown sub-ops, marker rewrite, controller's answers: passed (host mocks only)");
     return 0;
 }

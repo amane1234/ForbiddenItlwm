@@ -63,10 +63,11 @@ assert sit.index("snapshotFalRpas(") < sit.index("swIrkTable.clear();")
 # 5. FAL add uses prepareFalAdd / commitFalAdd and gates clearFalEntry on removedOld.
 pdr = extract("static IOReturn patched_device_request(")
 assert "swIrkTable.prepareFalAdd(" in pdr
-assert "swIrkTable.commitFalAdd(" in pdr
+inj = extract("static void injectOwnFal(")
+assert "injectOwnFal(" in pdr
 # commitFalAdd before the add goes out (its Command Complete can arrive first), refused adds undone by RPA.
-assert pdr.index("swIrkTable.commitFalAdd(") < pdr.index("BTLEAdv::kOpFalAdd, hci[3], hci + 4, rpa)")
-assert "swIrkTable.clearFalEntryIf(hci[3], hci + 4, rpa)" in pdr
+assert inj.index("BTLEAdv::kOpFalRemove") < inj.index("swIrkTable.commitFalAdd(") < inj.index("BTLEAdv::kOpFalAdd")
+assert "swIrkTable.clearFalEntryIf(idType, idAddr, rpa)" in inj
 
 # 6. Every own FAL command is queued before it goes out; bluetoothd's own FAL commands are queued too.
 own = extract("static bool sendOwnFal(")
@@ -76,8 +77,20 @@ assert "sendExtra(that, provider, request, falCmd" not in src, "raw FAL extras b
 assert "sendExtra(that, provider, request, rmCmd" not in src
 assert pdr.index("falQueue.push(forwardOp, false") < pdr.index("const IOReturn result = FunctionCast(patched_device_request")
 assert "falQueue.take(event, &rewritten" in rc
-assert "swIrkTable.clearFalEntryIf(own.idType, own.idAddr, own.rpa)" in rc
+assert "swIrkTable.falAddRefused(own.idType, own.idAddr, own.rpa, falStatus)" in rc
 # 7. IRK clear removes are paced and the marker waits for them.
-assert sit.index("sendOwnFal(") < sit.index("waitOwnFalAnswered();") < sit.index("kIrkMarker")
+assert sit.index("removeOwnFal(") < sit.index("waitOwnFalAnswered();") < sit.index("kIrkMarker")
+
+# 8. Owed commands go out before bluetoothd's own scan, connection or advertising start.
+forward = pdr.index("const IOReturn result = FunctionCast(patched_device_request")
+assert pdr.index("BTLEAdv::startsActivity(") < pdr.index("refreshOwnFal(") < pdr.index("retryResolution(") < forward
+assert forward < pdr.index("BTLEAdv::noteScan(")
+retry = extract("static void retryResolution(")
+assert retry.index("resolutionRetry.begin(") < retry.index("&irkResolutionOn, true") < retry.index("sendExtra(")
+assert "irkWantsEvents(irkQueue) || resolutionRetry.inFlight" in rc, "the retry's own answer must be looked at"
+# 9. The clock for an expiry is read with lengthLock held, or it can be older than what it's compared with.
+io = extract("static IOReturn patched_pipe_io(")
+assert io.index("IOSimpleLockLock(lengthLock)") < io.index("nowNanoseconds()") < io.index("BTLEAdv::wrapRead(")
+assert "extraRemoteReads(lengthState, hci, hciLength, nowNanoseconds())" in pdr
 
 print("btleadv_swirk_locking: unlocked AES-128, fast-path lock skip, FAL state machine, table-full, FAL answer ownership and pacing passed")
