@@ -25056,7 +25056,7 @@ iwx_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
         cmd.common.key_flags |= htole16(IWX_STA_KEY_MULTICAST);
     } else
         cmd.common.key_offset = 0;
-    // With management frame protection (WPA3, or PMF on WPA2 with -itlwmwpa3) the firmware must know
+    // With management frame protection (WPA3, or PMF on WPA2) the firmware must know
     // the key also protects management frames, as iwlwifi marks every key of an MFP station
     // (iwl_mvm_send_sta_key: STA_KEY_MFP when sta->mfp). Without it the firmware doesn't handle
     // protected deauth, disassoc and robust action frames with this key.
@@ -29788,12 +29788,18 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         int dummy;
         mccProbe = PE_parse_boot_argn("-itlmccprobe", &dummy, sizeof(dummy));
         /*
-         * WPA3-Personal (SAE) is opt-in: it changes the RSN IE we advertise
-         * (MFP capability and the RSNXE element) and switches the handshake
-         * to the SAE commit/confirm exchange.  Without -itlwmwpa3 SAE is
-         * disabled and WPA2 joins behave exactly as before.
+         * WPA3-Personal (SAE) changes the RSN IE we advertise (MFP
+         * capability and the RSNXE element) and switches the handshake to
+         * the SAE commit/confirm exchange.  It's on by default where macOS
+         * joins through WCL (Tahoe and Sequoia), as on a real Mac;
+         * -itlwmnowpa3 turns it off and WPA2 joins then behave as without it.
+         * The Sonoma and Ventura builds have no SAE join, so it stays off.
          */
+#ifdef AIRPORT_WCL
+        ic->ic_wpa3 = !PE_parse_boot_argn("-itlwmnowpa3", &dummy, sizeof(dummy));
+#else
         ic->ic_wpa3 = PE_parse_boot_argn("-itlwmwpa3", &dummy, sizeof(dummy));
+#endif
         timeout_set(&mccProbeTimer, mccProbeTimeout, sc);
         timeout_set(&csaTimer, csaTimeout, sc);
         timeout_set(&csaPmTimer, csaPmTimeout, sc);
