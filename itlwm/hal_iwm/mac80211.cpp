@@ -124,6 +124,9 @@
 #include <IOKit/IOCommandGate.h>
 #include <net80211/ieee80211_priv.h>
 #include "rs.h"
+#if defined(ITL_RUST)
+#include <ItlCore.h>
+#endif
 
 #ifdef IWM_DEBUG
 int iwm_debug = 1;
@@ -313,6 +316,9 @@ void ItlIwm::
 iwm_init_reorder_buffer(struct iwm_reorder_buffer *reorder_buf,
                         uint16_t ssn, uint16_t buf_size)
 {
+#if defined(ITL_RUST)
+    itl_reorder_init((struct itl_reorder_buffer *)reorder_buf, ssn, buf_size);
+#else
     reorder_buf->head_sn = ssn;
     reorder_buf->num_stored = 0;
     reorder_buf->buf_size = buf_size;
@@ -323,6 +329,7 @@ iwm_init_reorder_buffer(struct iwm_reorder_buffer *reorder_buf,
     reorder_buf->consec_oldsn_drops = 0;
     reorder_buf->consec_oldsn_ampdu_gp2 = 0;
     reorder_buf->consec_oldsn_prev_drop = 0;
+#endif
 }
 
 void ItlIwm::
@@ -399,6 +406,19 @@ iwm_reorder_timer_expired(void *arg)
     getmicrouptime(&now);
     USEC_TO_TIMEVAL(RX_REORDER_BUF_TIMEOUT_MQ_USEC, &timeout);
     
+#if defined(ITL_RUST)
+    /* Which slots hold frames, and which of them waited too long; reorder.rs finds how far to release. */
+    uint64_t used = 0, late = 0;
+    for (i = 0; i < buf->buf_size && i < IEEE80211_BA_MAX_WINSZ; i++) {
+        if (ml_empty(&entries[i].frames))
+            continue;
+        used |= 1ULL << i;
+        timeradd(&entries[i].reorder_time, &timeout, &expiry);
+        if (!timercmp(&now, &expiry, <))
+            late |= 1ULL << i;
+    }
+    expired = itl_reorder_expired((const struct itl_reorder_buffer *)buf, used, late, &sn);
+#else
     for (i = 0; i < buf->buf_size ; i++) {
         index = (buf->head_sn + i) % buf->buf_size;
         
@@ -419,6 +439,7 @@ iwm_reorder_timer_expired(void *arg)
         cont = 1;
         sn = (buf->head_sn + (i + 1)) & 0xfff;
     }
+#endif
     
     if (expired) {
         /* SN is set to the last expired frame + 1 */

@@ -1,17 +1,17 @@
-//! The framing of the TLV firmware image that iwx_read_firmware() (itlwm/hal_iwx/ItlIwx.cpp) reads: the file header
-//! and the walk from one TLV to the next. What each TLV means stays in C; this module only does the pointer and length
-//! arithmetic, so a cut or lying image can't take the walk outside the buffer.
+//! The framing of the TLV firmware images that hal_iwm and hal_iwx read: the file header and the walk from one TLV to the
+//! next. This module only does the length arithmetic, so a cut or lying image can't take the walk outside the buffer; what
+//! the TLVs mean is in iwm_fw.rs and iwx_fw.rs.
 //!
-//! The C loop keeps its shape: `itl_fw_tlv_read` takes the type and length, `itl_fw_tlv_skip` moves on. The C may
-//! shorten `tlv_len` before it skips (the command versions TLV does), so the skip takes the length as the C leaves it.
+//! The entry points are the walk on its own, which tests/fw_walk_diff.cpp compares with the C loop. `itl_fw_tlv_read` takes
+//! the type and length, `itl_fw_tlv_skip` moves on; the skip takes a length because the command versions TLV shortens it.
 
 use crate::ffi::{Bytes, Out};
 
-const EINVAL: i32 = 22;
+pub(crate) const EINVAL: i32 = 22;
 const TLV_MAGIC: u32 = 0x0a4c_5749;
 /// sizeof(struct iwx_tlv_ucode_header): zero, magic, 64 bytes of text, ver, build, 8 ignored bytes
 pub const HEADER_SIZE: usize = 88;
-const TLV_HEADER: usize = 8;
+pub(crate) const TLV_HEADER: usize = 8;
 
 /// itl_fw_tlv_read() results
 pub const TLV_OK: i32 = 0;
@@ -20,12 +20,12 @@ pub const TLV_END: i32 = 1;
 /// the TLV claims more bytes than are left
 pub const TLV_TOO_SHORT: i32 = 2;
 
-fn le32(b: &[u8]) -> u32 {
+pub(crate) fn le32(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
 /// The `ver` field of a valid header, or None: a non-zero first word (the old v1/v2 header) or a wrong magic
-fn check_header(h: &[u8; HEADER_SIZE]) -> Option<u32> {
+pub(crate) fn check_header(h: &[u8; HEADER_SIZE]) -> Option<u32> {
     if le32(&h[0..]) != 0 || le32(&h[4..]) != TLV_MAGIC {
         return None;
     }
@@ -33,12 +33,12 @@ fn check_header(h: &[u8; HEADER_SIZE]) -> Option<u32> {
 }
 
 /// The type and length in a TLV header
-fn tlv_header(h: &[u8; TLV_HEADER]) -> (u32, usize) {
+pub(crate) fn tlv_header(h: &[u8; TLV_HEADER]) -> (u32, usize) {
     (le32(&h[0..]), le32(&h[4..]) as usize)
 }
 
 /// How far to move past a value of `tlv_len` bytes (padded to 4) with `len` bytes left, or None if it doesn't fit
-fn skip_length(tlv_len: usize, len: usize) -> Option<usize> {
+pub(crate) fn skip_length(tlv_len: usize, len: usize) -> Option<usize> {
     let padded = tlv_len.checked_add(3)? & !3;
     if padded > len {
         return None;

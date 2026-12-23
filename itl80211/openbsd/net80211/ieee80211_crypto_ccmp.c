@@ -53,6 +53,9 @@
 #include <net80211/ieee80211_crypto.h>
 
 #include <crypto/aes.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h>
+#endif
 
 /* CCMP software crypto context */
 struct ieee80211_ccmp_ctx {
@@ -323,6 +326,15 @@ int
 ieee80211_ccmp_get_pn(uint64_t *pn, uint64_t **prsc, mbuf_t m,
     struct ieee80211_key *k)
 {
+#if defined(ITL_RUST)
+   int counter = itl_rx_pn({mtod(m, const uint8_t *), mbuf_len(m)}, false, pn);
+
+   if (counter == ITL_RX_PN_NONE)
+       return EINVAL;
+   /* the last seen packet number for this frame type/priority; 11w: management frames have their own counter */
+   *prsc = counter == ITL_RX_PN_MGMT ? &k->k_mgmt_rsc : &k->k_rsc[counter];
+   return 0;
+#else
    struct ieee80211_frame *wh;
    int hdrlen;
    const u_int8_t *ivp;
@@ -356,6 +368,7 @@ ieee80211_ccmp_get_pn(uint64_t *pn, uint64_t **prsc, mbuf_t m,
         (u_int64_t)ivp[7] << 40;
 
    return 0;
+#endif
 }
 
 mbuf_t

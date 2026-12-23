@@ -120,6 +120,9 @@
  */
 
 #include "ItlIwm.hpp"
+#if defined(ITL_RUST)
+#include <ItlCore.h> // the parsing of the NVM is in ForbiddenCoreRust (iwm_nvm.rs); the C stays under #else
+#endif
 
 /*
  * NVM read access and content parsing.  We do not support
@@ -179,6 +182,14 @@ iwm_nvm_read_chunk(struct iwm_softc *sc, uint16_t section, uint16_t offset,
         goto exit;
     }
     
+#if defined(ITL_RUST)
+    static_assert(offsetof(struct iwm_nvm_access_resp, length) == 2 && offsetof(struct iwm_nvm_access_resp, status) == 6 &&
+                  sizeof(struct iwm_nvm_access_resp) == 8, "NVM response layout (itl_core ABI)");
+    /* The response buffer has IWM_CMD_RESP_MAX bytes. */
+    if (itl_iwm_nvm_read_response({pkt->data, IWM_CMD_RESP_MAX - offsetof(struct iwm_rx_packet, data)}, offset,
+                                  {data + offset, length}, len) != 0)
+        err = EINVAL;
+#else
     /* Extract NVM response */
     nvm_resp = (struct iwm_nvm_access_resp *)pkt->data;
     if (nvm_resp == NULL)
@@ -205,6 +216,7 @@ iwm_nvm_read_chunk(struct iwm_softc *sc, uint16_t section, uint16_t offset,
     
     memcpy(data + offset, resp_data, bytes_read);
     *len = bytes_read;
+#endif
     
 exit:
     iwm_free_resp(sc, &cmd);
@@ -242,6 +254,81 @@ iwm_nvm_read_section(struct iwm_softc *sc, uint16_t section, uint8_t *data,
     return err;
 }
 
+#if defined(ITL_RUST)
+static_assert(ITL_IWM_NVM_SECTIONS == IWM_NVM_NUM_OF_SECTIONS && ITL_IWM_NVM_MAX_CHANNELS == nitems(iwm_nvm_channels_8000) &&
+              nitems(iwm_nvm_channels) == 39, "NVM sizes (itl_core ABI)");
+static_assert(IEEE80211_CHAN_CCK == 0x20 && IEEE80211_CHAN_OFDM == 0x40 && IEEE80211_CHAN_2GHZ == 0x80 &&
+              IEEE80211_CHAN_A == 0x140 && IEEE80211_CHAN_PASSIVE == 0x200 && IEEE80211_CHAN_DYN == 0x400 &&
+              IEEE80211_CHAN_HT20 == 0x10000 && IEEE80211_CHAN_HT40U == 0x20000 && IEEE80211_CHAN_HT40D == 0x40000 &&
+              IEEE80211_CHAN_DFS == 0x80000 && IEEE80211_CHAN_VHT80 == 0x8000000 && IEEE80211_CHAN_VHT160 == 0x10000000,
+              "channel flags (itl_core ABI)");
+
+int ItlIwm::
+iwm_parse_nvm_sections(struct iwm_softc *sc, struct iwm_nvm_section *sections)
+{
+    XYLog("%s\n", __FUNCTION__);
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwm_nvm_data *data = &sc->sc_nvm;
+    struct itl_bytes raw[ITL_IWM_NVM_SECTIONS];
+    struct itl_iwm_nvm nvm;
+    int i, err;
+    
+    if (sc->sc_device_family < IWM_DEVICE_FAMILY_7000)
+        panic("unknown device family %d\n", sc->sc_device_family);
+    
+    for (i = 0; i < ITL_IWM_NVM_SECTIONS; i++)
+        raw[i] = {sections[i].data, sections[i].length};
+    err = itl_iwm_nvm_parse(raw, sc->sc_device_family == IWM_DEVICE_FAMILY_7000,
+                            sc->nvm_type == IWM_NVM_SDP, &nvm);
+    if (err)
+        return err;
+    
+    data->nvm_version = nvm.version;
+    data->radio_cfg_type = nvm.radio_type;
+    data->radio_cfg_step = nvm.radio_step;
+    data->radio_cfg_dash = nvm.radio_dash;
+    data->radio_cfg_pnum = nvm.radio_pnum;
+    data->sku_cap_band_24GHz_enable = nvm.band_24ghz;
+    data->sku_cap_band_52GHz_enable = nvm.band_52ghz;
+    data->sku_cap_11n_enable = nvm.ht;
+    data->sku_cap_11ac_enable = nvm.vht;
+    data->sku_cap_mimo_disable = nvm.mimo_disable;
+    data->n_hw_addrs = nvm.n_hw_addrs;
+    if (sc->sc_device_family >= IWM_DEVICE_FAMILY_8000) {
+        data->valid_tx_ant = nvm.tx_ant;
+        data->valid_rx_ant = nvm.rx_ant;
+        data->lar_enabled = nvm.lar_enabled;
+    }
+    
+    /* itl_iwm_nvm_parse() leaves the address 0 when it isn't in the NVM */
+    if (nvm.address_source == ITL_IWM_NVM_ADDRESS_WFMP && iwm_nic_lock(sc)) {
+        uint32_t mac_addr0 = iwm_read_prph(sc, IWM_WFMP_MAC_ADDR_0);
+        uint32_t mac_addr1 = iwm_read_prph(sc, IWM_WFMP_MAC_ADDR_1);
+        iwm_nic_unlock(sc);
+        itl_iwm_nvm_wfmp_address(mac_addr0, mac_addr1, nvm.hw_addr);
+        nvm.address_source = ITL_IWM_NVM_ADDRESS_FOUND;
+    }
+    if (nvm.address_source != ITL_IWM_NVM_ADDRESS_FOUND)
+        XYLog("%s: mac address not found\n", DEVNAME(sc));
+    memcpy(data->hw_addr, nvm.hw_addr, ETHER_ADDR_LEN);
+    
+    if (nvm.vht160)
+        data->vht160_supported = true;
+    for (i = 0; i < nvm.n_channels; i++) {
+        struct ieee80211_channel *channel = &ic->ic_channels[nvm.channels[i].number];
+        channel->ic_flags = nvm.channels[i].flags;
+        channel->ic_freq = ieee80211_ieee2mhz(nvm.channels[i].number,
+                                              nvm.channels[i].flags & (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ));
+    }
+    
+    data->calib_version = 255;   /* TODO:
+                                  this value will prevent some checks from
+                                  failing, we need to check if this
+                                  field is still needed, and if it does,
+                                  where is it in the NVM */
+    return 0;
+}
+#else
 int ItlIwm::
 iwm_parse_nvm_data(struct iwm_softc *sc, const uint16_t *nvm_hw,
                    const uint16_t *nvm_sw, const uint16_t *nvm_calib,
@@ -393,6 +480,7 @@ iwm_parse_nvm_sections(struct iwm_softc *sc, struct iwm_nvm_section *sections)
     return iwm_parse_nvm_data(sc, hw, sw, calib, mac_override,
                               phy_sku, regulatory, n_regulatory);
 }
+#endif
 
 int ItlIwm::
 iwm_nvm_init(struct iwm_softc *sc)

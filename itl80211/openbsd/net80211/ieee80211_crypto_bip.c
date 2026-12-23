@@ -55,6 +55,9 @@
 
 #include <crypto/aes.h>
 #include <crypto/cmac.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h>
+#endif
 
 /* BIP software crypto context */
 struct ieee80211_bip_ctx {
@@ -170,14 +173,38 @@ ieee80211_bip_decap(struct ieee80211com *ic, mbuf_t m0,
 {
 	struct ieee80211_bip_ctx *ctx = (struct ieee80211_bip_ctx *)k->k_priv;
 	struct ieee80211_frame *wh;
+#if defined(ITL_RUST)
+	struct itl_bip bip;
+	u_int8_t mic[AES_CMAC_DIGEST_LENGTH];
+#else
 	struct ieee80211_bip_frame aad;
 	u_int8_t *mmie, mic0[8], mic[AES_CMAC_DIGEST_LENGTH];
 	u_int64_t ipn;
+#endif
 
 	wh = mtod(m0, struct ieee80211_frame *);
 	_KASSERT((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) ==
 	    IEEE80211_FC0_TYPE_MGT);
 
+#if defined(ITL_RUST)
+	/*
+	 * Management frames are contiguous, with at least a header and a
+	 * MMIE. The MIC field of the MMIE is 0 after this.
+	 */
+	static_assert(sizeof(struct ieee80211_bip_frame) == sizeof(bip.aad), "BIP AAD (itl_core ABI)");
+	switch (itl_bip_open({mtod(m0, uint8_t *), mbuf_len(m0)}, k->k_mgmt_rsc, &bip)) {
+	case ITL_BIP_OK:
+		break;
+	case ITL_BIP_REPLAY:
+		/* replayed frame, discard */
+		ic->ic_stats.is_cmac_replays++;
+		/* FALLTHROUGH */
+	default:
+		mbuf_freem(m0);
+		return NULL;
+	}
+
+#else
 	/*
 	 * It is assumed that management frames are contiguous and that
 	 * the mbuf length has already been checked to contain at least
@@ -207,15 +234,24 @@ ieee80211_bip_decap(struct ieee80211com *ic, mbuf_t m0,
 	IEEE80211_ADDR_COPY(aad.i_addr2, wh->i_addr2);
 	IEEE80211_ADDR_COPY(aad.i_addr3, wh->i_addr3);
 
+#endif
 	/* compute MIC */
 	AES_CMAC_Init(&ctx->cmac);
+#if defined(ITL_RUST)
+	AES_CMAC_Update(&ctx->cmac, bip.aad, sizeof(bip.aad));
+#else
 	AES_CMAC_Update(&ctx->cmac, (u_int8_t *)&aad, sizeof aad);
+#endif
 	AES_CMAC_Update(&ctx->cmac, (u_int8_t *)&wh[1],
 	    mbuf_len(m0) - sizeof(*wh));
 	AES_CMAC_Final(mic, &ctx->cmac);
 
 	/* check that MIC matches the one in MMIE */
+#if defined(ITL_RUST)
+	if (timingsafe_bcmp(mic, bip.mic, 8) != 0) {
+#else
 	if (timingsafe_bcmp(mic, mic0, 8) != 0) {
+#endif
 		ic->ic_stats.is_cmac_icv_errs++;
 		mbuf_freem(m0);
 		return NULL;
@@ -229,7 +265,11 @@ ieee80211_bip_decap(struct ieee80211com *ic, mbuf_t m0,
 	mbuf_adj(m0, -IEEE80211_MMIE_LEN);
 
 	/* update last seen packet number (MIC is validated) */
+#if defined(ITL_RUST)
+	k->k_mgmt_rsc = bip.ipn;
+#else
 	k->k_mgmt_rsc = ipn;
+#endif
 
 	return m0;
 }

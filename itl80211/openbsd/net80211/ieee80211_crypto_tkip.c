@@ -56,6 +56,9 @@
 
 #include <crypto/arc4.h>
 #include <crypto/michael.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h>
+#endif
 
 typedef u_int8_t  byte;	/* 8-bit byte (octet) */
 typedef u_int16_t u16b;	/* 16-bit unsigned word */
@@ -348,6 +351,15 @@ int
 ieee80211_tkip_get_tsc(uint64_t *tsc, uint64_t **prsc, mbuf_t m,
     struct ieee80211_key *k)
 {
+#if defined(ITL_RUST)
+   int counter = itl_rx_pn({mtod(m, const uint8_t *), mbuf_len(m)}, true, tsc);
+
+   if (counter == ITL_RX_PN_NONE)
+       return EINVAL;
+   /* the last seen packet number for this frame priority */
+   *prsc = &k->k_rsc[counter];
+   return 0;
+#else
    struct ieee80211_frame *wh;
    int hdrlen;
    u_int8_t tid;
@@ -378,6 +390,7 @@ ieee80211_tkip_get_tsc(uint64_t *tsc, uint64_t **prsc, mbuf_t m,
          (u_int64_t)ivp[7] << 40;
 
    return 0;
+#endif
 }
 
 mbuf_t

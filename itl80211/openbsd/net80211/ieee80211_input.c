@@ -167,22 +167,37 @@ ieee80211_get_hdrlen(const struct ieee80211_frame *wh)
     return size;
 }
 
+#if defined(ITL_RUST)
+/* What follows a header of hdrlen bytes, in the contiguous part of the frame */
+static struct itl_bytes
+ieee80211_frame_body(mbuf_t m, size_t hdrlen)
+{
+    size_t len = mbuf_len(m);
+
+    return {mtod(m, const uint8_t *) + hdrlen, len < hdrlen ? 0 : len - hdrlen};
+}
+#endif
+
 /* Post-processing for drivers which perform decryption in hardware. */
 mbuf_t
 ieee80211_input_hwdecrypt(struct ieee80211com *ic, struct ieee80211_node *ni,
     mbuf_t m, struct ieee80211_rxinfo *rxi)
 {
    struct ieee80211_key *k;
+#if !defined(ITL_RUST)
    struct ieee80211_frame *wh;
    uint64_t pn, *prsc;
    int hdrlen;
+#endif
 
    k = ieee80211_get_rxkey(ic, m, ni);
    if (k == NULL)
        goto drop;
 
+#if !defined(ITL_RUST)
    wh = mtod(m, struct ieee80211_frame *);
    hdrlen = ieee80211_get_hdrlen(wh);
+#endif
 
    /*
     * Update the last-seen packet number (PN) for drivers using hardware
@@ -193,6 +208,31 @@ ieee80211_input_hwdecrypt(struct ieee80211com *ic, struct ieee80211_node *ni,
     * Drivers are expected to leave the IV of decrypted frames intact
     * so we can update the last-seen PN and strip the IV here.
     */
+#if defined(ITL_RUST)
+   switch (k->k_cipher) {
+   case IEEE80211_CIPHER_CCMP:
+   case IEEE80211_CIPHER_TKIP: {
+       /* Drivers are expected to strip the MIC. */
+       bool tkip = k->k_cipher == IEEE80211_CIPHER_TKIP;
+       static_assert(IEEE80211_NUM_TID == 16, "k_rsc (itl_core ABI)");
+       int strip = itl_rx_hwdecrypt({mtod(m, uint8_t *), mbuf_len(m)}, tkip,
+           rxi->rxi_flags & IEEE80211_RXI_HWDEC_SAME_PN, k->k_rsc, &k->k_mgmt_rsc);
+       if (strip == ITL_HWDECRYPT_REPLAY) {
+           if (tkip)
+               ic->ic_stats.is_tkip_replays++;
+           else
+               ic->ic_stats.is_ccmp_replays++;
+       }
+       if (strip < 0)
+           goto drop;
+       if (strip > 0)
+           mbuf_adj(m, strip);
+       break;
+   }
+   default:
+       break;
+   }
+#else
    switch (k->k_cipher) {
    case IEEE80211_CIPHER_CCMP:
        if (!(wh->i_fc[1] & IEEE80211_FC1_PROTECTED)) {
@@ -259,6 +299,7 @@ ieee80211_input_hwdecrypt(struct ieee80211com *ic, struct ieee80211_node *ni,
    default:
        break;
    }
+#endif
 
    return m;
 drop:
@@ -857,6 +898,157 @@ ieee80211_defrag_timeout(void *arg)
 }
 #endif
 
+#if defined(ITL_RUST)
+/* The window and the buffer slots are handled in ForbiddenCoreRust (rx_ba.rs), which hands the frames out one by one. */
+static_assert(sizeof(struct ieee80211_rx_ba) == sizeof(struct itl_rx_ba) &&
+              offsetof(struct ieee80211_rx_ba, ba_timeout_val) == offsetof(struct itl_rx_ba, timeout_val) &&
+              offsetof(struct ieee80211_rx_ba, ba_params) == offsetof(struct itl_rx_ba, params) &&
+              offsetof(struct ieee80211_rx_ba, ba_winstart) == offsetof(struct itl_rx_ba, winstart) &&
+              offsetof(struct ieee80211_rx_ba, ba_winend) == offsetof(struct itl_rx_ba, winend) &&
+              offsetof(struct ieee80211_rx_ba, ba_winsize) == offsetof(struct itl_rx_ba, winsize) &&
+              offsetof(struct ieee80211_rx_ba, ba_head) == offsetof(struct itl_rx_ba, head) &&
+              offsetof(struct ieee80211_rx_ba, ba_gap_to) == offsetof(struct itl_rx_ba, gap_to) &&
+              offsetof(struct ieee80211_rx_ba, ba_gapwait) == offsetof(struct itl_rx_ba, gapwait) &&
+              offsetof(struct ieee80211_rx_ba, ba_winmiss) == offsetof(struct itl_rx_ba, winmiss) &&
+              offsetof(struct ieee80211_rx_ba, ba_missedsn) == offsetof(struct itl_rx_ba, missedsn) &&
+              offsetof(struct ieee80211_rx_ba, ba_token) == offsetof(struct itl_rx_ba, token),
+              "ieee80211_rx_ba layout (itl_core ABI)");
+static_assert(sizeof(struct ieee80211_ba_buf) == sizeof(struct itl_rx_ba_slot) &&
+              offsetof(struct ieee80211_ba_buf, rxi) == offsetof(struct itl_rx_ba_slot, rxi) &&
+              sizeof(struct ieee80211_rxinfo) == sizeof(struct itl_rxinfo) &&
+              offsetof(struct ieee80211_rxinfo, rxi_tstamp) == offsetof(struct itl_rxinfo, tstamp) &&
+              offsetof(struct ieee80211_rxinfo, rxi_rssi) == offsetof(struct itl_rxinfo, rssi) &&
+              offsetof(struct ieee80211_rxinfo, rxi_chan) == offsetof(struct itl_rxinfo, chan) &&
+              IEEE80211_BA_MAX_WINSZ == 64 && IEEE80211_BA_MAX_WINMISS == 8 && IEEE80211_RXI_AMPDU_DONE == 2,
+              "ieee80211_ba_buf layout (itl_core ABI)");
+
+/* Move the window: forward the frames that leave it, then run the gap timer. */
+static void
+ieee80211_input_ba_run(struct ieee80211com *ic, struct ieee80211_node *ni,
+                       struct ieee80211_rx_ba *ba, struct itl_rx_ba_work *work, struct mbuf_list *ml)
+{
+    struct ieee80211_ba_buf frame;
+    
+    while (itl_rx_ba_next((struct itl_rx_ba *)ba, (struct itl_rx_ba_slot *)ba->ba_buf, work,
+                          (struct itl_rx_ba_slot *)&frame))
+        ieee80211_inputm(&ic->ic_if, frame.m, ni, &frame.rxi, ml);
+    ic->ic_stats.is_ht_rx_ba_frame_lost += work->lost;
+    
+    /* Do not re-arm the gap timeout if we made no progress. */
+    if (!work->flushed)
+        return;
+    if (timeout_pending(&ba->ba_gap_to))
+        timeout_del(&ba->ba_gap_to);
+    if (ba->ba_gapwait)
+        timeout_add_msec(&ba->ba_gap_to, IEEE80211_BA_GAP_TIMEOUT);
+}
+
+/*
+ * Process a received data MPDU related to a specific HT-immediate Block Ack
+ * agreement (see 9.10.7.6).
+ */
+void
+ieee80211_input_ba(struct ieee80211com *ic, mbuf_t m,
+                   struct ieee80211_node *ni, int tid, struct ieee80211_rxinfo *rxi,
+                   struct mbuf_list *ml)
+{
+    struct _ifnet *ifp = &ic->ic_if;
+    struct ieee80211_rx_ba *ba = &ni->ni_rx_ba[tid];
+    struct ieee80211_frame *wh;
+    struct itl_rx_ba_work work;
+    bool gap;
+    u_int16_t sn;
+    
+    wh = mtod(m, struct ieee80211_frame *);
+    sn = letoh16(*(u_int16_t *)wh->i_seq) >> IEEE80211_SEQ_SEQ_SHIFT;
+    
+    /* reset Block Ack inactivity timer */
+    if (ba->ba_timeout_val != 0)
+        timeout_add_usec(&ba->ba_to, ba->ba_timeout_val);
+    
+    switch (itl_rx_ba_check((struct itl_rx_ba *)ba, ba->ba_buf != NULL, sn, &work)) {
+        case ITL_RX_BA_BELOW:	/* SN < WinStartB */
+            ic->ic_stats.is_ht_rx_frame_below_ba_winstart++;
+            mbuf_freem(m);	/* discard the MPDU */
+            return;
+        case ITL_RX_BA_NO_BUFFER:
+            XYLog("SEVERE !!!! %s %d ba->ba_buf == NULL\n", __FUNCTION__, __LINE__);
+            ifp->netStat->inputErrors++;
+            ic->ic_stats.is_ht_rx_ba_no_buf++;
+            mbuf_freem(m);
+            return;
+        case ITL_RX_BA_MISSED:	/* WinEndB < SN, by more than a window */
+            ic->ic_stats.is_ht_rx_frame_above_ba_winend++;
+            ic->ic_stats.is_ht_rx_ba_winmiss++;
+            ifp->netStat->inputErrors++;
+            mbuf_freem(m);	/* discard the MPDU */
+            return;
+        case ITL_RX_BA_JUMP:
+            /* It appears the window has moved for real. */
+            ic->ic_stats.is_ht_rx_frame_above_ba_winend++;
+            ic->ic_stats.is_ht_rx_ba_window_jump++;
+            ieee80211_input_ba_run(ic, ni, ba, &work, ml);
+            break;
+        case ITL_RX_BA_SLIDE:
+            ic->ic_stats.is_ht_rx_frame_above_ba_winend++;
+            ic->ic_stats.is_ht_rx_ba_window_slide++;
+            ieee80211_input_ba_run(ic, ni, ba, &work, ml);
+            break;
+        case ITL_RX_BA_INSIDE:	/* WinStartB <= SN <= WinEndB */
+            break;
+    }
+    
+    /* store the received MPDU in the buffer, with its Rx meta-data */
+    if (!itl_rx_ba_store((struct itl_rx_ba *)ba, (struct itl_rx_ba_slot *)ba->ba_buf, sn, m,
+                         (const struct itl_rxinfo *)rxi, &gap)) {
+        ic->ic_stats.is_ht_rx_ba_dup++;
+        ifp->netStat->inputErrors++;
+        ic->ic_stats.is_ht_rx_ba_no_buf++;
+        mbuf_freem(m);
+        return;
+    }
+    if (gap)
+        timeout_add_msec(&ba->ba_gap_to, IEEE80211_BA_GAP_TIMEOUT);
+    
+    ieee80211_input_ba_flush(ic, ni, ba, ml);
+}
+
+/* Flush a consecutive sequence of frames from the reorder buffer. */
+void
+ieee80211_input_ba_flush(struct ieee80211com *ic, struct ieee80211_node *ni,
+                         struct ieee80211_rx_ba *ba, struct mbuf_list *ml)
+{
+    struct itl_rx_ba_work work;
+    
+    itl_rx_ba_flush(&work);
+    ieee80211_input_ba_run(ic, ni, ba, &work, ml);
+}
+
+/*
+ * Forcibly move the BA window forward to remove a leading gap which has
+ * been causing frames to linger in the reordering buffer for too long.
+ */
+int
+ieee80211_input_ba_gap_skip(struct ieee80211_rx_ba *ba)
+{
+    return itl_rx_ba_skip_gap((struct itl_rx_ba *)ba, (const struct itl_rx_ba_slot *)ba->ba_buf);
+}
+
+/*
+ * Change the value of WinStartB (move window forward) upon reception of a
+ * BlockAckReq frame or an ADDBA Request (PBAC).
+ */
+void
+ieee80211_ba_move_window(struct ieee80211com *ic, struct ieee80211_node *ni,
+                         u_int8_t tid, u_int16_t ssn, struct mbuf_list *ml)
+{
+    struct ieee80211_rx_ba *ba = &ni->ni_rx_ba[tid];
+    struct itl_rx_ba_work work;
+    
+    itl_rx_ba_move((const struct itl_rx_ba *)ba, ssn, &work);
+    ieee80211_input_ba_run(ic, ni, ba, &work, ml);
+}
+#else
 /*
  * Process a received data MPDU related to a specific HT-immediate Block Ack
  * agreement (see 9.10.7.6).
@@ -1039,6 +1231,7 @@ ieee80211_input_ba_gap_skip(struct ieee80211_rx_ba *ba)
 
     return skipped;
 }
+#endif
 
 void
 ieee80211_input_ba_gap_timeout(void *arg)
@@ -1064,6 +1257,7 @@ ieee80211_input_ba_gap_timeout(void *arg)
 }
 
 
+#if !defined(ITL_RUST)
 /*
  * Change the value of WinStartB (move window forward) upon reception of a
  * BlockAckReq frame or an ADDBA Request (PBAC).
@@ -1098,6 +1292,7 @@ ieee80211_ba_move_window(struct ieee80211com *ic, struct ieee80211_node *ni,
     
     ieee80211_input_ba_flush(ic, ni, ba, ml);
 }
+#endif
 
 void
 ieee80211_enqueue_data(struct ieee80211com *ic, mbuf_t m,
@@ -1198,9 +1393,11 @@ void
 ieee80211_decap(struct ieee80211com *ic, mbuf_t m,
                 struct ieee80211_node *ni, int hdrlen, struct mbuf_list *ml)
 {
-    struct ether_header eh;
     struct ieee80211_frame *wh;
+#if !defined(ITL_RUST)
+    struct ether_header eh;
     struct llc *llc;
+#endif
     int mcast;
     
     if (mbuf_len(m) < hdrlen + LLC_SNAPFRAMELEN &&
@@ -1210,6 +1407,15 @@ ieee80211_decap(struct ieee80211com *ic, mbuf_t m,
     }
     wh = mtod(m, struct ieee80211_frame *);
     mcast = IEEE80211_IS_MULTICAST(wh->i_addr1);
+#if defined(ITL_RUST)
+    int strip = itl_msdu_decap({mtod(m, uint8_t *), mbuf_len(m)}, hdrlen, mbuf_pkthdr_len(m));
+    if (strip < 0) {
+        ic->ic_stats.is_rx_decap++;
+        mbuf_freem(m);
+        return;
+    }
+    mbuf_adj(m, strip);
+#else
     switch (wh->i_fc[1] & IEEE80211_FC1_DIR_MASK) {
         case IEEE80211_FC1_DIR_NODS:
             IEEE80211_ADDR_COPY(eh.ether_dhost, wh->i_addr1);
@@ -1243,6 +1449,7 @@ ieee80211_decap(struct ieee80211com *ic, mbuf_t m,
         mbuf_adj(m, hdrlen - ETHER_HDR_LEN);
     }
     memcpy(mtod(m, caddr_t), &eh, ETHER_HDR_LEN);
+#endif
     if (!ALIGNED_POINTER(mtod(m, caddr_t) + ETHER_HDR_LEN, u_int32_t)) {
         mbuf_t m0 = m;
         m = m_dup_pkt(m0, ETHER_ALIGN, M_NOWAIT);
@@ -1255,6 +1462,7 @@ ieee80211_decap(struct ieee80211com *ic, mbuf_t m,
     ieee80211_enqueue_data(ic, m, ni, mcast, ml);
 }
 
+#if !defined(ITL_RUST)
 int
 ieee80211_amsdu_decap_validate(struct ieee80211com *ic, mbuf_t m,
                                struct ieee80211_node *ni)
@@ -1298,6 +1506,7 @@ ieee80211_amsdu_decap_validate(struct ieee80211com *ic, mbuf_t m,
     
     return 0;
 }
+#endif
 
 /*
  * Decapsulate an Aggregate MSDU (see 7.2.2.2).
@@ -1307,14 +1516,36 @@ ieee80211_amsdu_decap(struct ieee80211com *ic, mbuf_t m,
                       struct ieee80211_node *ni, int hdrlen, struct mbuf_list *ml)
 {
     mbuf_t n;
+#if defined(ITL_RUST)
+    const uint8_t *receiver = NULL, *transmitter = NULL;
+    int mcast;
+#else
     struct ether_header *eh;
     struct llc *llc;
     int len, pad, mcast;
+#endif
     struct ieee80211_frame *wh;
     struct mbuf_list subframes = MBUF_LIST_INITIALIZER();
     
     wh = mtod(m, struct ieee80211_frame *);
     mcast = IEEE80211_IS_MULTICAST(wh->i_addr1);
+#if defined(ITL_RUST)
+    switch (ic->ic_opmode) {
+#ifndef IEEE80211_STA_ONLY
+        case IEEE80211_M_HOSTAP:
+            /* Subframes must use the source address of the node which transmitted the A-MSDU: no MAC spoofing. */
+            transmitter = ni->ni_macaddr;
+            break;
+#endif
+        case IEEE80211_M_STA:
+            /* Subframes must be addressed to me. */
+            receiver = ic->ic_myaddr;
+            break;
+        default:
+            /* Ignore MONITOR/IBSS modes for now. */
+            break;
+    }
+#endif
     
     /* strip 802.11 header */
     mbuf_adj(m, hdrlen);
@@ -1327,6 +1558,19 @@ ieee80211_amsdu_decap(struct ieee80211com *ic, mbuf_t m,
             ml_purge(&subframes);
             return;
         }
+#if defined(ITL_RUST)
+        struct itl_msdu msdu;
+        if (!itl_msdu_next({mtod(m, uint8_t *), mbuf_len(m)}, mbuf_pkthdr_len(m), receiver, transmitter, &msdu)) {
+            /* stop processing A-MSDU subframes */
+            ic->ic_stats.is_rx_decap++;
+            ml_purge(&subframes);
+            mbuf_freem(m);
+            return;
+        }
+        if (msdu.strip != 0)
+            mbuf_adj(m, msdu.strip);
+        const int len = msdu.length, pad = msdu.pad;
+#else
         eh = mtod(m, struct ether_header *);
         /* examine 802.3 header */
         len = ntohs(eh->ether_type);
@@ -1364,6 +1608,7 @@ ieee80211_amsdu_decap(struct ieee80211com *ic, mbuf_t m,
             return;
         }
         
+#endif
         /* "detach" our A-MSDU subframe from the others */
         n = NULL;
         if (mbuf_split(m, len, MBUF_DONTWAIT, &n) != 0 || n == NULL) {
@@ -1374,6 +1619,7 @@ ieee80211_amsdu_decap(struct ieee80211com *ic, mbuf_t m,
             return;
         }
         
+#if !defined(ITL_RUST)
         if (ieee80211_amsdu_decap_validate(ic, m, ni)) {
             /* stop processing A-MSDU subframes */
             ic->ic_stats.is_rx_decap++;
@@ -1384,11 +1630,14 @@ ieee80211_amsdu_decap(struct ieee80211com *ic, mbuf_t m,
             return;
         }
         
+#endif
         ml_enqueue(&subframes, m);
         
         m = n;
         /* remove padding */
+#if !defined(ITL_RUST)
         pad = ((len + 3) & ~3) - len;
+#endif
         mbuf_adj(m, pad);
     }
     
@@ -1398,6 +1647,54 @@ ieee80211_amsdu_decap(struct ieee80211com *ic, mbuf_t m,
     mbuf_freem(m);
 }
 
+#if defined(ITL_RUST)
+static_assert(sizeof(struct ieee80211_edca_ac_params) == sizeof(struct itl_edca_ac) && EDCA_NUM_AC == 4 &&
+              offsetof(struct ieee80211_edca_ac_params, ac_ecwmin) == offsetof(struct itl_edca_ac, ecwmin) &&
+              offsetof(struct ieee80211_edca_ac_params, ac_ecwmax) == offsetof(struct itl_edca_ac, ecwmax) &&
+              offsetof(struct ieee80211_edca_ac_params, ac_aifsn) == offsetof(struct itl_edca_ac, aifsn) &&
+              offsetof(struct ieee80211_edca_ac_params, ac_txoplimit) == offsetof(struct itl_edca_ac, txoplimit) &&
+              offsetof(struct ieee80211_edca_ac_params, ac_acm) == offsetof(struct itl_edca_ac, acm),
+              "ieee80211_edca_ac_params layout (itl_core ABI)");
+
+/*
+ * Parse an EDCA Parameter Set element (see 7.3.2.27) or a WMM parameter element.
+ */
+static int
+ieee80211_input_edca(struct ieee80211com *ic, const u_int8_t *frm, bool wmm)
+{
+    struct itl_edca edca;
+
+    if (!itl_edca_read({frm, size_t(2) + frm[1]}, wmm, &edca)) {
+        ic->ic_stats.is_rx_elem_toosmall++;
+        return IEEE80211_REASON_IE_INVALID;
+    }
+    /*
+     * Check if EDCA parameters have changed XXX if we miss more than
+     * 15 consecutive beacons, we might not detect changes to EDCA
+     * parameters due to wraparound of the 4-bit Update Count field.
+     */
+    if (edca.update_count == ic->ic_edca_updtcount)
+        return 0;    /* no changes to EDCA parameters, ignore */
+    ic->ic_edca_updtcount = edca.update_count;
+    memcpy(ic->ic_edca_ac, edca.ac, sizeof(edca.ac));
+    /* give drivers a chance to update their settings */
+    if ((ic->ic_flags & IEEE80211_F_QOS) && ic->ic_updateedca != NULL)
+        (*ic->ic_updateedca)(ic);
+    return 0;
+}
+
+int
+ieee80211_parse_edca_params(struct ieee80211com *ic, const u_int8_t *frm)
+{
+    return ieee80211_input_edca(ic, frm, false);
+}
+
+int
+ieee80211_parse_wmm_params(struct ieee80211com *ic, const u_int8_t *frm)
+{
+    return ieee80211_input_edca(ic, frm, true);
+}
+#else
 /*
  * Parse an EDCA Parameter Set element (see 7.3.2.27).
  */
@@ -1456,6 +1753,7 @@ ieee80211_parse_wmm_params(struct ieee80211com *ic, const u_int8_t *frm)
     }
     return ieee80211_parse_edca_params_body(ic, frm + 8);
 }
+#endif
 
 #if defined(ITL_RUST)
 /*
@@ -1749,9 +2047,13 @@ ieee80211_update_he_params(struct ieee80211com *ic, struct ieee80211_node *ni,
         he_changed = old_he_op != ni->ni_he_oper_params;
     }
     if (he_mu_edca != NULL) {
+#if defined(ITL_RUST)
+        const bool valid = itl_mu_edca_valid(he_mu_edca);
+#else
         bool valid = true;
         for (unsigned ac = 0; ac < 4; ac++)
             if (((he_mu_edca[1 + 3 * ac] >> 5) & 3) != ac) valid = false;
+#endif
         if (valid) {
             he_changed |= !(ni->ni_flags & IEEE80211_NODE_HE_MU_EDCA) ||
                 memcmp(ni->ni_he_mu_edca, he_mu_edca, 13) != 0;
@@ -1793,12 +2095,37 @@ static void
 ieee80211_recv_csa(struct ieee80211com *ic, const u_int8_t *csa, const u_int8_t *ies, const u_int8_t *efrm)
 {
 	struct ieee80211_channel *cur = ic->ic_bss->ni_chan, *c;
-	const u_int8_t *p;
-	int other = 0, i;
+	int i;
 	u_int8_t mode, nchan, count;
+#if defined(ITL_RUST)
+	struct itl_csa found;
+#else
+	const u_int8_t *p;
+	int other = 0;
+#endif
 
 	if (ic->ic_chanswitch == NULL || cur == IEEE80211_CHAN_ANYC)
 		return;
+#if defined(ITL_RUST)
+	static_assert(IEEE80211_CSA_COUNT_MIN == 2 && IEEE80211_CHAN_MAX >= 177, "the channel switch checks (itl_core)");
+	switch (itl_csa_read({ies, size_t(efrm - ies)}, {csa, csa != NULL ? size_t(2) + csa[1] : 0},
+	    IEEE80211_IS_CHAN_2GHZ(cur), &found)) {
+	case ITL_CSA_NONE:
+		/* No announcement (any more): a pending one has been withdrawn. */
+		if (ic->ic_csa_pending) {
+			ic->ic_csa_pending = 0;
+			(*ic->ic_chanswitch)(ic, NULL, 0, 0);
+		}
+		return;
+	case ITL_CSA_SWITCH:
+		break;
+	default:
+		return;
+	}
+	mode = found.mode;
+	nchan = found.channel;
+	count = found.count;
+#else
 	for (p = ies; p + 2 <= efrm && p + 2 + p[1] <= efrm; p += 2 + p[1]) {
 		switch (p[0]) {
 		case IEEE80211_ELEMID_XCSA:		/* Extended Channel Switch Announcement */
@@ -1828,6 +2155,7 @@ ieee80211_recv_csa(struct ieee80211com *ic, const u_int8_t *csa, const u_int8_t 
 #endif
 	if (IEEE80211_IS_CHAN_2GHZ(cur) ? (nchan < 1 || nchan > 14) : (nchan < 36 || nchan > 177))
 		return;
+#endif
 	c = &ic->ic_channels[nchan];
 	if (c == cur || c->ic_freq == 0 || isclr(ic->ic_chan_active, nchan) ||
 	    (c->ic_flags & (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ)) !=
@@ -2600,6 +2928,18 @@ ieee80211_recv_auth(struct ieee80211com *ic, mbuf_t m,
     u_int16_t algo, seq, status;
     
     /* make sure all mandatory fixed fields are present */
+#if defined(ITL_RUST)
+    struct itl_mgmt_auth auth;
+    if (!itl_mgmt_auth(ieee80211_frame_body(m, sizeof(*wh)), &auth)) {
+        DPRINTF(("frame too short\n"));
+        return;
+    }
+    wh = mtod(m, struct ieee80211_frame *);
+    frm = (const u_int8_t *)&wh[1] + 6;
+    algo = auth.algorithm;
+    seq = auth.sequence;
+    status = auth.status;
+#else
     if (mbuf_len(m) < sizeof(*wh) + 6) {
         DPRINTF(("frame too short\n"));
         return;
@@ -2610,6 +2950,7 @@ ieee80211_recv_auth(struct ieee80211com *ic, mbuf_t m,
     algo   = LE_READ_2(frm); frm += 2;
     seq    = LE_READ_2(frm); frm += 2;
     status = LE_READ_2(frm); frm += 2;
+#endif
     DPRINTF(("auth %d seq %d from %s\n", algo, seq,
              ether_sprintf((u_int8_t *)wh->i_addr2)));
     
@@ -3261,10 +3602,19 @@ ieee80211_recv_deauth(struct ieee80211com *ic, mbuf_t m,
                       struct ieee80211_node *ni)
 {
     XYLog("%s\n", __FUNCTION__);
+#if !defined(ITL_RUST)
     const struct ieee80211_frame *wh;
     const u_int8_t *frm;
+#endif
     u_int16_t reason;
     
+#if defined(ITL_RUST)
+    /* make sure all mandatory fixed fields are present */
+    if (!itl_mgmt_reason(ieee80211_frame_body(m, sizeof(struct ieee80211_frame)), &reason)) {
+        DPRINTF(("frame too short\n"));
+        return;
+    }
+#else
     /* make sure all mandatory fixed fields are present */
     if (mbuf_len(m) < sizeof(*wh) + 2) {
         DPRINTF(("frame too short\n"));
@@ -3274,6 +3624,7 @@ ieee80211_recv_deauth(struct ieee80211com *ic, mbuf_t m,
     frm = (const u_int8_t *)&wh[1];
     
     reason = LE_READ_2(frm);
+#endif
 
     XYLog("Deauth received, reason %d\n", reason);
     ic->ic_deauth_reason = reason;
@@ -3327,10 +3678,19 @@ ieee80211_recv_disassoc(struct ieee80211com *ic, mbuf_t m,
                         struct ieee80211_node *ni)
 {
     XYLog("%s\n", __FUNCTION__);
+#if !defined(ITL_RUST)
     const struct ieee80211_frame *wh;
     const u_int8_t *frm;
+#endif
     u_int16_t reason;
     
+#if defined(ITL_RUST)
+    /* make sure all mandatory fixed fields are present */
+    if (!itl_mgmt_reason(ieee80211_frame_body(m, sizeof(struct ieee80211_frame)), &reason)) {
+        DPRINTF(("frame too short\n"));
+        return;
+    }
+#else
     /* make sure all mandatory fixed fields are present */
     if (mbuf_len(m) < sizeof(*wh) + 2) {
         DPRINTF(("frame too short\n"));
@@ -3340,6 +3700,7 @@ ieee80211_recv_disassoc(struct ieee80211com *ic, mbuf_t m,
     frm = (const u_int8_t *)&wh[1];
     
     reason = LE_READ_2(frm);
+#endif
     
     XYLog("Disassoc received, reason %d\n", reason);
     
@@ -3394,8 +3755,10 @@ void
 ieee80211_recv_addba_req(struct ieee80211com *ic, mbuf_t m,
                          struct ieee80211_node *ni)
 {
+#if !defined(ITL_RUST)
     const struct ieee80211_frame *wh;
     const u_int8_t *frm;
+#endif
     struct ieee80211_rx_ba *ba;
     u_int16_t params, ssn, bufsz, timeout;
     u_int8_t token, tid;
@@ -3418,6 +3781,20 @@ ieee80211_recv_addba_req(struct ieee80211com *ic, mbuf_t m,
                  ether_sprintf(ni->ni_macaddr)));
         return;
     }
+#if defined(ITL_RUST)
+    struct itl_mgmt_addba req;
+    if (!itl_mgmt_addba(ieee80211_frame_body(m, sizeof(struct ieee80211_frame)), false, &req)) {
+        DPRINTF(("frame too short\n"));
+        return;
+    }
+    /* MLME-ADDBA.indication */
+    token = req.token;
+    params = req.params;
+    tid = req.tid;
+    bufsz = req.window;
+    timeout = req.timeout;
+    ssn = req.ssn;
+#else
     if (mbuf_len(m) < sizeof(*wh) + 9) {
         DPRINTF(("frame too short\n"));
         return;
@@ -3435,6 +3812,7 @@ ieee80211_recv_addba_req(struct ieee80211com *ic, mbuf_t m,
     IEEE80211_ADDBA_BUFSZ_SHIFT;
     timeout = LE_READ_2(&frm[5]);
     ssn = LE_READ_2(&frm[7]) >> 4;
+#endif
     
     ba = &ni->ni_rx_ba[tid];
     /* The driver is still processing an ADDBA request for this tid. */
@@ -3490,18 +3868,24 @@ ieee80211_recv_addba_req(struct ieee80211com *ic, mbuf_t m,
     ba->ba_token = token;
     timeout_set(&ba->ba_to, ieee80211_rx_ba_timeout, ba);
     timeout_set(&ba->ba_gap_to, ieee80211_input_ba_gap_timeout, ba);
+#if defined(ITL_RUST)
+    itl_rx_ba_init((struct itl_rx_ba *)ba, bufsz, ssn);
+#else
     ba->ba_gapwait = 0;
     ba->ba_winsize = bufsz;
     if (ba->ba_winsize == 0 || ba->ba_winsize > IEEE80211_BA_MAX_WINSZ)
         ba->ba_winsize = IEEE80211_BA_MAX_WINSZ;
+#endif
     ba->ba_params = (params & IEEE80211_ADDBA_BA_POLICY);
     ba->ba_params |= ((ba->ba_winsize << IEEE80211_ADDBA_BUFSZ_SHIFT) |
                       (tid << IEEE80211_ADDBA_TID_SHIFT));
     if (ic->ic_caps & IEEE80211_C_AMSDU_IN_AMPDU) {
         ba->ba_params |= IEEE80211_ADDBA_AMSDU;
     }
+#if !defined(ITL_RUST)
     ba->ba_winstart = ssn;
     ba->ba_winend = (ba->ba_winstart + ba->ba_winsize - 1) & 0xfff;
+#endif
     /* allocate and setup our reordering buffer */
     ba->ba_buf = (struct ieee80211_ba_buf*)malloc(IEEE80211_BA_MAX_WINSZ * sizeof(struct ieee80211_ba_buf), 0, 0);
     if (ba->ba_buf == NULL)
@@ -3576,13 +3960,30 @@ void
 ieee80211_recv_addba_resp(struct ieee80211com *ic, mbuf_t m,
                           struct ieee80211_node *ni)
 {
+#if !defined(ITL_RUST)
     const struct ieee80211_frame *wh;
     const u_int8_t *frm;
+#endif
     struct ieee80211_tx_ba *ba;
+#if defined(ITL_RUST)
+    u_int16_t status, params;
+#else
     u_int16_t status, params, bufsz, timeout;
+#endif
     u_int8_t token, tid;
     int err = 0;
     
+#if defined(ITL_RUST)
+    struct itl_mgmt_addba resp;
+    if (!itl_mgmt_addba(ieee80211_frame_body(m, sizeof(struct ieee80211_frame)), true, &resp)) {
+        DPRINTF(("frame too short\n"));
+        return;
+    }
+    token = resp.token;
+    status = resp.status;
+    params = resp.params;
+    tid = resp.tid;
+#else
     if (mbuf_len(m) < sizeof(*wh) + 9) {
         DPRINTF(("frame too short\n"));
         return;
@@ -3596,6 +3997,7 @@ ieee80211_recv_addba_resp(struct ieee80211com *ic, mbuf_t m,
     tid = (params >> 2) & 0xf;
     bufsz = (params >> 6) & 0x3ff;
     timeout = LE_READ_2(&frm[7]);
+#endif
     
     DPRINTF(("received ADDBA resp from %s, TID %d, status %d\n",
              ether_sprintf(ni->ni_macaddr), tid, status));
@@ -3692,12 +4094,24 @@ void
 ieee80211_recv_delba(struct ieee80211com *ic, mbuf_t m,
                      struct ieee80211_node *ni)
 {
+#if !defined(ITL_RUST)
     const struct ieee80211_frame *wh;
     const u_int8_t *frm;
+#endif
     u_int16_t params, reason;
     u_int8_t tid;
     int i;
     
+#if defined(ITL_RUST)
+    struct itl_mgmt_delba delba;
+    if (!itl_mgmt_delba(ieee80211_frame_body(m, sizeof(struct ieee80211_frame)), &delba)) {
+        DPRINTF(("frame too short\n"));
+        return;
+    }
+    params = delba.initiator ? IEEE80211_DELBA_INITIATOR : 0;
+    reason = delba.reason;
+    tid = delba.tid;
+#else
     if (mbuf_len(m) < sizeof(*wh) + 6) {
         DPRINTF(("frame too short\n"));
         return;
@@ -3708,6 +4122,7 @@ ieee80211_recv_delba(struct ieee80211com *ic, mbuf_t m,
     params = LE_READ_2(&frm[2]);
     reason = LE_READ_2(&frm[4]);
     tid = params >> 12;
+#endif
     
     XYLog("received DELBA from %s, TID %d, reason %d\n",
              ether_sprintf(ni->ni_macaddr), tid, reason);
@@ -3766,8 +4181,10 @@ void
 ieee80211_recv_sa_query_req(struct ieee80211com *ic, mbuf_t m,
                             struct ieee80211_node *ni)
 {
+#if !defined(ITL_RUST)
     const struct ieee80211_frame *wh;
     const u_int8_t *frm;
+#endif
     
     if (ic->ic_opmode != IEEE80211_M_STA ||
         !(ni->ni_flags & IEEE80211_NODE_MFP)) {
@@ -3775,6 +4192,15 @@ ieee80211_recv_sa_query_req(struct ieee80211com *ic, mbuf_t m,
                  ether_sprintf(ni->ni_macaddr)));
         return;
     }
+#if defined(ITL_RUST)
+    /* MLME-SAQuery.indication; save Transaction Identifier for SA Query Response */
+    uint16_t trid;
+    if (!itl_mgmt_sa_query(ieee80211_frame_body(m, sizeof(struct ieee80211_frame)), &trid)) {
+        DPRINTF(("frame too short\n"));
+        return;
+    }
+    ni->ni_sa_query_trid = trid;
+#else
     if (mbuf_len(m) < sizeof(*wh) + 4) {
         DPRINTF(("frame too short\n"));
         return;
@@ -3786,6 +4212,7 @@ ieee80211_recv_sa_query_req(struct ieee80211com *ic, mbuf_t m,
     
     /* save Transaction Identifier for SA Query Response */
     ni->ni_sa_query_trid = LE_READ_2(&frm[2]);
+#endif
     
     /* MLME-SAQuery.response */
     IEEE80211_SEND_ACTION(ic, ni, IEEE80211_CATEG_SA_QUERY,
@@ -3803,8 +4230,10 @@ void
 ieee80211_recv_sa_query_resp(struct ieee80211com *ic, mbuf_t m,
                              struct ieee80211_node *ni)
 {
+#if !defined(ITL_RUST)
     const struct ieee80211_frame *wh;
     const u_int8_t *frm;
+#endif
     
     /* ignore if we're not engaged in an SA Query with that STA */
     if (!(ni->ni_flags & IEEE80211_NODE_SA_QUERY)) {
@@ -3812,6 +4241,15 @@ ieee80211_recv_sa_query_resp(struct ieee80211com *ic, mbuf_t m,
                  ether_sprintf(ni->ni_macaddr)));
         return;
     }
+#if defined(ITL_RUST)
+    uint16_t trid;
+    if (!itl_mgmt_sa_query(ieee80211_frame_body(m, sizeof(struct ieee80211_frame)), &trid)) {
+        DPRINTF(("frame too short\n"));
+        return;
+    }
+    /* check that Transaction Identifier matches */
+    if (ni->ni_sa_query_trid != trid) {
+#else
     if (mbuf_len(m) < sizeof(*wh) + 4) {
         DPRINTF(("frame too short\n"));
         return;
@@ -3821,6 +4259,7 @@ ieee80211_recv_sa_query_resp(struct ieee80211com *ic, mbuf_t m,
     
     /* check that Transaction Identifier matches */
     if (ni->ni_sa_query_trid != LE_READ_2(&frm[2])) {
+#endif
         DPRINTF(("transaction identifier does not match\n"));
         return;
     }
@@ -3839,6 +4278,33 @@ void
 ieee80211_recv_action(struct ieee80211com *ic, mbuf_t m,
                       struct ieee80211_node *ni)
 {
+#if defined(ITL_RUST)
+    switch (itl_action_kind(ieee80211_frame_body(m, sizeof(struct ieee80211_frame)))) {
+        case ITL_ACTION_ADDBA_REQUEST:
+            ieee80211_recv_addba_req(ic, m, ni);
+            break;
+        case ITL_ACTION_ADDBA_RESPONSE:
+            ieee80211_recv_addba_resp(ic, m, ni);
+            break;
+        case ITL_ACTION_DELBA:
+            ieee80211_recv_delba(ic, m, ni);
+            break;
+        case ITL_ACTION_SA_QUERY_REQUEST:
+            ieee80211_recv_sa_query_req(ic, m, ni);
+            break;
+#ifndef IEEE80211_STA_ONLY
+        case ITL_ACTION_SA_QUERY_RESPONSE:
+            ieee80211_recv_sa_query_resp(ic, m, ni);
+            break;
+#endif
+        case ITL_ACTION_SHORT:
+            DPRINTF(("frame too short\n"));
+            break;
+        default:
+            DPRINTF(("action frame not handled\n"));
+            break;
+    }
+#else
     const struct ieee80211_frame *wh;
     const u_int8_t *frm;
     
@@ -3879,6 +4345,7 @@ ieee80211_recv_action(struct ieee80211com *ic, mbuf_t m,
             DPRINTF(("action frame category %d not handled\n", frm[0]));
             break;
     }
+#endif
 }
 
 void
@@ -3992,16 +4459,28 @@ void
 ieee80211_recv_bar(struct ieee80211com *ic, mbuf_t m,
                    struct ieee80211_node *ni)
 {
+#if !defined(ITL_RUST)
     const struct ieee80211_frame_min *wh;
     const u_int8_t *frm;
     u_int16_t ctl, ssn;
     u_int8_t tid, ntids;
+#endif
     
     if (!(ni->ni_flags & IEEE80211_NODE_HT)) {
         DPRINTF(("received BlockAckReq from non-HT STA %s\n",
                  ether_sprintf(ni->ni_macaddr)));
         return;
     }
+#if defined(ITL_RUST)
+    struct itl_bar bar;
+    static_assert(sizeof(struct ieee80211_frame_min) == 16, "BlockAckReq header");
+    if (!itl_bar_read(ieee80211_frame_body(m, sizeof(struct ieee80211_frame_min)), &bar)) {
+        DPRINTF(("frame too short\n"));
+        return;
+    }
+    for (uint32_t i = 0; i < bar.count; i++)
+        ieee80211_bar_tid(ic, ni, bar.tid[i], bar.ssn[i]);
+#else
     if (mbuf_len(m) < sizeof(*wh) + 4) {
         DPRINTF(("frame too short\n"));
         return;
@@ -4035,6 +4514,7 @@ ieee80211_recv_bar(struct ieee80211com *ic, mbuf_t m,
         ssn = LE_READ_2(&frm[2]) >> 4;
         ieee80211_bar_tid(ic, ni, tid, ssn);
     }
+#endif
 }
 
 /*

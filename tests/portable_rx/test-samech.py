@@ -2,6 +2,7 @@ from pathlib import Path
 import subprocess,sys,tempfile
 T=Path(__file__).resolve().parent;R=T.parents[1];sys.path.insert(0,str(R/'tests'))
 from peer_slot_names import SLOT,rename,unrename
+from rust_sides import c_side
 s=(R/'itlwm/hal_iwx/ItlIwx.cpp').read_text();base=(T/'fixtures/same-channel-before.cpp').read_text()
 def body(text,name,end):
  a=text.index(name);b=text.index(end,a);return text[a:b]
@@ -113,6 +114,8 @@ s=s[:start]+fixture[oldstart:oldend]+s[end:]
 # RX parsing/address/reorder guards must be byte-identical to beta.2. The per-peer state's move into
 # awdlPeer (peer_slot_names.py) is a rename only, so it's undone before hashing.
 s=unrename(s)
+# The pins hold the C originals; the versions that call ForbiddenCoreRust are compared with them by rust_port_diff.py.
+s=c_side(s)
 import hashlib
 # iwx_rx_pkt: the security fixes add only length checks to fixed-size notifications (audit HL05). The AWDL scheduler
 # adds a session-protection tap for the follower's own sessions (-itlschedsp): their starts and ends, a failed start

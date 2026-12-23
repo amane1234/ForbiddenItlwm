@@ -68,6 +68,9 @@
 
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_priv.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h>
+#endif
 
 struct ieee80211_node *ieee80211_node_alloc(struct ieee80211com *);
 void ieee80211_node_free(struct ieee80211com *, struct ieee80211_node *);
@@ -2487,6 +2490,22 @@ void
 ieee80211_setup_htcaps(struct ieee80211_node *ni, const uint8_t *data,
                        uint8_t len)
 {
+#if defined(ITL_RUST)
+    struct itl_ht_caps ht;
+
+    static_assert(sizeof(ni->ni_rxmcs) == sizeof(ht.rxmcs), "ni_rxmcs (itl_core ABI)");
+    if (!itl_ht_caps_read({data, len}, ni->ni_ic->ic_htcaps, &ht))
+        return;
+    ni->ni_htcaps = ht.caps;
+    ni->ni_ampdu_param = ht.ampdu_param;
+    memcpy(ni->ni_rxmcs, ht.rxmcs, sizeof(ni->ni_rxmcs));
+    /* Max MCS Rx rate in 1Mb/s units (0 means "not specified"). */
+    ni->ni_max_rxrate = ht.max_rxrate;
+    ni->ni_tx_mcs_set = ht.tx_mcs_set;
+    ni->ni_htxcaps = ht.ext_caps;
+    ni->ni_txbfcaps = ht.txbf_caps;
+    ni->ni_aselcaps = ht.asel_caps;
+#else
     uint16_t rxrate;
     
     if (len != 26)
@@ -2523,6 +2542,7 @@ ieee80211_setup_htcaps(struct ieee80211_node *ni, const uint8_t *data,
     ni->ni_txbfcaps = (data[21] | (data[22] << 8) | (data[23] << 16) |
                        (data[24] << 24));
     ni->ni_aselcaps = data[25];
+#endif
     
     ni->ni_flags |= IEEE80211_NODE_HTCAP;
 }
@@ -2556,6 +2576,24 @@ int
 ieee80211_setup_htop(struct ieee80211_node *ni, const uint8_t *data,
                      uint8_t len, int isprobe)
 {
+#if defined(ITL_RUST)
+    struct itl_ht_operation op;
+
+    static_assert(sizeof(ni->ni_basic_mcs) == sizeof(op.basic_mcs), "ni_basic_mcs (itl_core ABI)");
+    if (!itl_ht_operation_read({data, len}, &op))
+        return 0;
+    ni->ni_primary_chan = op.primary_channel; /* XXX corresponds to ni_chan */
+    ni->ni_htop0 = op.op0;
+    ni->ni_htop1 = op.op1;
+    ni->ni_htop2 = op.op2;
+    /*
+     * According to 802.11-2012 Table 8-130 the Basic MCS set is
+     * only "present in Beacon, Probe Response, Mesh Peering Open
+     * and Mesh Peering Confirm frames. Otherwise reserved."
+     */
+    if (isprobe)
+        memcpy(ni->ni_basic_mcs, op.basic_mcs, sizeof(ni->ni_basic_mcs));
+#else
     if (len != 22)
         return 0;
     
@@ -2572,6 +2610,7 @@ ieee80211_setup_htop(struct ieee80211_node *ni, const uint8_t *data,
      */
     if (isprobe)
         memcpy(ni->ni_basic_mcs, &data[6], sizeof(ni->ni_basic_mcs));
+#endif
     
     return 1;
 }
@@ -2582,6 +2621,17 @@ ieee80211_setup_htop(struct ieee80211_node *ni, const uint8_t *data,
 void
 ieee80211_setup_vhtopmode(struct ieee80211_node *ni, const uint8_t *ie)
 {
+#if defined(ITL_RUST)
+    struct itl_vht_operation op;
+
+    /* Short elements are refused here, so no caller can forget the check (audit P-V01). */
+    if (ie == NULL || !itl_vht_operation_read({ie, size_t(2) + ie[1]}, &op))
+        return;
+    ni->ni_vht_chanwidth = op.width;
+    ni->ni_vht_chan1 = op.segment0;
+    ni->ni_vht_chan2 = op.segment1;
+    ni->ni_vht_basicmcs = op.basic_mcs;
+#else
     /* vht operation */
     /* Short elements are refused here, so no caller can forget the check (audit P-V01). */
     if (ie == NULL || ie[1] < sizeof(struct ieee80211_ie_vht_operation) - 2)
@@ -2591,6 +2641,7 @@ ieee80211_setup_vhtopmode(struct ieee80211_node *ni, const uint8_t *ie)
     ni->ni_vht_chan1 = op->center_freq_seg1_idx;
     ni->ni_vht_chan2 = op->center_freq_seg2_idx;
     ni->ni_vht_basicmcs = op->basic_mcs_set;
+#endif
 
     DPRINTF(("%s: chan1=%d, chan2=%d, chanwidth=%d, basicmcs=0x%04x\n",
         __func__,
@@ -2606,6 +2657,24 @@ ieee80211_setup_vhtopmode(struct ieee80211_node *ni, const uint8_t *ie)
 void
 ieee80211_setup_vhtcaps(struct ieee80211com *ic, struct ieee80211_node *ni, const uint8_t *ie)
 {
+#if defined(ITL_RUST)
+    struct itl_vht_own own;
+    struct itl_vht_caps vht;
+
+    own.caps = ic->ic_vhtcaps;
+    own.rx_mcs_map = le16toh(ic->ic_vht_rx_mcs_map);
+    own.tx_mcs_map = le16toh(ic->ic_vht_tx_mcs_map);
+    own.ht_caps = ic->ic_htcaps;
+    own.ext_nss_bw = (ic->ic_caps & IEEE80211_C_SUPPORTS_VHT_EXT_NSS_BW) != 0;
+    /* Short elements are refused here, so no caller can forget the check (audit P-V01). */
+    if (ie == NULL || !itl_vht_caps_read({ie, size_t(2) + ie[1]}, &own, &vht))
+        return;
+    ni->ni_vhtcaps = vht.caps;
+    ni->ni_vht_mcsinfo.rx_mcs_map = vht.rx_mcs_map;
+    ni->ni_vht_mcsinfo.tx_mcs_map = vht.tx_mcs_map;
+    ni->ni_vht_mcsinfo.tx_highest = vht.tx_highest;
+    ni->ni_vht_mcsinfo.rx_highest = vht.rx_highest;
+#else
     uint32_t val, val1, val2;
     int i;
     uint16_t rx_mcs_map;
@@ -2883,6 +2952,7 @@ ieee80211_setup_vhtcaps(struct ieee80211com *ic, struct ieee80211_node *ni, cons
     ni->ni_vht_mcsinfo.tx_mcs_map = tx_mcs_map;
     ni->ni_vht_mcsinfo.tx_highest = tx_highest;
     ni->ni_vht_mcsinfo.rx_highest = rx_highest;
+#endif
     
     ni->ni_flags |= IEEE80211_NODE_VHTCAP;
 }
@@ -2907,6 +2977,19 @@ int
 ieee80211_setup_hecaps(struct ieee80211_node *ni, const uint8_t *data,
     uint8_t len)
 {
+#if defined(ITL_RUST)
+    struct itl_he_caps he;
+
+    static_assert(sizeof(ni->ni_he_cap_elem) == sizeof(he.fixed) && sizeof(ni->ni_he_mcs_nss_supp) == sizeof(he.mcs) &&
+                  sizeof(ni->ni_ppe_thres) == sizeof(he.ppe), "HE capabilities (itl_core ABI)");
+    itl_he_caps_read({data, len}, &he);
+    ni->ni_flags &= ~IEEE80211_NODE_HECAP;
+    memcpy(&ni->ni_he_cap_elem, he.fixed, sizeof(he.fixed));
+    memcpy(&ni->ni_he_mcs_nss_supp, he.mcs, sizeof(he.mcs));
+    memcpy(ni->ni_ppe_thres, he.ppe, sizeof(he.ppe));
+    if (!he.valid)
+        return 0;
+#else
     ni->ni_flags &= ~IEEE80211_NODE_HECAP;
     memset(&ni->ni_he_cap_elem, 0, sizeof(ni->ni_he_cap_elem));
     memset(&ni->ni_he_mcs_nss_supp, 0xff, sizeof(ni->ni_he_mcs_nss_supp));
@@ -2938,6 +3021,7 @@ ieee80211_setup_hecaps(struct ieee80211_node *ni, const uint8_t *data,
     if (cap->phy_cap_info[0] & IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_80PLUS80_MHZ_IN_5G)
         memcpy(&ni->ni_he_mcs_nss_supp.rx_mcs_80p80, mcs, 4);
     memcpy(ni->ni_ppe_thres, data + fixed, ppe_size);
+#endif
     ni->ni_flags |= IEEE80211_NODE_HECAP;
     return 1;
 }
@@ -2945,6 +3029,18 @@ ieee80211_setup_hecaps(struct ieee80211_node *ni, const uint8_t *data,
 int
 ieee80211_setup_heop(struct ieee80211_node *ni, const uint8_t *data, uint8_t len)
 {
+#if defined(ITL_RUST)
+    struct itl_he_operation op;
+
+    static_assert(sizeof(ni->ni_he_optional) == sizeof(op.optional), "HE operation (itl_core ABI)");
+    itl_he_operation_read({data, len}, &op);
+    ni->ni_flags &= ~IEEE80211_NODE_HEOP;
+    ni->ni_he_oper_params = op.params;
+    ni->ni_he_oper_nss_set = op.mcs_nss;
+    memcpy(ni->ni_he_optional, op.optional, sizeof(op.optional));
+    if (!op.valid)
+        return 0;
+#else
     ni->ni_flags &= ~IEEE80211_NODE_HEOP;
     ni->ni_he_oper_params = 0;
     ni->ni_he_oper_nss_set = 0xffff;
@@ -2960,6 +3056,7 @@ ieee80211_setup_heop(struct ieee80211_node *ni, const uint8_t *data, uint8_t len
     ni->ni_he_oper_params = le32toh(op->he_oper_params);
     ni->ni_he_oper_nss_set = le16toh(op->he_mcs_nss_set);
     memcpy(ni->ni_he_optional, op->optional, size - sizeof(*op));
+#endif
     ni->ni_flags |= IEEE80211_NODE_HEOP;
     return 1;
 }
@@ -2971,6 +3068,15 @@ int
 ieee80211_setup_rates(struct ieee80211com *ic, struct ieee80211_node *ni,
                       const u_int8_t *rates, const u_int8_t *xrates, int flags)
 {
+#if defined(ITL_RUST)
+    static_assert(sizeof(struct ieee80211_rateset) == sizeof(struct itl_rates) &&
+                  offsetof(struct ieee80211_rateset, rs_rates) == offsetof(struct itl_rates, rates),
+                  "ieee80211_rateset layout (itl_core ABI)");
+    /* The second element is the 11g extended one. */
+    if (itl_rates_read({rates, size_t(2) + rates[1]}, {xrates, xrates != NULL ? size_t(2) + xrates[1] : 0},
+                       reinterpret_cast<struct itl_rates *>(&ni->ni_rates)))
+        ic->ic_stats.is_rx_rstoobig++;
+#else
     struct ieee80211_rateset *rs = &ni->ni_rates;
     
     memset(rs, 0, sizeof(*rs));
@@ -2992,6 +3098,7 @@ ieee80211_setup_rates(struct ieee80211com *ic, struct ieee80211_node *ni,
         memcpy(rs->rs_rates + rs->rs_nrates, xrates+2, nxrates);
         rs->rs_nrates += nxrates;
     }
+#endif
     return ieee80211_fix_rate(ic, ni, flags);
 }
 

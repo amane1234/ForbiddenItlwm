@@ -82,6 +82,13 @@ pub struct SliceMut<'a, T> {
 
 pub type BytesMut<'a> = SliceMut<'a, u8>;
 
+#[cfg(test)]
+impl<'a, T> From<&'a mut [T]> for SliceMut<'a, T> {
+    fn from(s: &'a mut [T]) -> Self {
+        SliceMut { data: s.as_mut_ptr(), len: s.len(), life: PhantomData }
+    }
+}
+
 impl<'a, T> SliceMut<'a, T> {
     /// The elements, or None for a null pointer (or a length no buffer can have)
     pub(crate) fn get(self) -> Option<&'a mut [T]> {

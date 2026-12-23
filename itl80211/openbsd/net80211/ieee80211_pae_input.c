@@ -98,8 +98,14 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
     struct _ifnet *ifp = &ic->ic_if;
     struct ether_header *eh;
     struct ieee80211_eapol_key *key;
+#if defined(ITL_RUST)
+    size_t totlen;
+    uint32_t message;
+    struct itl_eapol_policy policy;
+#else
     u_int16_t info, desc;
     int totlen, bodylen, paylen;
+#endif
     
     ifp->if_ibytes += mbuf_pkthdr_len(m);
     
@@ -119,6 +125,23 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
     }
     key = mtod(m, struct ieee80211_eapol_key *);
     
+#if defined(ITL_RUST)
+    static_assert(sizeof(*key) == 99, "EAPOL-Key header (itl_core ABI)");
+    policy.rsn = ni->ni_rsnprotos == IEEE80211_PROTO_RSN;
+    policy.wpa = ni->ni_rsnprotos == IEEE80211_PROTO_WPA;
+    policy.wpa3 = ieee80211_node_allow_wpa3(ic, ni) != 0;
+    policy.sae_accepted = ni->ni_sae.sae_state == SAE_STATE_ACCEPTED;
+    policy.sha256_akm = ieee80211_is_sha256_akm((enum ieee80211_akm)ni->ni_rsnakms) != 0;
+    policy.ccmp = ni->ni_rsncipher == IEEE80211_CIPHER_CCMP || ni->ni_rsngroupcipher == IEEE80211_CIPHER_CCMP;
+    /* the checks of the header, and the message type (see 8.5.3.7) */
+    message = itl_eapol_key_read({mtod(m, const uint8_t *), mbuf_len(m)}, mbuf_pkthdr_len(m), MCLBYTES, &policy,
+                                 &totlen);
+    if (message != ITL_EAPOL_NOT_KEY)
+        ic->ic_stats.is_rx_eapol_key++;
+    if (message <= ITL_EAPOL_REFUSED)
+        goto done;
+    
+#else
     if (key->type != EAPOL_KEY)
         goto done;
     ic->ic_stats.is_rx_eapol_key++;
@@ -167,6 +190,7 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
             goto done;
     }
     
+#endif
     /* make sure the key data field is contiguous */
     if (mbuf_len(m) < totlen && mbuf_pullup(&m, totlen)) {
         ic->ic_stats.is_rx_nombuf++;
@@ -174,6 +198,35 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
     }
     key = mtod(m, struct ieee80211_eapol_key *);
     
+#if defined(ITL_RUST)
+    switch (message) {
+        case ITL_EAPOL_PAIRWISE_MSG1:
+            ieee80211_recv_4way_msg1(ic, key, ni);
+            break;
+        case ITL_EAPOL_PAIRWISE_MSG3:
+            ieee80211_recv_4way_msg3(ic, key, ni);
+            break;
+        case ITL_EAPOL_GROUP_MSG1_RSN:
+            ieee80211_recv_rsn_group_msg1(ic, key, ni);
+            break;
+        case ITL_EAPOL_GROUP_MSG1_WPA:
+            ieee80211_recv_wpa_group_msg1(ic, key, ni);
+            break;
+#ifndef IEEE80211_STA_ONLY
+        case ITL_EAPOL_REQUEST:
+            ieee80211_recv_eapol_key_req(ic, key, ni);
+            break;
+        case ITL_EAPOL_PAIRWISE_REPLY:
+            ieee80211_recv_4way_msg2or4(ic, key, ni);
+            break;
+        case ITL_EAPOL_GROUP_REPLY:
+            ieee80211_recv_group_msg2(ic, key, ni);
+            break;
+#endif
+        default:
+            break;
+    }
+#else
     /* determine message type (see 8.5.3.7) */
     if (info & EAPOL_KEY_REQUEST) {
 #ifndef IEEE80211_STA_ONLY
@@ -206,6 +259,7 @@ ieee80211_eapol_key_input(struct ieee80211com *ic, mbuf_t m,
             ieee80211_recv_group_msg2(ic, key, ni);
 #endif
     }
+#endif
 done:
     mbuf_freem(m);
 }

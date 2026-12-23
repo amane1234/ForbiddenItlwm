@@ -2546,6 +2546,42 @@ iwx_pnvm_free(struct iwx_fw_info *fw)
 
 #define IWX_FW_ADDR_CACHE_CONTROL 0xC0000000
 
+#if defined(ITL_RUST)
+/* The parsing of the firmware image and of the PNVM file is in ForbiddenCoreRust (iwx_fw.rs); the C stays under #else. */
+static_assert(sizeof(struct iwx_fw_onesect) == sizeof(struct itl_iwm_fw_section) &&
+              offsetof(struct iwx_fw_onesect, fws_data) == offsetof(struct itl_iwm_fw_section, data) &&
+              offsetof(struct iwx_fw_onesect, fws_len) == offsetof(struct itl_iwm_fw_section, length) &&
+              offsetof(struct iwx_fw_onesect, fws_devoff) == offsetof(struct itl_iwm_fw_section, offset),
+              "iwx_fw_onesect layout (itl_core ABI)");
+static_assert(sizeof(struct iwx_fw_sects) == sizeof(struct itl_iwx_fw_image) &&
+              offsetof(struct iwx_fw_sects, fw_totlen) == offsetof(struct itl_iwx_fw_image, total) &&
+              offsetof(struct iwx_fw_sects, fw_count) == offsetof(struct itl_iwx_fw_image, count) &&
+              IWX_UCODE_SECT_MAX == 60, "iwx_fw_sects layout (itl_core ABI)");
+static_assert(ITL_IWM_FW_IMAGES == IWX_UCODE_TYPE_MAX && IWX_UCODE_TYPE_REGULAR == 0 && IWX_UCODE_TYPE_INIT == 1 &&
+              IWX_UCODE_TYPE_WOW == 2 && IWX_UCODE_TYPE_REGULAR_USNIFFER == 3, "firmware image types (itl_core ABI)");
+#define ITL_IWX_DEBUG_FIELD(c, rust) \
+    (offsetof(struct iwx_fw_info, c) - offsetof(struct iwx_fw_info, dbg_dest_tlv_init) == \
+     offsetof(struct itl_iwx_fw_debug, rust))
+static_assert(ITL_IWX_DEBUG_FIELD(dbg_dest_ver, version) && ITL_IWX_DEBUG_FIELD(n_dest_reg, n_registers) &&
+              ITL_IWX_DEBUG_FIELD(dbg_dest_tlv_v1, destination) && ITL_IWX_DEBUG_FIELD(dbg_conf_tlv, configs) &&
+              ITL_IWX_DEBUG_FIELD(dbg_conf_tlv_len, config_lengths) &&
+              IWX_FW_DBG_CONF_MAX == 32, "iwx_fw_info layout (itl_core ABI)");
+#undef ITL_IWX_DEBUG_FIELD
+static_assert(sizeof(((struct iwx_softc *)0)->sc_ucode_api) == sizeof(((struct itl_iwx_fw *)0)->api) &&
+              sizeof(((struct iwx_softc *)0)->sc_enabled_capa) == sizeof(((struct itl_iwx_fw *)0)->capa) &&
+              sizeof(((struct iwx_softc *)0)->sc_default_calib) == sizeof(((struct itl_iwx_fw *)0)->calib) &&
+              sizeof(((struct iwx_softc *)0)->cmd_versions) == ITL_IWX_FW_CMD_VERSIONS * 4 &&
+              sizeof(((struct iwx_softc *)0)->sc_iml) == 2048 * 10 &&
+              offsetof(struct iwx_tlv_calib_ctrl, event_trigger) == offsetof(struct itl_iwm_fw_calib, event_trigger),
+              "firmware TLV fields (itl_core ABI)");
+static_assert(ITL_FW_HEADER_SIZE == sizeof(struct iwx_tlv_ucode_header) && offsetof(struct iwx_tlv_ucode_header, ver) == 72 &&
+              IWX_SCAN_OFFLOAD_PROBE_REQ_SIZE == 512 && IWX_MAX_SCAN_CHANNELS == 256 && IWX_STATION_COUNT_MAX == 16 &&
+              sizeof(struct iwx_fw_dbg_dest_tlv_v1) == 22 && sizeof(struct iwx_fw_dbg_reg_op) == 12 &&
+              offsetof(struct iwx_fw_dbg_conf_tlv, hcmd) == 4 && sizeof(struct iwx_umac_debug_addrs) == 8 &&
+              sizeof(struct iwx_lmac_debug_addrs) == 32 && IWX_ERROR_EVENT_TABLE_LMAC1 == 1 &&
+              IWX_ERROR_EVENT_TABLE_UMAC == 4, "firmware constants (itl_core ABI)");
+#endif
+
 //void ItlIwx::
 //onLoadFW(OSKextRequestTag requestTag, OSReturn result, const void *resourceData, uint32_t resourceDataLength, void *context)
 //{
@@ -2565,12 +2601,16 @@ int ItlIwx::
 iwx_read_firmware(struct iwx_softc *sc)
 {
     struct iwx_fw_info *fw = &sc->sc_fw;
+#if defined(ITL_RUST)
+    struct itl_iwx_fw parsed;
+#else
     struct iwx_tlv_ucode_header *uhdr;
     struct iwx_ucode_tlv tlv;
     uint32_t tlv_type = 0;
     uint8_t *data;
-    int err = 0;
     size_t len;
+#endif
+    int err = 0;
     OSData *fwData = NULL;
     
     if (fw->fw_status == IWX_FW_STATUS_DONE)
@@ -2628,28 +2668,71 @@ iwx_read_firmware(struct iwx_softc *sc)
     memcpy(sc->sc_fw_mcc, "ZZ", sizeof(sc->sc_fw_mcc));
     sc->sc_fw_mcc_int = 0x3030;
     
-    uhdr = (struct iwx_tlv_ucode_header *)fw->fw_rawdata;
 #if defined(ITL_RUST)
-    /* The header and the walk from TLV to TLV are in ForbiddenCoreRust (fw.rs); an image shorter than the header is
-     * refused before anything is read from it. */
-    static_assert(ITL_FW_HEADER_SIZE == sizeof(struct iwx_tlv_ucode_header), "firmware header size (itl_core ABI)");
-    static_assert(offsetof(struct iwx_tlv_ucode_header, ver) == 72, "firmware header layout (itl_core ABI)");
-    {
-        uint32_t fwver;
-        if (itl_fw_check_header({(const uint8_t *)fw->fw_rawdata, fw->fw_rawsize}, &fwver) != 0) {
-            XYLog("%s: invalid firmware %s\n",
-                  DEVNAME(sc), sc->sc_fwname);
-            err = EINVAL;
-            goto out;
-        }
-        iwx_fw_version_str(sc->sc_fwver, sizeof(sc->sc_fwver),
-                 IWX_UCODE_MAJOR(fwver),
-                 IWX_UCODE_MINOR(fwver),
-                 IWX_UCODE_API(fwver));
+    /* What no TLV sets keeps its value. */
+    parsed.capaflags = sc->sc_capaflags;
+    parsed.max_probe_len = sc->sc_capa_max_probe_len;
+    parsed.n_scan_channels = sc->sc_capa_n_scan_channels;
+    parsed.phy_config = sc->sc_fw_phy_config;
+    parsed.n_cmd_versions = sc->n_cmd_versions;
+    parsed.n_stations = sc->sc_capa_num_stations;
+    memcpy(parsed.api, sc->sc_ucode_api, sizeof(parsed.api));
+    memcpy(parsed.capa, sc->sc_enabled_capa, sizeof(parsed.capa));
+    memcpy(parsed.calib, sc->sc_default_calib, sizeof(parsed.calib));
+    parsed.umac_error_table = sc->sc_uc.uc_umac_error_event_table;
+    parsed.lmac_error_table = sc->sc_uc.uc_lmac_error_event_table[0];
+    parsed.error_tables = sc->sc_uc.error_event_table_tlv_status;
+    
+    err = itl_iwx_fw_parse({(const uint8_t *)fw->fw_rawdata, fw->fw_rawsize},
+                           sc->sc_device_family >= IWX_DEVICE_FAMILY_22000, &parsed,
+                           (struct itl_iwx_fw_image *)fw->fw_sects,
+                           (struct itl_iwx_fw_debug *)&fw->dbg_dest_tlv_init, (uint8_t (*)[4])sc->cmd_versions);
+    if (parsed.stop == ITL_IWM_FW_STOP_HEADER) {
+        XYLog("%s: invalid firmware %s\n",
+              DEVNAME(sc), sc->sc_fwname);
+        goto out;
     }
-    data = uhdr->data;
-    len = fw->fw_rawsize - sizeof(*uhdr);
+    
+    iwx_fw_version_str(sc->sc_fwver, sizeof(sc->sc_fwver),
+             parsed.version[0], parsed.version[1], parsed.version[2]);
+    XYLog("parsing firmware %s\n", sc->sc_fwname);
+    sc->sc_capaflags = parsed.capaflags;
+    sc->sc_capa_max_probe_len = parsed.max_probe_len;
+    sc->sc_capa_n_scan_channels = parsed.n_scan_channels;
+    sc->sc_fw_phy_config = parsed.phy_config;
+    sc->n_cmd_versions = parsed.n_cmd_versions;
+    sc->sc_capa_num_stations = parsed.n_stations;
+    if (parsed.valid_stations >= 0)
+        awdlFirmwareStations = unsigned(parsed.valid_stations);
+    memcpy(sc->sc_ucode_api, parsed.api, sizeof(parsed.api));
+    memcpy(sc->sc_enabled_capa, parsed.capa, sizeof(parsed.capa));
+    memcpy(sc->sc_default_calib, parsed.calib, sizeof(parsed.calib));
+    sc->sc_uc.uc_umac_error_event_table = parsed.umac_error_table;
+    sc->sc_uc.uc_lmac_error_event_table[0] = parsed.lmac_error_table;
+    sc->sc_uc.error_event_table_tlv_status = parsed.error_tables;
+    if (parsed.iml != NULL) {
+        /* Its length was checked against sizeof(sc->sc_iml). */
+        sc->sc_iml_len = (uint32_t)parsed.iml_length;
+        memcpy(sc->sc_iml, parsed.iml, parsed.iml_length);
+    }
+    
+    if (parsed.fseq_version != NULL)
+        XYLog("TLV_FW_FSEQ_VERSION: %.32s\n", (const char *)parsed.fseq_version);
+    if (parsed.n_unknown != 0)
+        XYLog("%s unhandle section type= %d (%u in all)\n", __FUNCTION__, parsed.unknown_type, parsed.n_unknown);
+    if (err) {
+        if (parsed.stop == ITL_IWM_FW_STOP_TOO_SHORT)
+            XYLog("%s: firmware too short: %zu bytes\n",
+                  DEVNAME(sc), parsed.left);
+        else if (parsed.tlv_type == IWX_UCODE_TLV_FW_NUM_STATIONS && parsed.n_stations > IWX_STATION_COUNT_MAX)
+            XYLog("%d is an invalid number of station\n",
+                  parsed.n_stations);
+        XYLog("%s: firmware parse error %d, "
+              "section type %d\n", DEVNAME(sc), err, parsed.tlv_type);
+    } else
+        XYLog("firmware parse done\n");
 #else
+    uhdr = (struct iwx_tlv_ucode_header *)fw->fw_rawdata;
     if (*(uint32_t *)fw->fw_rawdata != 0
         || le32toh(uhdr->magic) != IWX_TLV_UCODE_MAGIC) {
         XYLog("%s: invalid firmware %s\n",
@@ -2664,29 +2747,8 @@ iwx_read_firmware(struct iwx_softc *sc)
              IWX_UCODE_API(le32toh(uhdr->ver)));
     data = uhdr->data;
     len = fw->fw_rawsize - sizeof(*uhdr);
-#endif
     
     XYLog("parsing firmware %s\n", sc->sc_fwname);
-#if defined(ITL_RUST)
-    for (;;) {
-        size_t tlv_len;
-        void *tlv_data;
-        struct itl_bytes cursor = {data, len};
-        
-        int tlv_status = itl_fw_tlv_read(&cursor, &tlv_type, &tlv_len);
-        data = (uint8_t *)cursor.data;
-        len = cursor.length;
-        if (tlv_status == ITL_FW_TLV_END)
-            break;
-        tlv_data = data;
-        
-        if (tlv_status == ITL_FW_TLV_TOO_SHORT) {
-            XYLog("%s: firmware too short: %zu bytes\n",
-                  DEVNAME(sc), len);
-            err = EINVAL;
-            goto parse_out;
-        }
-#else
     while (len >= sizeof(tlv)) {
         size_t tlv_len;
         void *tlv_data;
@@ -2705,7 +2767,6 @@ iwx_read_firmware(struct iwx_softc *sc)
             err = EINVAL;
             goto parse_out;
         }
-#endif
         
         switch (tlv_type) {
             case IWX_UCODE_TLV_PROBE_MAX_LEN:
@@ -3062,22 +3123,11 @@ iwx_read_firmware(struct iwx_softc *sc)
          * Check for size_t overflow and ignore missing padding at
          * end of firmware file.
          */
-#if defined(ITL_RUST)
-        {
-            struct itl_bytes next = {data, len};
-            bool more = itl_fw_tlv_skip(&next, tlv_len);
-            data = (uint8_t *)next.data;
-            len = next.length;
-            if (!more)
-                break;
-        }
-#else
         if (roundup(tlv_len, 4) > len)
             break;
         
         len -= roundup(tlv_len, 4);
         data += roundup(tlv_len, 4);
-#endif
     }
     
     KASSERT(err == 0, "err == 0");
@@ -3089,6 +3139,7 @@ parse_out:
         XYLog("%s: firmware parse error %d, "
               "section type %d\n", DEVNAME(sc), err, tlv_type);
     }
+#endif
     
 out:
     if (err) {
@@ -3109,6 +3160,52 @@ struct iwx_pnvm_section {
     const uint8_t data[];
 } __packed;
 
+#if defined(ITL_RUST)
+int ItlIwx::
+iwx_pnvm_handle_section(struct iwx_softc *sc, const struct itl_iwx_pnvm *pnvm)
+{
+    int err;
+    struct iwx_prph_scratch_ctrl_cfg *prph_sc_ctrl;
+    
+    if (pnvm->damaged) {
+        XYLog("invalid TLV len in the PNVM section\n");
+        return -EINVAL;
+    }
+    if (!pnvm->hw_match) {
+        XYLog("HW mismatch, skipping PNVM section (need mac_type 0x%x rf_id 0x%x)\n",
+                 CSR_HW_REV_TYPE(sc->sc_hw_rev),
+                 CSR_HW_RFID_TYPE(sc->sc_hw_rf_id));
+        return -ENOENT;
+    }
+    if (pnvm->size == 0) {
+        XYLog("Empty PNVM, skipping.\n");
+        return -ENOENT;
+    }
+    
+    XYLog("loaded PNVM version %08x\n", pnvm->version);
+    
+    if (sc->prph_scratch_dma.vaddr == NULL)
+        return -EINVAL;
+    prph_sc_ctrl = &((struct iwx_prph_scratch *)sc->prph_scratch_dma.vaddr)->ctrl_cfg;
+    
+    iwx_dma_contig_free(&sc->pnvm_dram);
+    err = iwx_dma_contig_alloc(sc->sc_dmat, &sc->pnvm_dram, pnvm->size, 0);
+    if (err) {
+        XYLog("%s: could not allocate context info DMA memory\n",
+              DEVNAME(sc));
+        return err;
+    }
+    
+    if (!itl_iwx_pnvm_copy(pnvm->section, {(uint8_t *)sc->pnvm_dram.vaddr, pnvm->size}))
+        return -EINVAL; // can't be: the size is that of the same data
+    
+    prph_sc_ctrl->pnvm_cfg.pnvm_base_addr =
+        htole64(sc->pnvm_dram.paddr);
+    prph_sc_ctrl->pnvm_cfg.pnvm_size =
+        htole32(sc->pnvm_dram.size);
+    return 0;
+}
+#else
 int ItlIwx::
 iwx_pnvm_handle_section(struct iwx_softc *sc, const uint8_t *data, size_t len)
 {
@@ -3273,6 +3370,7 @@ out:
     
     return err;
 }
+#endif
 
 int ItlIwx::
 iwx_read_pnvm(struct iwx_softc *sc)
@@ -3281,9 +3379,15 @@ iwx_read_pnvm(struct iwx_softc *sc)
     OSData *fwData = NULL;
     struct iwx_fw_info *fw = &sc->sc_fw;
     char pnvm_name[64];
+#if defined(ITL_RUST)
+    struct itl_bytes tlvs;
+    struct itl_iwx_pnvm pnvm;
+    int found;
+#else
     struct iwx_ucode_tlv *tlv;
     uint8_t *data;
     size_t len;
+#endif
     
     if (fw->pnvm_rawdata != NULL)
         iwx_pnvm_free(fw);
@@ -3312,6 +3416,21 @@ iwx_read_pnvm(struct iwx_softc *sc)
     
     XYLog("Parsing PNVM file\n");
     
+#if defined(ITL_RUST)
+    tlvs = {(const uint8_t *)fw->pnvm_rawdata, fw->pnvm_rawsize};
+    while ((found = itl_iwx_pnvm_next(&tlvs, sc->sku_id, CSR_HW_REV_TYPE(sc->sc_hw_rev),
+                                      CSR_HW_RFID_TYPE(sc->sc_hw_rf_id), &pnvm)) == ITL_IWX_PNVM_FOUND) {
+        XYLog("Handling PNVM section\n");
+        err = iwx_pnvm_handle_section(sc, &pnvm);
+        if (!err)
+            goto out;
+    }
+    if (found == ITL_IWX_PNVM_BAD) {
+        XYLog("invalid TLV len in the PNVM file, %zu bytes left\n", tlvs.length);
+        err = -EINVAL;
+        goto out;
+    }
+#else
     data = (uint8_t *)fw->pnvm_rawdata;
     len = fw->pnvm_rawsize;
     
@@ -3360,6 +3479,7 @@ iwx_read_pnvm(struct iwx_softc *sc)
             len -= roundup(tlv_len, 4);
         }
     }
+#endif
     
     XYLog("PNVM parse done\n");
     
@@ -5331,6 +5451,47 @@ iwx_fw_valid_rx_ant(struct iwx_softc *sc)
     return rx_ant;
 }
 
+#if defined(ITL_RUST)
+/* What the flags mean is in ForbiddenCoreRust (iwx_nvm.rs); `channels` has channel_size bytes for each channel. */
+static_assert(nitems(iwx_nvm_channels_8000) == ITL_IWX_MAX_CHANNELS && nitems(iwx_nvm_channels_uhb) == ITL_IWX_MAX_CHANNELS &&
+              IWX_NVM_CHANNEL_VALID == 1 << 0 && IWX_NVM_CHANNEL_ACTIVE == 1 << 3 && IWX_NVM_CHANNEL_GO_CONCURRENT == 1 << 6 &&
+              IWX_NVM_CHANNEL_DFS == 1 << 7 && IWX_NVM_CHANNEL_40MHZ == 1 << 9 && IWX_NVM_CHANNEL_80MHZ == 1 << 10 &&
+              IWX_NVM_CHANNEL_160MHZ == 1 << 11, "channel flags (itl_core ABI)");
+static_assert(IEEE80211_CHAN_CCK == 0x20 && IEEE80211_CHAN_OFDM == 0x40 && IEEE80211_CHAN_2GHZ == 0x80 &&
+              IEEE80211_CHAN_A == 0x140 && IEEE80211_CHAN_PASSIVE == 0x200 && IEEE80211_CHAN_DYN == 0x400 &&
+              IEEE80211_CHAN_HT20 == 0x10000 && IEEE80211_CHAN_HT40U == 0x20000 && IEEE80211_CHAN_HT40D == 0x40000 &&
+              IEEE80211_CHAN_DFS == 0x80000 && IEEE80211_CHAN_VHT80 == 0x8000000 && IEEE80211_CHAN_VHT160 == 0x10000000,
+              "net80211 channel flags (itl_core ABI)");
+void ItlIwx::
+iwx_init_channel_map(struct iwx_softc *sc, struct itl_bytes channels, uint32_t channel_size)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct iwx_nvm_data *data = &sc->sc_nvm;
+    struct itl_iwx_channel_map map;
+    
+    itl_iwx_channel_map(channels, channel_size, data->sku_cap_band_52GHz_enable, data->sku_cap_11n_enable,
+                        data->sku_cap_11ac_enable, &map);
+    if (map.vht160)
+        data->vht160_supported = true;
+    for (uint32_t i = 0; i < map.n_channels; i++) {
+        const struct itl_iwx_channel *ch = &map.channels[i];
+        struct ieee80211_channel *channel = &ic->ic_channels[ch->number];
+        
+        if (ch->ir_concurrent)
+            setbit(awdlCoexIrConcurrent, ch->number);
+        else
+            clrbit(awdlCoexIrConcurrent, ch->number);
+        channel->ic_flags = ch->flags;
+        channel->ic_freq = !ch->valid ? 0 :
+            ieee80211_ieee2mhz(ch->number, ch->flags & (IEEE80211_CHAN_2GHZ | IEEE80211_CHAN_5GHZ));
+    }
+    // Which of the listener's candidate channels allow IR-concurrent use (diagnostic, set on every map).
+    char irc[32];
+    snprintf(irc, sizeof(irc), "6=%d 44=%d 149=%d", isset(awdlCoexIrConcurrent, 6) ? 1 : 0,
+             isset(awdlCoexIrConcurrent, 44) ? 1 : 0, isset(awdlCoexIrConcurrent, 149) ? 1 : 0);
+    IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLCoexIrConcurrent", irc);
+}
+#else
 void ItlIwx::
 iwx_init_channel_map(struct iwx_softc *sc, uint16_t *channel_profile_v3,
 uint32_t *channel_profile_v4, int nchan_profile)
@@ -5439,6 +5600,7 @@ uint32_t *channel_profile_v4, int nchan_profile)
              isset(awdlCoexIrConcurrent, 44) ? 1 : 0, isset(awdlCoexIrConcurrent, 149) ? 1 : 0);
     IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLCoexIrConcurrent", irc);
 }
+#endif
 
 int ItlIwx::
 iwx_mimo_enabled(struct iwx_softc *sc)
@@ -5474,6 +5636,9 @@ void ItlIwx::
 iwx_init_reorder_buffer(struct iwx_reorder_buffer *reorder_buf,
                         uint16_t ssn, uint16_t buf_size)
 {
+#if defined(ITL_RUST)
+    itl_reorder_init((struct itl_reorder_buffer *)reorder_buf, ssn, buf_size);
+#else
     reorder_buf->head_sn = ssn;
     reorder_buf->num_stored = 0;
     reorder_buf->buf_size = buf_size;
@@ -5484,6 +5649,7 @@ iwx_init_reorder_buffer(struct iwx_reorder_buffer *reorder_buf,
     reorder_buf->consec_oldsn_drops = 0;
     reorder_buf->consec_oldsn_ampdu_gp2 = 0;
     reorder_buf->consec_oldsn_prev_drop = 0;
+#endif
 }
 
 void ItlIwx::
@@ -5570,6 +5736,19 @@ iwx_reorder_timer_expired(void *arg)
     getmicrouptime(&now);
     USEC_TO_TIMEVAL(RX_REORDER_BUF_TIMEOUT_MQ_USEC, &timeout);
     
+#if defined(ITL_RUST)
+    /* Which slots hold frames, and which of them waited too long; reorder.rs finds how far to release. */
+    uint64_t used = 0, late = 0;
+    for (i = 0; i < buf->buf_size && i < IEEE80211_BA_MAX_WINSZ; i++) {
+        if (ml_empty(&entries[i].frames))
+            continue;
+        used |= 1ULL << i;
+        timeradd(&entries[i].reorder_time, &timeout, &expiry);
+        if (!timercmp(&now, &expiry, <))
+            late |= 1ULL << i;
+    }
+    expired = itl_reorder_expired((const struct itl_reorder_buffer *)buf, used, late, &sn);
+#else
     for (i = 0; i < buf->buf_size ; i++) {
         index = (buf->head_sn + i) % buf->buf_size;
         
@@ -5590,6 +5769,7 @@ iwx_reorder_timer_expired(void *arg)
         cont = 1;
         sn = (buf->head_sn + (i + 1)) & 0xfff;
     }
+#endif
     
     if (expired) {
         /* SN is set to the last expired frame + 1 */
@@ -6257,24 +6437,38 @@ iwx_nvm_get(struct iwx_softc *sc)
                           IWX_NVM_GET_INFO)
     };
     int err;
+#if defined(ITL_RUST)
+    struct itl_iwx_nvm info;
+#else
     uint32_t mac_flags;
+#endif
     /*
      * All the values in iwx_nvm_get_info_rsp v4 are the same as
      * in v3, except for the channel profile part of the
      * regulatory.  So we can just access the new struct, with the
      * exception of the latter.
      */
+#if !defined(ITL_RUST)
     struct iwx_nvm_get_info_rsp *rsp;
     struct iwx_nvm_get_info_rsp_v3 *rsp_v3;
+#endif
     int v4 = isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_REGULATORY_NVM_INFO);
-    size_t resp_len = v4 ? sizeof(*rsp) : sizeof(*rsp_v3);
+    size_t resp_len = v4 ? sizeof(struct iwx_nvm_get_info_rsp) : sizeof(struct iwx_nvm_get_info_rsp_v3);
     
     hcmd.resp_pkt_len = sizeof(struct iwx_rx_packet) + resp_len;
     err = iwx_send_cmd(sc, &hcmd);
     if (err)
         return err;
     
+#if defined(ITL_RUST)
+    /* The answer is read in ForbiddenCoreRust (iwx_nvm.rs). There is none if it didn't fit in the buffer. */
+    static_assert(sizeof(struct iwx_nvm_get_info_rsp) == 468 && sizeof(struct iwx_nvm_get_info_rsp_v3) == 128,
+                  "NVM_GET_INFO answers (itl_core ABI)");
+    if (hcmd.resp_pkt == NULL ||
+        !itl_iwx_nvm_read({hcmd.resp_pkt->data, iwx_rx_packet_payload_len(hcmd.resp_pkt)}, v4, &info)) {
+#else
     if (iwx_rx_packet_payload_len(hcmd.resp_pkt) != resp_len) {
+#endif
         err = EIO;
         goto out;
     }
@@ -6288,6 +6482,21 @@ iwx_nvm_get(struct iwx_softc *sc)
         goto out;
     }
     
+#if defined(ITL_RUST)
+    nvm->nvm_version = info.version;
+    nvm->n_hw_addrs = info.n_hw_addrs;
+    nvm->sku_cap_11ac_enable = info.vht;
+    nvm->sku_cap_11n_enable = info.ht;
+    nvm->sku_cap_11ax_enable = info.he;
+    nvm->sku_cap_band_24GHz_enable = info.band_24ghz;
+    nvm->sku_cap_band_52GHz_enable = info.band_52ghz;
+    nvm->sku_cap_mimo_disable = info.mimo_disable;
+    nvm->valid_tx_ant = info.tx_ant;
+    nvm->valid_rx_ant = info.rx_ant;
+    if (info.lar && isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_LAR_SUPPORT))
+        nvm->lar_enabled = 1;
+    iwx_init_channel_map(sc, info.channels, info.channel_size);
+#else
     rsp = (struct iwx_nvm_get_info_rsp *)hcmd.resp_pkt->data;
     
     /* Initialize general data */
@@ -6326,6 +6535,7 @@ iwx_nvm_get(struct iwx_softc *sc)
         iwx_init_channel_map(sc, rsp_v3->regulatory.channel_profile,
                              NULL, IWX_NUM_CHANNELS_V1);
     }
+#endif
 out:
     iwx_free_resp(sc, &hcmd);
     return err;
@@ -13524,6 +13734,22 @@ iwx_flip_address(uint8_t *addr)
     IEEE80211_ADDR_COPY(addr, mac_addr);
 }
 
+#if defined(ITL_RUST)
+static_assert(sizeof(struct iwx_rxq_dup_data) == sizeof(struct itl_rx_duplicates) && IWX_MAX_TID_COUNT == 8 &&
+              offsetof(struct iwx_rxq_dup_data, last_sub_frame) == offsetof(struct itl_rx_duplicates, subframe),
+              "iwx_rxq_dup_data layout (itl_core ABI)");
+static_assert(offsetof(struct iwx_rx_packet, hdr) == 4 && offsetof(struct iwx_rx_packet, data) == 8 &&
+              IWX_FH_RSCSR_FRAME_SIZE_MSK == 0x3fff && IWX_FH_RSCSR_FRAME_INVALID == 0x55550000 &&
+              IWX_FH_RSCSR_FRAME_ALIGN == ITL_RX_PACKET_ALIGN &&
+              offsetof(struct iwx_rx_mpdu_desc, mpdu_len) == 0 && offsetof(struct iwx_rx_mpdu_desc, status) == 12 &&
+              IWX_RX_MPDU_RES_STATUS_CRC_OK == 1 && IWX_RX_MPDU_RES_STATUS_OVERRUN_OK == 2 &&
+              IWX_RX_MPDU_RES_STATUS_SEC_ENC_MSK == 7 << 8 && IWX_RX_MPDU_RES_STATUS_SEC_CCM_ENC == 2 << 8 &&
+              IWX_RX_MPDU_MFLG2_PAD == 0x20 && IWX_RX_MPDU_MFLG2_AMSDU == 0x40 && IWX_RX_MPDU_AMSDU_SUBFRAME_IDX_MASK == 0x7f &&
+              sizeof(struct ieee80211_frame_cts) == 10 && sizeof(struct ieee80211_frame_ack) == 10 &&
+              sizeof(struct ieee80211_frame_min) == 16 && sizeof(struct ieee80211_qosframe_addr4) == 32,
+              "receive descriptors (itl_core ABI)");
+#endif
+
 /*
  * Drop duplicate 802.11 retransmissions
  * (IEEE 802.11-2012: 9.3.2.10 "Duplicate detection and recovery")
@@ -13534,6 +13760,25 @@ int ItlIwx::
 iwx_detect_duplicate(struct iwx_softc *sc, mbuf_t m,
     struct iwx_rx_mpdu_desc *desc, struct ieee80211_rxinfo *rxi)
 {
+#if defined(ITL_RUST)
+    struct iwx_node *in = (struct iwx_node *)sc->sc_ic.ic_bss;
+    struct iwx_rxq_dup_data *dup_data = &in->dup_data;
+    const struct itl_bytes frame = {mtod(m, const uint8_t *), mbuf_len(m)};
+    int slot, verdict;
+    
+    slot = itl_rx_duplicate_slot(frame);
+    if (slot < 0)
+        return 0;
+    // Unicast frames from anyone but the Wi-Fi network's AP (AWDL peers) keep their own sequence state per
+    // transmitter, so one peer's sequence numbers never drop or pass another's (AWDLRxDup.hpp). Looked up only here,
+    // after control and group frames return, so nearby networks' beacons and broadcasts don't take the records.
+    if (!IEEE80211_ADDR_EQ(frame.data + 10, in->in_ni.ni_macaddr))
+        dup_data = awdlRxDup.stateFor(frame.data + 10);
+    verdict = itl_rx_duplicate((struct itl_rx_duplicates *)dup_data, slot, frame, desc->amsdu_info, desc->mac_flags2);
+    if (verdict == ITL_RX_SAME_SEQUENCE)
+        rxi->rxi_flags |= IEEE80211_RXI_SAME_SEQ;
+    return verdict == ITL_RX_DUPLICATE;
+#else
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwx_node *in = (struct iwx_node *)ic->ic_bss;
     struct iwx_rxq_dup_data *dup_data = &in->dup_data;
@@ -13585,8 +13830,174 @@ iwx_detect_duplicate(struct iwx_softc *sc, mbuf_t m,
     dup_data->last_sub_frame[tid] = subframe_idx;
 
     return 0;
+#endif
 }
 
+#if defined(ITL_RUST)
+/* The window and every decision are in ForbiddenCoreRust (reorder.rs); the frames, the timers and the statistics stay here. */
+static_assert(sizeof(struct iwx_reorder_buffer) == sizeof(struct itl_reorder_buffer) &&
+              offsetof(struct iwx_reorder_buffer, num_stored) == offsetof(struct itl_reorder_buffer, num_stored) &&
+              offsetof(struct iwx_reorder_buffer, buf_size) == offsetof(struct itl_reorder_buffer, buf_size) &&
+              offsetof(struct iwx_reorder_buffer, last_amsdu) == offsetof(struct itl_reorder_buffer, last_amsdu) &&
+              offsetof(struct iwx_reorder_buffer, last_sub_index) == offsetof(struct itl_reorder_buffer, last_sub_index) &&
+              offsetof(struct iwx_reorder_buffer, reorder_timer) == offsetof(struct itl_reorder_buffer, timer) &&
+              offsetof(struct iwx_reorder_buffer, removed) == offsetof(struct itl_reorder_buffer, removed) &&
+              offsetof(struct iwx_reorder_buffer, valid) == offsetof(struct itl_reorder_buffer, valid) &&
+              offsetof(struct iwx_reorder_buffer, consec_oldsn_drops) == offsetof(struct itl_reorder_buffer, consec_oldsn_drops) &&
+              offsetof(struct iwx_reorder_buffer, consec_oldsn_ampdu_gp2) == offsetof(struct itl_reorder_buffer, consec_oldsn_ampdu_gp2) &&
+              offsetof(struct iwx_reorder_buffer, consec_oldsn_prev_drop) == offsetof(struct itl_reorder_buffer, consec_oldsn_prev_drop) &&
+              IEEE80211_BA_MAX_WINSZ == 64, "iwx_reorder_buffer layout (itl_core ABI)");
+static_assert(IWX_RX_MPDU_REORDER_NSSN_MASK == 0xfff && IWX_RX_MPDU_REORDER_SN_MASK == 0xfff000 &&
+              IWX_RX_MPDU_REORDER_BAID_MASK == 0x7f000000 && IWX_RX_MPDU_REORDER_BA_OLD_SN == 0x80000000 &&
+              IWX_RX_MPDU_MFLG2_AMSDU == 0x40 && IWX_RX_MPDU_AMSDU_SUBFRAME_IDX_MASK == 0x7f &&
+              IWX_RX_MPDU_AMSDU_LAST_SUBFRAME == 0x80 && IWX_AMPDU_CONSEC_DROPS_DELBA == 20, "reorder constants (itl_core ABI)");
+
+void ItlIwx::
+iwx_release_frames(struct iwx_softc *sc, struct ieee80211_node *ni,
+                   struct iwx_rxba_data *rxba, struct iwx_reorder_buffer *reorder_buf,
+                   uint16_t nssn, struct mbuf_list *ml)
+{
+    struct itl_reorder_buffer *buf = (struct itl_reorder_buffer *)reorder_buf;
+    struct itl_reorder_release release;
+    uint16_t released = 0;
+    int slot;
+    
+    itl_reorder_release_begin(buf, nssn, &release);
+    while ((slot = itl_reorder_release_next(buf, &release, released)) >= 0) {
+        struct iwx_reorder_buf_entry *entry = &rxba->entries[slot];
+        mbuf_t m;
+        
+        /*
+         * Empty the list. Will have more than one frame for A-MSDU.
+         * Empty list is valid as well since nssn indicates frames were
+         * received.
+         */
+        released = 0;
+        while ((m = ml_dequeue(&entry->frames)) != NULL) {
+            iwx_rx_frame(sc, m, entry->chanidx, entry->rx_pkt_status, entry->is_shortpre,
+                         entry->rate_n_flags, entry->device_timestamp, &entry->rxi, ml);
+            released++;
+            
+            /*
+             * Allow the same frame sequence number and CCMP PN for
+             * all A-MSDU subframes following the first subframe.
+             * Otherwise they would be discarded as replays.
+             */
+            entry->rxi.rxi_flags |= IEEE80211_RXI_SAME_SEQ;
+            entry->rxi.rxi_flags |= IEEE80211_RXI_HWDEC_SAME_PN;
+        }
+    }
+    
+    if (slot == ITL_REORDER_RELEASE_ARM_TIMER) {
+        timeout_add_usec(&reorder_buf->reorder_timer,
+                         RX_REORDER_BUF_TIMEOUT_MQ_USEC);
+    } else
+        timeout_del(&reorder_buf->reorder_timer);
+}
+
+/*
+ * Handle re-ordering of frames which were de-aggregated in hardware.
+ * Returns 1 if the MPDU was consumed (buffered or dropped).
+ * Returns 0 if the MPDU should be passed to upper layer.
+ */
+int ItlIwx::
+iwx_rx_reorder(struct iwx_softc *sc, mbuf_t m, int chanidx,
+               struct iwx_rx_mpdu_desc *desc, int is_shortpre, int rate_n_flags,
+               uint32_t device_timestamp, struct ieee80211_rxinfo *rxi,
+               struct mbuf_list *ml)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct ieee80211_node *ni;
+    struct iwx_rxba_data *rxba;
+    struct iwx_reorder_buf_entry *entry;
+    struct itl_reorder_buffer *buffer;
+    struct itl_reorder_mpdu mpdu;
+    struct itl_reorder_step step;
+    uint32_t window;
+    
+    /* We are only interested in Block Ack requests and unicast QoS data. */
+    if (!itl_reorder_read_mpdu({mtod(m, const uint8_t *), mbuf_len(m)}, le32toh(desc->reorder_data),
+                               desc->mac_flags2, desc->amsdu_info, device_timestamp, &mpdu))
+        return 0;
+    
+    if (mpdu.baid == IWX_RX_REORDER_DATA_INVALID_BAID ||
+        mpdu.baid >= nitems(sc->sc_rxba_data))
+        return 0;
+    
+    rxba = &sc->sc_rxba_data[mpdu.baid];
+    // Only a live infrastructure agreement on this BAID: never one that was cleared (its BAID may be reused).
+    if (rxba->reorder_buf.buf_size == 0 || rxba->reorder_buf.removed || rxba->baid != mpdu.baid ||
+        mpdu.tid != rxba->tid || rxba->sta_id != IWX_STATION_ID)
+        return 0;
+    
+    if (rxba->timeout != 0)
+        getmicrouptime(&rxba->last_rx);
+    
+    /* Bypass A-MPDU re-ordering in net80211. */
+    rxi->rxi_flags |= IEEE80211_RXI_AMPDU_DONE;
+    
+    buffer = (struct itl_reorder_buffer *)&rxba->reorder_buf;
+    window = itl_reorder_window(buffer, &mpdu, &step);
+    if (window == ITL_REORDER_WINDOW_PASS)
+        return 0;
+    
+    ni = ieee80211_find_rxnode(ic, mtod(m, struct ieee80211_frame *));
+    if (step.release) {
+        if (window == ITL_REORDER_WINDOW_DATA)
+            ic->ic_stats.is_ht_rx_frame_above_ba_winend++;
+        iwx_release_frames(sc, ni, rxba, &rxba->reorder_buf, step.release_to, ml);
+    }
+    if (window == ITL_REORDER_WINDOW_BAR)
+        goto drop;
+    
+    entry = &rxba->entries[step.slot];
+    switch (itl_reorder_place(buffer, &mpdu, !ml_empty(&entry->frames))) {
+        case ITL_REORDER_PLACE_PASS:
+            ieee80211_release_node(ic, ni);
+            return 0;
+        case ITL_REORDER_PLACE_DROP_DELBA:
+            XYLog("reached %d old SN frames, stopping BA session on TID %d\n",
+                  IWX_AMPDU_CONSEC_DROPS_DELBA, mpdu.tid);
+            ieee80211_delba_request(ic, ni, IEEE80211_REASON_UNSPECIFIED,
+                                    0, mpdu.tid);
+            /* BA session will be torn down. */
+            ic->ic_stats.is_ht_rx_ba_window_jump++;
+            goto drop;
+        case ITL_REORDER_PLACE_DROP_OLD:
+            ic->ic_stats.is_ht_rx_frame_below_ba_winstart++;
+            goto drop;
+        case ITL_REORDER_PLACE_DROP_DUPLICATE:
+            ic->ic_stats.is_ht_rx_ba_no_buf++;
+            goto drop;
+        case ITL_REORDER_PLACE_STORE:
+            /* This data is the same for all A-MSDU subframes. */
+            entry->chanidx = chanidx;
+            entry->is_shortpre = is_shortpre;
+            entry->rate_n_flags = rate_n_flags;
+            entry->device_timestamp = device_timestamp;
+            memcpy(&entry->rxi, rxi, sizeof(entry->rxi));
+            break;
+        case ITL_REORDER_PLACE_APPEND:
+            break;
+    }
+    
+    /* put in reorder buffer */
+    ml_enqueue(&entry->frames, m);
+    getmicrouptime(&entry->reorder_time);
+    
+    /* The NSSN of an A-MSDU subframe that isn't the last one can't be trusted: see the C below. */
+    if (mpdu.complete)
+        iwx_release_frames(sc, ni, rxba, &rxba->reorder_buf, mpdu.nssn, ml);
+    
+    ieee80211_release_node(ic, ni);
+    return 1;
+    
+drop:
+    mbuf_freem(m);
+    ieee80211_release_node(ic, ni);
+    return 1;
+}
+#else
 /*
  * Returns true if sn2 - buffer_size < sn1 < sn2.
  * To be used only in order to compare reorder buffer head with NSSN.
@@ -13908,6 +14319,7 @@ drop:
     ieee80211_release_node(ic, ni);
     return 1;
 }
+#endif
 
 void ItlIwx::
 iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
@@ -13916,7 +14328,13 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
     struct ieee80211com *ic = &sc->sc_ic;
     struct ieee80211_rxinfo rxi;
     struct iwx_rx_mpdu_desc *desc;
+#if defined(ITL_RUST)
+    uint32_t len, rate_n_flags, device_timestamp;
+    struct itl_bytes frame;
+    int verdict, cut;
+#else
     uint32_t len, hdrlen, rate_n_flags, device_timestamp;
+#endif
     int rssi;
     uint8_t chanidx;
     uint16_t phy_info;
@@ -13928,6 +14346,21 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
     else
         desc_size = IWX_RX_DESC_SIZE_V1;
     
+#if defined(ITL_RUST)
+    /* The checks of the descriptor and the changes to the header are in ForbiddenCoreRust (rx_desc.rs). */
+    verdict = itl_rx_mpdu_read({(const uint8_t *)pktdata, maxlen}, desc_size,
+                               ic->ic_opmode == IEEE80211_M_MONITOR ? sizeof(struct ieee80211_frame_cts) :
+                               sizeof(struct ieee80211_frame), &frame);
+    if (verdict == ITL_RX_MPDU_BAD) {
+        IC2IFP(ic)->netStat->inputErrors++;
+        mbuf_freem(m);
+        return;
+    }
+    if (verdict == ITL_RX_MPDU_DROP) {
+        mbuf_freem(m);
+        return;
+    }
+#else
     // The whole descriptor must be present before any field of it is read (security audit C02).
     if (maxlen < desc_size) {
         IC2IFP(ic)->netStat->inputErrors++;
@@ -13939,12 +14372,30 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         mbuf_freem(m);
         return; /* drop */
     }
+#endif
     
     len = le16toh(desc->mpdu_len);
     const bool rxDescAx = sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210;
     const uint8_t rxDescChan = rxDescAx ? desc->v3.channel : desc->v1.channel;
     const uint32_t rxDescRate = le32toh(rxDescAx ? desc->v3.rate_n_flags : desc->v1.rate_n_flags);
     const uint8_t rxDescMask = rxDescAx ? desc->v3.mac_context : 0;
+#if defined(ITL_RUST)
+    if (verdict == ITL_RX_MPDU_SHORT) {
+        if (ic->ic_opmode != IEEE80211_M_MONITOR &&
+            awdlCoexListenerFrame(ic, rxDescChan > 0 && rxDescChan < nitems(ic->ic_channels), rxDescChan, rxDescAx,
+                                  rxDescMask)) {
+            ++awdlCoexPromiscEarlyShort;
+            mbuf_freem(m);
+            return;
+        }
+        ic->ic_stats.is_rx_tooshort++;
+        if (len <= maxlen - desc_size)
+            itlRxDiagNote(2, ic, (const uint8_t *)pktdata + desc_size, len, rxDescAx, rxDescMask, rxDescChan, rxDescRate);
+        IC2IFP(ic)->netStat->inputErrors++;
+        mbuf_freem(m);
+        return;
+    }
+#else
     if (ic->ic_opmode == IEEE80211_M_MONITOR) {
         /* Allow control frames in monitor mode. */
         if (len < sizeof(struct ieee80211_frame_cts)) {
@@ -13974,6 +14425,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         mbuf_freem(m);
         return;
     }
+#endif
     
     //    m->m_data = pktdata + sizeof(*desc);
     //    m->m_pkthdr.len = m->m_len = len;
@@ -13981,6 +14433,18 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
     mbuf_pkthdr_setlen(m, len);
     mbuf_setlen(m, len);
     
+#if defined(ITL_RUST)
+    /* The padding behind the header, and what de-aggregation leaves in it */
+    cut = itl_rx_mpdu_fix_header({(uint8_t *)mbuf_data(m), len}, desc->mac_flags2, le16toh(desc->status), false);
+    if (cut < 0) {
+        ic->ic_stats.is_rx_tooshort++;
+        IC2IFP(ic)->netStat->inputErrors++;
+        mbuf_freem(m);
+        return;
+    }
+    if (cut > 0)
+        mbuf_adj(m, cut);
+#else
     /* Account for padding following the frame header. */
     if (desc->mac_flags2 & IWX_RX_MPDU_MFLG2_PAD) {
         struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
@@ -14018,6 +14482,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         memmove((uint8_t*)mbuf_data(m) + 2, mbuf_data(m), hdrlen);
         mbuf_adj(m, 2);
     }
+#endif
     
     memset(&rxi, 0, sizeof(rxi));
     
@@ -14043,6 +14508,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
                                 IWX_RX_MPDU_AMSDU_SUBFRAME_IDX_MASK);
         if (subframe_idx > 0)
             rxi.rxi_flags |= IEEE80211_RXI_HWDEC_SAME_PN;
+#if !defined(ITL_RUST)
         if (ieee80211_has_qos(wh) && ieee80211_has_addr4(wh) &&
             mbuf_len(m) >= sizeof(struct ieee80211_qosframe_addr4)) {
             struct ieee80211_qosframe_addr4 *qwh4 = mtod(m,
@@ -14054,6 +14520,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
                                                   struct ieee80211_qosframe *);
             qwh->i_qos[0] &= htole16(~IEEE80211_QOS_AMSDU);
         }    
+#endif
     }
     
     /*
@@ -24503,12 +24970,38 @@ iwx_mcc_request(struct iwx_softc *sc, uint16_t country, uint8_t source, ItlAWDL:
     if (err)
         return err;
     struct iwx_rx_packet *pkt = hcmd.resp_pkt;
+#if defined(ITL_RUST)
+    struct itl_iwx_mcc reply;
+#else
     size_t resp_len = 0;
     struct iwx_mcc_update_resp *resp = nullptr;
+#endif
     if (!pkt || (pkt->hdr.group_id & IWX_CMD_FAILED_MSK)) {
         err = EIO;
         goto out;
     }
+#if defined(ITL_RUST)
+    if (!itl_iwx_mcc_read({pkt->data, iwx_rx_packet_payload_len(pkt)}, &reply)) {
+        err = EIO;
+        goto out;
+    }
+    {
+        sample->mcc = reply.mcc;
+        sample->source = reply.source;
+        sample->status = uint8_t(reply.status);
+        const uint8_t *table = sc->sc_uhb_supported ? iwx_nvm_channels_uhb : iwx_nvm_channels_8000;
+        const size_t tableCount = sc->sc_uhb_supported ? nitems(iwx_nvm_channels_uhb) : nitems(iwx_nvm_channels_8000);
+        const uint32_t *flags = (const uint32_t *)reply.channels.data;
+        const uint32_t nchan = uint32_t(reply.channels.length / sizeof(uint32_t));
+        ItlAWDL::regulatoryChannelFlags(table, tableCount, 149, flags, nchan, &sample->channel149);
+        ItlAWDL::regulatoryChannelFlags(table, tableCount, 36, flags, nchan, &sample->channel36);
+        ItlAWDL::regulatoryChannelFlags(table, tableCount, 6, flags, nchan, &sample->channel6);
+        if (apply && requestGeneration == sc->sc_generation &&
+            !(sc->sc_flags & IWX_FLAG_SHUTDOWN) &&
+            reply.status <= IWX_MCC_RESP_SAME_CHAN_PROFILE)
+            iwx_init_channel_map(sc, reply.channels, sizeof(uint32_t));
+    }
+#else
     resp_len = iwx_rx_packet_payload_len(pkt);
     if (resp_len < sizeof(*resp)) {
         err = EIO;
@@ -24535,6 +25028,7 @@ iwx_mcc_request(struct iwx_softc *sc, uint16_t country, uint8_t source, ItlAWDL:
             le32toh(resp->status) <= IWX_MCC_RESP_SAME_CHAN_PROFILE)
             iwx_init_channel_map(sc, NULL, resp->channels, nchan);
     }
+#endif
 out:
     iwx_free_resp(sc, &hcmd);
     return err;
@@ -24889,8 +25383,12 @@ iwx_send_update_mcc_cmd(struct iwx_softc *sc, const char *alpha2)
         .data = { &mcc_cmd },
     };
     struct iwx_rx_packet *pkt;
+#if defined(ITL_RUST)
+    struct itl_iwx_mcc reply;
+#else
     struct iwx_mcc_update_resp *resp;
     size_t resp_len;
+#endif
     int err;
     
     memset(&mcc_cmd, 0, sizeof(mcc_cmd));
@@ -24916,6 +25414,14 @@ iwx_send_update_mcc_cmd(struct iwx_softc *sc, const char *alpha2)
         goto out;
     }
     
+#if defined(ITL_RUST)
+    if (!itl_iwx_mcc_read({pkt->data, iwx_rx_packet_payload_len(pkt)}, &reply)) {
+        err = EIO;
+        goto out;
+    }
+    /* Update channel map for net80211 and our scan configuration. */
+    iwx_init_channel_map(sc, reply.channels, sizeof(uint32_t));
+#else
     resp_len = iwx_rx_packet_payload_len(pkt);
     if (resp_len < sizeof(*resp)) {
         err = EIO;
@@ -24934,6 +25440,7 @@ iwx_send_update_mcc_cmd(struct iwx_softc *sc, const char *alpha2)
 
     /* Update channel map for net80211 and our scan configuration. */
     iwx_init_channel_map(sc, NULL, resp->channels, resp->n_channels);
+#endif
     
 out:
     iwx_free_resp(sc, &hcmd);
@@ -26076,6 +26583,9 @@ struct iwl_pnvm_init_complete_ntfy {
 size_t ItlIwx::
 iwx_rx_buf_used(struct iwx_softc *sc, const uint8_t *buf)
 {
+#if defined(ITL_RUST)
+    return itl_rx_buffer_used({buf, IWX_RBUF_SIZE}, sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210);
+#else
     struct iwx_rx_packet *pkt;
     const size_t minsz = sizeof(pkt->len_n_flags) + sizeof(pkt->hdr);
     uint32_t offset = 0, len;
@@ -26092,13 +26602,18 @@ iwx_rx_buf_used(struct iwx_softc *sc, const uint8_t *buf)
             break;
     }
     return MIN(offset, IWX_RBUF_SIZE);
+#endif
 }
 
 void ItlIwx::
 iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
 {
     struct _ifnet *ifp = IC2IFP(&sc->sc_ic);
+#if defined(ITL_RUST)
+    struct iwx_rx_packet *pkt;
+#else
     struct iwx_rx_packet *pkt, *nextpkt;
+#endif
     uint32_t offset = 0, nextoff = 0, nmpdu = 0, len;
     mbuf_t m0, m;
     const size_t minsz = sizeof(pkt->len_n_flags) + sizeof(pkt->hdr);
@@ -26130,8 +26645,15 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
         
         DPRINTFN(3, ("%s gid=%d cmd=%d code=0x%02x qid=%d idx=%d packet_len=%d payload_len=%d\n", __FUNCTION__, pkt->hdr.group_id, pkt->hdr.cmd, code, qid, idx, iwx_rx_packet_len(pkt), iwx_rx_packet_payload_len(pkt)));
         
+#if defined(ITL_RUST)
+        /* The walk from packet to packet is in ForbiddenCoreRust (rx_desc.rs). */
+        len = itl_rx_packet_length({(const uint8_t *)mbuf_data(m0), IWX_RBUF_SIZE}, offset);
+        if (len == 0)
+            break;
+#else
         if (!iwx_rx_pkt_valid(pkt))
             break;
+#endif
         
         /*
          * XXX Intel inside (tm)
@@ -26147,9 +26669,11 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 code = iwx_cmd_opcode(code);
         }
         
+#if !defined(ITL_RUST)
         len = sizeof(pkt->len_n_flags) + iwx_rx_packet_len(pkt);
         if (len < minsz || len > (IWX_RBUF_SIZE - offset))
             break;
+#endif
         
         if (code == IWX_REPLY_RX_MPDU_CMD && ++nmpdu == 1) {
             /* Take mbuf m0 off the RX ring. */
@@ -26198,10 +26722,14 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 size_t maxlen = iwx_rx_packet_payload_len(pkt);
                 nextoff = offset +
                 roundup(len, IWX_FH_RSCSR_FRAME_ALIGN);
+#if defined(ITL_RUST)
+                if (itl_rx_packet_length({(const uint8_t *)mbuf_data(m0), IWX_RBUF_SIZE}, nextoff) == 0) {
+#else
                 nextpkt = (struct iwx_rx_packet *)
                 ((uint8_t*)mbuf_data(m0) + nextoff);
                 if (nextoff + minsz >= IWX_RBUF_SIZE ||
                     !iwx_rx_pkt_valid(nextpkt)) {
+#endif
                     /* No need to copy last frame in buffer. */
                     if (offset > 0)
                         mbuf_adj(m0, offset);

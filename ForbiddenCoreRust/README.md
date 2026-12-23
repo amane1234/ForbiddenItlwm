@@ -27,11 +27,25 @@ Needs `cargo` and the `x86_64-apple-darwin` target. `tools/rust_toolchain.py` lo
 | `rsn.rs` | `ieee80211_parse_rsn_body()` in `ieee80211_input.c` |
 | `keydata.rs` | the EAPOL-Key key data loops of `ieee80211_pae_input.c` |
 | `ie.rs` | the element loops of `ieee80211_recv_probe_resp()` and `ieee80211_recv_assoc_resp()` |
-| `fw.rs` | the header check and TLV walk of `iwx_read_firmware()` in `ItlIwx.cpp` |
+| `fw.rs` | the header check and TLV walk of firmware images, for the two parsers below |
+| `iwx_fw.rs` | `iwx_read_firmware()`'s parser, and `iwx_read_pnvm()` and `iwx_pnvm_handle_section()` in `ItlIwx.cpp` |
+| `iwm_fw.rs` | `iwm_read_firmware()`'s parser and the paging section search in `hal_iwm/fw.cpp` |
+| `iwx_nvm.rs` | the readers of `iwx_nvm_get()`, `iwx_mcc_request()` and `iwx_send_update_mcc_cmd()`, and `iwx_init_channel_map()` |
+| `iwm_nvm.rs` | the NVM sections and the channel map in `hal_iwm/nvm.cpp` and `mac80211.cpp` |
+| `rx_desc.rs` | the walk through a receive buffer, the checks of frame descriptors, the header padding and the duplicate detection of `hal_iwm/rx.cpp` and `ItlIwx.cpp` |
+| `reorder.rs` | the Block Ack reordering of `hal_iwm` and `hal_iwx` (`iwm_rx_reorder()`, `iwx_rx_reorder()` and what they call) |
+| `rx_ba.rs` | the window of `ieee80211_input_ba()` in `ieee80211_input.c` |
+| `rx_crypto.rs` | the CCMP/TKIP packet number checks and the BIP element (`ieee80211_input.c`, `ieee80211_crypto_{ccmp,tkip,bip}.c`) |
+| `msdu.rs` | 802.11 data to Ethernet, and the subframes of A-MSDUs, in `ieee80211_input.c` |
+| `mgmt.rs` | the fixed fields of authentication, action and BlockAckReq frames, the EDCA and channel switch elements (`ieee80211_input.c`) |
+| `caps.rs` | the HT, VHT and HE elements and the rate set of an access point (`ieee80211_node.c`) |
+| `eapol.rs` | the header checks and message type of `ieee80211_eapol_key_input()`, and the SAE anti-clogging token |
 
 Each has a differential test in `tests/` (`awdl_parser_diff`, `awdl_build_diff`, `awdl_tlv_diff`, `amsdu_diff`,
 `net80211_parse_diff`, `fw_walk_diff`, `ba_diff`, `btle_diff`), run by `tools/test_awdl.py`: the Rust against the C++/C it replaced, on generated and
-damaged input under ASan/UBSan. `cargo test --lib` runs the unit tests.
+damaged input under ASan/UBSan. The parsers from `iwx_fw.rs` down in the table are compared by `tests/rust_port_diff.py`: it takes both
+versions of the driver functions that call them out of the source, so the C around the Rust is tested too. Names after it
+run single tests (`python3 tests/rust_port_diff.py rx_desc_iwx`). `cargo test --lib` runs the unit tests.
 
 **Where the unsafe code is.** The crate denies `unsafe_op_in_unsafe_fn`. What a C caller
 promises is in the parameter types, so all but two `itl_*` entry points are safe functions. A pointer to one object is

@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from rust_sides import c_side, rust_side
 
 root = Path(__file__).resolve().parents[1]
 source = (root / "itlwm/hal_iwx/ItlIwx.cpp").read_text()
@@ -24,13 +25,21 @@ helper = source[helper_start:source.index("\n}\n", helper_start) + 3]
 # iwx_rx_mpdu_mq drops the listener's encrypted frames before the hardware decryption check counts them,
 # and its too-short control frames before is_rx_tooshort, with the same rule; AWDL frames are never encrypted.
 mq_start = source.index("iwx_rx_mpdu_mq(struct")
-mq = source[mq_start:source.index("\nvoid ItlIwx::", mq_start)]
+both = source[mq_start:source.index("\nvoid ItlIwx::", mq_start)]
+mq = c_side(both)
 early = mq.index("IEEE80211_FC1_PROTECTED) &&\n        awdlCoexListenerFrame(")
 assert early < mq.index("if (iwx_rx_hwdecrypt(")
 assert "++awdlCoexPromiscEarlyProtected;\n        mbuf_freem(m);\n        return;" in mq[early:mq.index("if (iwx_rx_hwdecrypt(")]
 station_short = mq.index("} else if (len < sizeof(struct ieee80211_frame)) {")
 short_drop = mq.index("awdlCoexListenerFrame(", station_short)
 assert short_drop < mq.index("ic->ic_stats.is_rx_tooshort++;", station_short)
+assert mq.count("awdlCoexListenerFrame(") == 2
+# The same in the version that calls ForbiddenCoreRust, which has its own block for the short frames.
+mq = rust_side(both)
+early = mq.index("IEEE80211_FC1_PROTECTED) &&\n        awdlCoexListenerFrame(")
+assert "++awdlCoexPromiscEarlyProtected;\n        mbuf_freem(m);\n        return;" in mq[early:mq.index("if (iwx_rx_hwdecrypt(")]
+short = mq.index("if (verdict == ITL_RX_MPDU_SHORT) {")
+assert short < mq.index("awdlCoexListenerFrame(", short) < mq.index("ic->ic_stats.is_rx_tooshort++;")
 assert mq.count("awdlCoexListenerFrame(") == 2
 
 program = r'''

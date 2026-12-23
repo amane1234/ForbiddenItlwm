@@ -142,6 +142,10 @@
 #include <HAL/ItlDriverController.hpp>
 
 namespace ItlAWDL { struct MccSample; struct PeerSlot; }
+#if defined(ITL_RUST)
+struct itl_bytes;
+struct itl_iwx_pnvm;
+#endif
 
 class ItlIwx : public ItlHalService, ItlDriverInfo, ItlDriverController {
     OSDeclareDefaultStructors(ItlIwx)
@@ -239,7 +243,11 @@ public:
     int    iwx_read_firmware(struct iwx_softc *);
     int    iwx_read_pnvm(struct iwx_softc *);
     int     iwx_load_pnvm(struct iwx_softc *);
+#if defined(ITL_RUST)
+    int     iwx_pnvm_handle_section(struct iwx_softc *, const struct itl_iwx_pnvm *);
+#else
     int     iwx_pnvm_handle_section(struct iwx_softc *, const uint8_t *, size_t);
+#endif
     uint32_t iwx_read_prph_unlocked(struct iwx_softc *, uint32_t);
     uint32_t iwx_read_prph(struct iwx_softc *, uint32_t);
     uint32_t iwx_read_umac_prph(struct iwx_softc *, uint32_t);
@@ -307,7 +315,11 @@ public:
     void    iwx_unprotect_session(struct iwx_softc *, struct iwx_node *);
     uint8_t iwx_fw_valid_tx_ant(struct iwx_softc *sc);
     uint8_t iwx_fw_valid_rx_ant(struct iwx_softc *sc);
+#if defined(ITL_RUST)
+    void    iwx_init_channel_map(struct iwx_softc *, struct itl_bytes, uint32_t);
+#else
     void    iwx_init_channel_map(struct iwx_softc *, uint16_t *, uint32_t *, int);
+#endif
     void    iwx_setup_ht_rates(struct iwx_softc *);
     void    iwx_setup_vht_rates(struct iwx_softc *);
     void    iwx_setup_he_rates(struct iwx_softc *);

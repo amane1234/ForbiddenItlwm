@@ -121,6 +121,9 @@
 
 #include "ItlIwm.hpp"
 #include <net80211/ieee80211_priv.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h>
+#endif
 
 void ItlIwm::
 iwm_disable_rx_dma(struct iwm_softc *sc)
@@ -348,6 +351,23 @@ iwm_rx_rx_phy_cmd(struct iwm_softc *sc, struct iwm_rx_packet *pkt,
     memcpy(&sc->sc_last_phy_info, phy_info, sizeof(sc->sc_last_phy_info));
 }
 
+#if defined(ITL_RUST)
+static_assert(sizeof(struct iwm_rxq_dup_data) == sizeof(struct itl_rx_duplicates) && IWM_MAX_TID_COUNT == 8 &&
+              offsetof(struct iwm_rxq_dup_data, last_sub_frame) == offsetof(struct itl_rx_duplicates, subframe),
+              "iwm_rxq_dup_data layout (itl_core ABI)");
+static_assert(offsetof(struct iwm_rx_packet, hdr) == 4 && offsetof(struct iwm_rx_packet, data) == 8 &&
+              IWM_FH_RSCSR_FRAME_SIZE_MSK == 0x3fff && IWM_FH_RSCSR_FRAME_INVALID == 0x55550000 &&
+              IWM_FH_RSCSR_FRAME_ALIGN == ITL_RX_PACKET_ALIGN &&
+              sizeof(struct iwm_rx_mpdu_res_start) == 4 &&
+              offsetof(struct iwm_rx_mpdu_desc, mpdu_len) == 0 && offsetof(struct iwm_rx_mpdu_desc, status) == 12 &&
+              IWM_RX_MPDU_RES_STATUS_CRC_OK == 1 && IWM_RX_MPDU_RES_STATUS_OVERRUN_OK == 2 &&
+              IWM_RX_MPDU_RES_STATUS_SEC_ENC_MSK == 7 << 8 && IWM_RX_MPDU_RES_STATUS_SEC_CCM_ENC == 2 << 8 &&
+              IWM_RX_MPDU_MFLG2_PAD == 0x20 && IWM_RX_MPDU_MFLG2_AMSDU == 0x40 && IWM_RX_MPDU_AMSDU_SUBFRAME_IDX_MASK == 0x7f &&
+              sizeof(struct ieee80211_frame_cts) == 10 && sizeof(struct ieee80211_frame_ack) == 10 &&
+              sizeof(struct ieee80211_frame_min) == 16 && sizeof(struct ieee80211_qosframe_addr4) == 32,
+              "receive descriptors (itl_core ABI)");
+#endif
+
 void ItlIwm::
 iwm_rx_mpdu(struct iwm_softc *sc, mbuf_t m, void *pktdata,
             size_t maxlen, struct mbuf_list *ml)
@@ -361,6 +381,10 @@ iwm_rx_mpdu(struct iwm_softc *sc, mbuf_t m, void *pktdata,
     uint16_t phy_flags;
     uint32_t len;
     uint32_t rx_pkt_status;
+#if defined(ITL_RUST)
+    struct itl_bytes frame;
+    int verdict;
+#endif
     int rssi, chanidx, rate_n_flags;
     
     memset(&rxi, 0, sizeof(rxi));
@@ -368,6 +392,24 @@ iwm_rx_mpdu(struct iwm_softc *sc, mbuf_t m, void *pktdata,
     
     phy_info = &sc->sc_last_phy_info;
     rx_res = (struct iwm_rx_mpdu_res_start *)pktdata;
+#if defined(ITL_RUST)
+    /* The checks are in ForbiddenCoreRust (rx_desc.rs). */
+    verdict = itl_rx_mpdu_read_old({(const uint8_t *)pktdata, maxlen},
+                                   ic->ic_opmode == IEEE80211_M_MONITOR ? sizeof(struct ieee80211_frame_cts) :
+                                   sizeof(struct ieee80211_frame), &frame, &rx_pkt_status);
+    if (verdict == ITL_RX_MPDU_BAD || verdict == ITL_RX_MPDU_SHORT) {
+        if (verdict == ITL_RX_MPDU_SHORT)
+            ic->ic_stats.is_rx_tooshort++;
+        IC2IFP(ic)->netStat->inputErrors++;
+        mbuf_freem(m);
+        return;
+    }
+    if (verdict == ITL_RX_MPDU_DROP || phy_info->cfg_phy_cnt > 20) {
+        mbuf_freem(m);
+        return;
+    }
+    len = (uint32_t)frame.length;
+#else
     // The descriptor, the frame and the 4-byte status word after it must all be present (N04).
     if (maxlen < sizeof(*rx_res) + sizeof(uint32_t)) {
         IC2IFP(ic)->netStat->inputErrors++;
@@ -406,6 +448,7 @@ iwm_rx_mpdu(struct iwm_softc *sc, mbuf_t m, void *pktdata,
         mbuf_freem(m);
         return; /* drop */
     }
+#endif
     
     //    m->m_data = pktdata + sizeof(*rx_res);
     //    m->m_pkthdr.len = m->m_len = len;
@@ -458,6 +501,20 @@ int ItlIwm::
 iwm_detect_duplicate(struct iwm_softc *sc, mbuf_t m,
                      struct iwm_rx_mpdu_desc *desc, struct ieee80211_rxinfo *rxi)
 {
+#if defined(ITL_RUST)
+    struct iwm_node *in = (struct iwm_node *)sc->sc_ic.ic_bss;
+    struct iwm_rxq_dup_data *dup_data = &in->dup_data;
+    const struct itl_bytes frame = {mtod(m, const uint8_t *), mbuf_len(m)};
+    int slot, verdict;
+    
+    slot = itl_rx_duplicate_slot(frame);
+    if (slot < 0)
+        return 0;
+    verdict = itl_rx_duplicate((struct itl_rx_duplicates *)dup_data, slot, frame, desc->amsdu_info, desc->mac_flags2);
+    if (verdict == ITL_RX_SAME_SEQUENCE)
+        rxi->rxi_flags |= IEEE80211_RXI_SAME_SEQ;
+    return verdict == ITL_RX_DUPLICATE;
+#else
     struct ieee80211com *ic = &sc->sc_ic;
     struct iwm_node *in = (struct iwm_node *)ic->ic_bss;
     struct iwm_rxq_dup_data *dup_data = &in->dup_data;
@@ -504,8 +561,172 @@ iwm_detect_duplicate(struct iwm_softc *sc, mbuf_t m,
     dup_data->last_sub_frame[tid] = subframe_idx;
     
     return 0;
+#endif
 }
 
+#if defined(ITL_RUST)
+/* The window and every decision are in ForbiddenCoreRust (reorder.rs); the frames, the timers and the statistics stay here. */
+static_assert(sizeof(struct iwm_reorder_buffer) == sizeof(struct itl_reorder_buffer) &&
+              offsetof(struct iwm_reorder_buffer, num_stored) == offsetof(struct itl_reorder_buffer, num_stored) &&
+              offsetof(struct iwm_reorder_buffer, buf_size) == offsetof(struct itl_reorder_buffer, buf_size) &&
+              offsetof(struct iwm_reorder_buffer, last_amsdu) == offsetof(struct itl_reorder_buffer, last_amsdu) &&
+              offsetof(struct iwm_reorder_buffer, last_sub_index) == offsetof(struct itl_reorder_buffer, last_sub_index) &&
+              offsetof(struct iwm_reorder_buffer, reorder_timer) == offsetof(struct itl_reorder_buffer, timer) &&
+              offsetof(struct iwm_reorder_buffer, removed) == offsetof(struct itl_reorder_buffer, removed) &&
+              offsetof(struct iwm_reorder_buffer, valid) == offsetof(struct itl_reorder_buffer, valid) &&
+              offsetof(struct iwm_reorder_buffer, consec_oldsn_drops) == offsetof(struct itl_reorder_buffer, consec_oldsn_drops) &&
+              offsetof(struct iwm_reorder_buffer, consec_oldsn_ampdu_gp2) == offsetof(struct itl_reorder_buffer, consec_oldsn_ampdu_gp2) &&
+              offsetof(struct iwm_reorder_buffer, consec_oldsn_prev_drop) == offsetof(struct itl_reorder_buffer, consec_oldsn_prev_drop) &&
+              IEEE80211_BA_MAX_WINSZ == 64, "iwm_reorder_buffer layout (itl_core ABI)");
+static_assert(IWM_RX_MPDU_REORDER_NSSN_MASK == 0xfff && IWM_RX_MPDU_REORDER_SN_MASK == 0xfff000 &&
+              IWM_RX_MPDU_REORDER_BAID_MASK == 0x7f000000 && IWM_RX_MPDU_REORDER_BA_OLD_SN == 0x80000000 &&
+              IWM_RX_MPDU_MFLG2_AMSDU == 0x40 && IWM_RX_MPDU_AMSDU_SUBFRAME_IDX_MASK == 0x7f &&
+              IWM_RX_MPDU_AMSDU_LAST_SUBFRAME == 0x80 && IWM_AMPDU_CONSEC_DROPS_DELBA == 20, "reorder constants (itl_core ABI)");
+
+void ItlIwm::
+iwm_release_frames(struct iwm_softc *sc, struct ieee80211_node *ni,
+                   struct iwm_rxba_data *rxba, struct iwm_reorder_buffer *reorder_buf,
+                   uint16_t nssn, struct mbuf_list *ml)
+{
+    struct itl_reorder_buffer *buf = (struct itl_reorder_buffer *)reorder_buf;
+    struct itl_reorder_release release;
+    uint16_t released = 0;
+    int slot;
+    
+    itl_reorder_release_begin(buf, nssn, &release);
+    while ((slot = itl_reorder_release_next(buf, &release, released)) >= 0) {
+        struct iwm_reorder_buf_entry *entry = &rxba->entries[slot];
+        mbuf_t m;
+        
+        /*
+         * Empty the list. Will have more than one frame for A-MSDU.
+         * Empty list is valid as well since nssn indicates frames were
+         * received.
+         */
+        released = 0;
+        while ((m = ml_dequeue(&entry->frames)) != NULL) {
+            iwm_rx_frame(sc, m, entry->chanidx, entry->rx_pkt_status, entry->is_shortpre,
+                         entry->rate_n_flags, entry->device_timestamp, &entry->rxi, ml);
+            released++;
+            
+            /*
+             * Allow the same frame sequence number and CCMP PN for
+             * all A-MSDU subframes following the first subframe.
+             * Otherwise they would be discarded as replays.
+             */
+            entry->rxi.rxi_flags |= IEEE80211_RXI_SAME_SEQ;
+            entry->rxi.rxi_flags |= IEEE80211_RXI_HWDEC_SAME_PN;
+        }
+    }
+    
+    if (slot == ITL_REORDER_RELEASE_ARM_TIMER) {
+        timeout_add_usec(&reorder_buf->reorder_timer,
+                         RX_REORDER_BUF_TIMEOUT_MQ_USEC);
+    } else
+        timeout_del(&reorder_buf->reorder_timer);
+}
+
+/*
+ * Handle re-ordering of frames which were de-aggregated in hardware.
+ * Returns 1 if the MPDU was consumed (buffered or dropped).
+ * Returns 0 if the MPDU should be passed to upper layer.
+ */
+int ItlIwm::
+iwm_rx_reorder(struct iwm_softc *sc, mbuf_t m, int chanidx,
+               struct iwm_rx_mpdu_desc *desc, int is_shortpre, int rate_n_flags,
+               uint32_t device_timestamp, struct ieee80211_rxinfo *rxi,
+               struct mbuf_list *ml)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    struct ieee80211_node *ni;
+    struct iwm_rxba_data *rxba;
+    struct iwm_reorder_buf_entry *entry;
+    struct itl_reorder_buffer *buffer;
+    struct itl_reorder_mpdu mpdu;
+    struct itl_reorder_step step;
+    uint32_t window;
+    
+    /* We are only interested in Block Ack requests and unicast QoS data. */
+    if (!itl_reorder_read_mpdu({mtod(m, const uint8_t *), mbuf_len(m)}, le32toh(desc->reorder_data),
+                               desc->mac_flags2, desc->amsdu_info, device_timestamp, &mpdu))
+        return 0;
+    
+    if (mpdu.baid == IWM_RX_REORDER_DATA_INVALID_BAID ||
+        mpdu.baid >= nitems(sc->sc_rxba_data))
+        return 0;
+    
+    rxba = &sc->sc_rxba_data[mpdu.baid];
+    if (rxba->reorder_buf.buf_size == 0 || mpdu.tid != rxba->tid || rxba->sta_id != IWM_STATION_ID)
+        return 0;
+    
+    if (rxba->timeout != 0)
+        getmicrouptime(&rxba->last_rx);
+    
+    /* Bypass A-MPDU re-ordering in net80211. */
+    rxi->rxi_flags |= IEEE80211_RXI_AMPDU_DONE;
+    
+    buffer = (struct itl_reorder_buffer *)&rxba->reorder_buf;
+    window = itl_reorder_window(buffer, &mpdu, &step);
+    if (window == ITL_REORDER_WINDOW_PASS)
+        return 0;
+    
+    ni = ieee80211_find_rxnode(ic, mtod(m, struct ieee80211_frame *));
+    if (step.release) {
+        if (window == ITL_REORDER_WINDOW_DATA)
+            ic->ic_stats.is_ht_rx_frame_above_ba_winend++;
+        iwm_release_frames(sc, ni, rxba, &rxba->reorder_buf, step.release_to, ml);
+    }
+    if (window == ITL_REORDER_WINDOW_BAR)
+        goto drop;
+    
+    entry = &rxba->entries[step.slot];
+    switch (itl_reorder_place(buffer, &mpdu, !ml_empty(&entry->frames))) {
+        case ITL_REORDER_PLACE_PASS:
+            ieee80211_release_node(ic, ni);
+            return 0;
+        case ITL_REORDER_PLACE_DROP_DELBA:
+            XYLog("reached %d old SN frames, stopping BA session on TID %d\n",
+                  IWM_AMPDU_CONSEC_DROPS_DELBA, mpdu.tid);
+            ieee80211_delba_request(ic, ni, IEEE80211_REASON_UNSPECIFIED,
+                                    0, mpdu.tid);
+            /* BA session will be torn down. */
+            ic->ic_stats.is_ht_rx_ba_window_jump++;
+            goto drop;
+        case ITL_REORDER_PLACE_DROP_OLD:
+            ic->ic_stats.is_ht_rx_frame_below_ba_winstart++;
+            goto drop;
+        case ITL_REORDER_PLACE_DROP_DUPLICATE:
+            ic->ic_stats.is_ht_rx_ba_no_buf++;
+            goto drop;
+        case ITL_REORDER_PLACE_STORE:
+            /* This data is the same for all A-MSDU subframes. */
+            entry->chanidx = chanidx;
+            entry->is_shortpre = is_shortpre;
+            entry->rate_n_flags = rate_n_flags;
+            entry->device_timestamp = device_timestamp;
+            memcpy(&entry->rxi, rxi, sizeof(entry->rxi));
+            break;
+        case ITL_REORDER_PLACE_APPEND:
+            break;
+    }
+    
+    /* put in reorder buffer */
+    ml_enqueue(&entry->frames, m);
+    getmicrouptime(&entry->reorder_time);
+    
+    /* The NSSN of an A-MSDU subframe that isn't the last one can't be trusted: see the C below. */
+    if (mpdu.complete)
+        iwm_release_frames(sc, ni, rxba, &rxba->reorder_buf, mpdu.nssn, ml);
+    
+    ieee80211_release_node(ic, ni);
+    return 1;
+    
+drop:
+    mbuf_freem(m);
+    ieee80211_release_node(ic, ni);
+    return 1;
+}
+#else
 /*
  * Returns true if sn2 - buffer_size < sn1 < sn2.
  * To be used only in order to compare reorder buffer head with NSSN.
@@ -825,6 +1046,7 @@ drop:
     ieee80211_release_node(ic, ni);
     return 1;
 }
+#endif
 
 void ItlIwm::
 iwm_rx_mpdu_mq(struct iwm_softc *sc, mbuf_t m, void *pktdata,
@@ -834,7 +1056,13 @@ iwm_rx_mpdu_mq(struct iwm_softc *sc, mbuf_t m, void *pktdata,
     struct ieee80211_rxinfo rxi;
     struct ieee80211_rx_status rx_status;
     struct iwm_rx_mpdu_desc *desc;
+#if defined(ITL_RUST)
+    uint32_t len, rate_n_flags, device_timestamp;
+    struct itl_bytes frame;
+    int verdict, cut;
+#else
     uint32_t len, hdrlen, rate_n_flags, device_timestamp;
+#endif
     int rssi;
     uint8_t chanidx;
     uint16_t phy_info;
@@ -843,6 +1071,21 @@ iwm_rx_mpdu_mq(struct iwm_softc *sc, mbuf_t m, void *pktdata,
     memset(&rx_status, 0, sizeof(struct ieee80211_rx_status));
     
     desc = (struct iwm_rx_mpdu_desc *)pktdata;
+#if defined(ITL_RUST)
+    /* The checks of the descriptor and the changes to the header are in ForbiddenCoreRust (rx_desc.rs). */
+    verdict = itl_rx_mpdu_read({(const uint8_t *)pktdata, maxlen}, sizeof(*desc),
+                               ic->ic_opmode == IEEE80211_M_MONITOR ? sizeof(struct ieee80211_frame_cts) :
+                               sizeof(struct ieee80211_frame), &frame);
+    if (verdict == ITL_RX_MPDU_BAD) {
+        IC2IFP(ic)->netStat->inputErrors++;
+        mbuf_freem(m);
+        return;
+    }
+    if (verdict == ITL_RX_MPDU_DROP) {
+        mbuf_freem(m);
+        return;
+    }
+#else
     // The whole descriptor must be present before any field of it is read (N04).
     if (maxlen < sizeof(*desc)) {
         IC2IFP(ic)->netStat->inputErrors++;
@@ -855,7 +1098,17 @@ iwm_rx_mpdu_mq(struct iwm_softc *sc, mbuf_t m, void *pktdata,
         mbuf_freem(m);
         return; /* drop */
     }
+#endif
     
+#if defined(ITL_RUST)
+    if (verdict == ITL_RX_MPDU_SHORT) {
+        ic->ic_stats.is_rx_tooshort++;
+        IC2IFP(ic)->netStat->inputErrors++;
+        mbuf_freem(m);
+        return;
+    }
+    len = (uint32_t)frame.length;
+#else
     len = le16toh(desc->mpdu_len);
     if (ic->ic_opmode == IEEE80211_M_MONITOR) {
         /* Allow control frames in monitor mode. */
@@ -876,6 +1129,7 @@ iwm_rx_mpdu_mq(struct iwm_softc *sc, mbuf_t m, void *pktdata,
         mbuf_freem(m);
         return;
     }
+#endif
     
     //    m->m_data = pktdata + sizeof(*desc);
     //    m->m_pkthdr.len = m->m_len = len;
@@ -883,6 +1137,18 @@ iwm_rx_mpdu_mq(struct iwm_softc *sc, mbuf_t m, void *pktdata,
     mbuf_pkthdr_setlen(m, len);
     mbuf_setlen(m, len);
     
+#if defined(ITL_RUST)
+    /* The padding behind the header, and what de-aggregation leaves in it */
+    cut = itl_rx_mpdu_fix_header({(uint8_t *)mbuf_data(m), len}, desc->mac_flags2, le16toh(desc->status), true);
+    if (cut < 0) {
+        ic->ic_stats.is_rx_tooshort++;
+        IC2IFP(ic)->netStat->inputErrors++;
+        mbuf_freem(m);
+        return;
+    }
+    if (cut > 0)
+        mbuf_adj(m, cut);
+#else
     /* Account for padding following the frame header. */
     if (desc->mac_flags2 & IWM_RX_MPDU_MFLG2_PAD) {
         struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
@@ -919,6 +1185,7 @@ iwm_rx_mpdu_mq(struct iwm_softc *sc, mbuf_t m, void *pktdata,
         memmove((uint8_t*)mbuf_data(m) + 2, mbuf_data(m), hdrlen);
         mbuf_adj(m, 2);
     }
+#endif
     
     /*
      * Hardware de-aggregates A-MSDUs and copies the same MAC header
@@ -929,11 +1196,14 @@ iwm_rx_mpdu_mq(struct iwm_softc *sc, mbuf_t m, void *pktdata,
      * first subframe. Otherwise they would be discarded as replays.
      */
     if (desc->mac_flags2 & IWM_RX_MPDU_MFLG2_AMSDU) {
+#if !defined(ITL_RUST)
         struct ieee80211_frame *wh = mtod(m, struct ieee80211_frame *);
+#endif
         uint8_t subframe_idx = (desc->amsdu_info &
                                 IWM_RX_MPDU_AMSDU_SUBFRAME_IDX_MASK);
         if (subframe_idx > 0)
             rxi.rxi_flags |= IEEE80211_RXI_HWDEC_SAME_PN;
+#if !defined(ITL_RUST)
         if (ieee80211_has_qos(wh) && ieee80211_has_addr4(wh) &&
             mbuf_len(m) >= sizeof(struct ieee80211_qosframe_addr4)) {
             struct ieee80211_qosframe_addr4 *qwh4 = mtod(m,
@@ -952,6 +1222,7 @@ iwm_rx_mpdu_mq(struct iwm_softc *sc, mbuf_t m, void *pktdata,
             /* HW reverses addr3. */
             iwm_flip_address(qwh->i_addr3);
         }
+#endif
     }
     
     /*
@@ -1021,7 +1292,11 @@ void ItlIwm::
 iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
 {
     struct _ifnet *ifp = IC2IFP(&sc->sc_ic);
+#if defined(ITL_RUST)
+    struct iwm_rx_packet *pkt;
+#else
     struct iwm_rx_packet *pkt, *nextpkt;
+#endif
     uint32_t offset = 0, nextoff = 0, nmpdu = 0, len;
     mbuf_t m0, m = NULL;
     const size_t minsz = sizeof(pkt->len_n_flags) + sizeof(pkt->hdr);
@@ -1041,12 +1316,21 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
         
         code = IWM_WIDE_ID(pkt->hdr.flags, pkt->hdr.code);
         
+#if defined(ITL_RUST)
+        /* The walk from packet to packet is in ForbiddenCoreRust (rx_desc.rs). */
+        len = itl_rx_packet_length({(const uint8_t *)mbuf_data(m0), IWM_RBUF_SIZE}, offset);
+        if (len == 0)
+            break;
+#else
         if (!iwm_rx_pkt_valid(pkt))
             break;
+#endif
         
+#if !defined(ITL_RUST)
         len = sizeof(pkt->len_n_flags) + iwm_rx_packet_len(pkt);
         if (len < minsz || len > (IWM_RBUF_SIZE - offset))
             break;
+#endif
         
         if (code == IWM_REPLY_RX_MPDU_CMD && ++nmpdu == 1) {
             /* Take mbuf m0 off the RX ring. */
@@ -1070,10 +1354,14 @@ iwm_rx_pkt(struct iwm_softc *sc, struct iwm_rx_data *data, struct mbuf_list *ml)
                 size_t maxlen = iwm_rx_packet_payload_len(pkt);
                 nextoff = offset +
                 roundup(len, IWM_FH_RSCSR_FRAME_ALIGN);
+#if defined(ITL_RUST)
+                if (itl_rx_packet_length({(const uint8_t *)mbuf_data(m0), IWM_RBUF_SIZE}, nextoff) == 0) {
+#else
                 nextpkt = (struct iwm_rx_packet *)
                 ((uint8_t*)mbuf_data(m0) + nextoff);
                 if (nextoff + minsz >= IWM_RBUF_SIZE ||
                     !iwm_rx_pkt_valid(nextpkt)) {
+#endif
                     /* No need to copy last frame in buffer. */
                     if (offset > 0)
                         mbuf_adj(m0, offset);

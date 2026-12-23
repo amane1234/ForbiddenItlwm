@@ -68,6 +68,9 @@
 
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_priv.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h>
+#endif
 
 const char * const ieee80211_mgt_subtype_name[] = {
 	"assoc_req",	"assoc_resp",	"reassoc_req",	"reassoc_resp",
@@ -1359,6 +1362,16 @@ ieee80211_auth_sae(struct ieee80211com *ic, const struct ieee80211_frame *wh,
 	if (seq == IEEE80211_AUTH_OPEN_REQUEST &&
 	    status == IEEE80211_STATUS_ANTI_CLOGGING_TOKEN_REQ &&
 	    ni->ni_sae.sae_state == SAE_STATE_COMMITTED) {
+#if defined(ITL_RUST)
+		struct itl_bytes token;
+
+		if (!itl_sae_read_token({sae_data, sae_len}, ni->ni_sae.sae_h2e, sizeof(ni->ni_sae.sae_token), &token))
+			goto token_failure;
+		explicit_bzero(ni->ni_sae.sae_token,
+		    sizeof(ni->ni_sae.sae_token));
+		memcpy(ni->ni_sae.sae_token, token.data, token.length);
+		ni->ni_sae.sae_token_len = token.length;
+#else
 		const uint8_t *token;
 		size_t token_len;
 
@@ -1385,6 +1398,7 @@ ieee80211_auth_sae(struct ieee80211com *ic, const struct ieee80211_frame *wh,
 		    sizeof(ni->ni_sae.sae_token));
 		memcpy(ni->ni_sae.sae_token, token, token_len);
 		ni->ni_sae.sae_token_len = token_len;
+#endif
 		ic->ic_mgt_timer = 0;
 		if (ieee80211_send_mgmt(ic, ni, IEEE80211_FC0_SUBTYPE_AUTH,
 		    IEEE80211_AUTH_OPEN_REQUEST, 0) != 0) {

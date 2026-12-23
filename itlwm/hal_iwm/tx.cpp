@@ -120,6 +120,9 @@
  */
 
 #include "ItlIwm.hpp"
+#if defined(ITL_RUST)
+#include <ItlCore.h> // the search for the paging sections is in ForbiddenCoreRust (iwm_fw.rs)
+#endif
 
 void ItlIwm::
 iwm_free_tx_ring(iwm_softc *sc, struct iwm_tx_ring *ring)
@@ -597,6 +600,16 @@ iwm_fill_paging_mem(struct iwm_softc *sc, const struct iwm_fw_sects *image)
      * CPU2 paging CSS
      * CPU2 paging image (including instruction and data)
      */
+#if defined(ITL_RUST)
+    /* Rust also refuses an image whose paging sections are empty or hold fewer pages than are copied below. */
+    sec_idx = itl_iwm_fw_paging_section((const struct itl_iwm_fw_image *)image);
+    if (sec_idx < 0) {
+        XYLog("%s: Paging: Missing CSS and/or paging sections\n",
+              DEVNAME(sc));
+        iwm_free_fw_paging(sc);
+        return EINVAL;
+    }
+#else
     for (sec_idx = 0; sec_idx < IWM_UCODE_SECT_MAX; sec_idx++) {
         if (image->fw_sect[sec_idx].fws_devoff ==
             IWM_PAGING_SEPARATOR_SECTION) {
@@ -615,6 +628,7 @@ iwm_fill_paging_mem(struct iwm_softc *sc, const struct iwm_fw_sects *image)
         iwm_free_fw_paging(sc);
         return EINVAL;
     }
+#endif
     
     /* copy the CSS block to the dram */
     XYLog("%s: Paging: load paging CSS to FW, sec = %d\n",

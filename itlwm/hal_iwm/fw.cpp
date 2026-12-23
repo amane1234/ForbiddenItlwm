@@ -122,6 +122,31 @@
 #include "ItlIwm.hpp"
 #include "rs.h"
 #include <FwData.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h> // the parsing of the image is in ForbiddenCoreRust (iwm_fw.rs); the C stays under #else
+
+static_assert(sizeof(struct iwm_fw_onesect) == sizeof(struct itl_iwm_fw_section) &&
+              offsetof(struct iwm_fw_onesect, fws_data) == offsetof(struct itl_iwm_fw_section, data) &&
+              offsetof(struct iwm_fw_onesect, fws_len) == offsetof(struct itl_iwm_fw_section, length) &&
+              offsetof(struct iwm_fw_onesect, fws_devoff) == offsetof(struct itl_iwm_fw_section, offset),
+              "iwm_fw_onesect layout (itl_core ABI)");
+static_assert(sizeof(struct iwm_fw_sects) == sizeof(struct itl_iwm_fw_image) &&
+              offsetof(struct iwm_fw_sects, fw_totlen) == offsetof(struct itl_iwm_fw_image, total) &&
+              offsetof(struct iwm_fw_sects, fw_count) == offsetof(struct itl_iwm_fw_image, count) &&
+              offsetof(struct iwm_fw_sects, paging_mem_size) == offsetof(struct itl_iwm_fw_image, paging_size) &&
+              IWM_UCODE_SECT_MAX == 16, "iwm_fw_sects layout (itl_core ABI)");
+static_assert(ITL_IWM_FW_IMAGES == IWM_UCODE_TYPE_MAX && IWM_UCODE_TYPE_REGULAR == 0 && IWM_UCODE_TYPE_INIT == 1 &&
+              IWM_UCODE_TYPE_WOW == 2 && IWM_UCODE_TYPE_REGULAR_USNIFFER == 3, "firmware image types (itl_core ABI)");
+static_assert(sizeof(((struct iwm_softc *)0)->sc_ucode_api) == sizeof(((struct itl_iwm_fw *)0)->api) &&
+              sizeof(((struct iwm_softc *)0)->sc_enabled_capa) == sizeof(((struct itl_iwm_fw *)0)->capa) &&
+              sizeof(((struct iwm_softc *)0)->cmd_versions) == sizeof(((struct itl_iwm_fw *)0)->cmd_versions) &&
+              sizeof(((struct iwm_softc *)0)->sc_default_calib) == sizeof(((struct itl_iwm_fw *)0)->calib) &&
+              offsetof(struct iwm_tlv_calib_ctrl, event_trigger) == offsetof(struct itl_iwm_fw_calib, event_trigger),
+              "firmware TLV fields (itl_core ABI)");
+static_assert(ITL_FW_HEADER_SIZE == sizeof(struct iwm_tlv_ucode_header) && offsetof(struct iwm_tlv_ucode_header, ver) == 72 &&
+              IWM_SCAN_OFFLOAD_PROBE_REQ_SIZE == 512 && IWM_MAX_PAGING_IMAGE_SIZE == 32 * 8 * 4096 &&
+              IWM_FW_PAGING_SIZE == 4096, "firmware constants (itl_core ABI)");
+#endif
 
 uint8_t ItlIwm::
 iwm_lookup_cmd_ver(struct iwm_softc *sc, uint8_t grp, uint8_t cmd)
@@ -237,14 +262,18 @@ int ItlIwm::
 iwm_read_firmware(struct iwm_softc *sc, enum iwm_ucode_type ucode_type)
 {
     struct iwm_fw_info *fw = &sc->sc_fw;
+#if defined(ITL_RUST)
+    struct itl_iwm_fw parsed;
+#else
     struct iwm_tlv_ucode_header *uhdr;
     struct iwm_ucode_tlv tlv;
     uint32_t usniffer_img;
     uint32_t paging_mem_size;
     uint32_t tlv_type;
     uint8_t *data;
-    int err = 0;
     size_t len;
+#endif
+    int err = 0;
     OSData *fwData = NULL;
     
     if (fw->fw_status == IWM_FW_STATUS_DONE &&
@@ -305,6 +334,57 @@ iwm_read_firmware(struct iwm_softc *sc, enum iwm_ucode_type ucode_type)
     memcpy(sc->sc_fw_mcc, "ZZ", sizeof(sc->sc_fw_mcc));
     sc->sc_fw_mcc_int = 0x3030;
     
+#if defined(ITL_RUST)
+    static_assert(IWM_MAX_SCAN_CHANNELS == 52 && sizeof(struct iwm_tlv_calib_data) == 12, "firmware constants (itl_core ABI)");
+    /* What no TLV sets keeps its value. */
+    parsed.capaflags = sc->sc_capaflags;
+    parsed.max_probe_len = sc->sc_capa_max_probe_len;
+    parsed.n_scan_channels = sc->sc_capa_n_scan_channels;
+    parsed.phy_config = sc->sc_fw_phy_config;
+    parsed.n_cmd_versions = sc->n_cmd_versions;
+    memcpy(parsed.api, sc->sc_ucode_api, sizeof(parsed.api));
+    memcpy(parsed.capa, sc->sc_enabled_capa, sizeof(parsed.capa));
+    memcpy(parsed.cmd_versions, sc->cmd_versions, sizeof(parsed.cmd_versions));
+    memcpy(parsed.calib, sc->sc_default_calib, sizeof(parsed.calib));
+    
+    err = itl_iwm_fw_parse({(const uint8_t *)fw->fw_rawdata, fw->fw_rawsize}, &parsed,
+                           (struct itl_iwm_fw_image *)fw->fw_sects);
+    if (parsed.stop == ITL_IWM_FW_STOP_HEADER) {
+        XYLog("%s: invalid firmware %s\n",
+              DEVNAME(sc), sc->sc_fwname);
+        goto out;
+    }
+    
+    iwm_fw_version_str(sc->sc_fwver, sizeof(sc->sc_fwver),
+                       parsed.version[0], parsed.version[1], parsed.version[2]);
+    sc->sc_capaflags = parsed.capaflags;
+    sc->sc_capa_max_probe_len = parsed.max_probe_len;
+    sc->sc_capa_n_scan_channels = parsed.n_scan_channels;
+    sc->sc_fw_phy_config = parsed.phy_config;
+    sc->n_cmd_versions = parsed.n_cmd_versions;
+    memcpy(sc->sc_ucode_api, parsed.api, sizeof(parsed.api));
+    memcpy(sc->sc_enabled_capa, parsed.capa, sizeof(parsed.capa));
+    memcpy(sc->cmd_versions, parsed.cmd_versions, sizeof(parsed.cmd_versions));
+    memcpy(sc->sc_default_calib, parsed.calib, sizeof(parsed.calib));
+    
+    if (parsed.fseq_version != NULL)
+        XYLog("TLV_FW_FSEQ_VERSION: %.32s\n", (const char *)parsed.fseq_version);
+    if (parsed.stop == ITL_IWM_FW_STOP_PAGING_SIZE)
+        XYLog("%s: Driver only supports up to %u"
+              " bytes for paging image (%u requested)\n",
+              DEVNAME(sc), IWM_MAX_PAGING_IMAGE_SIZE,
+              parsed.paging_size);
+    else if (parsed.stop == ITL_IWM_FW_STOP_PAGING_ALIGN)
+        XYLog("%s: Paging: image isn't multiple of %u\n",
+              DEVNAME(sc), IWM_FW_PAGING_SIZE);
+    else if (err) {
+        if (parsed.stop == ITL_IWM_FW_STOP_TOO_SHORT)
+            XYLog("%s: firmware too short: %zu bytes\n",
+                  DEVNAME(sc), parsed.left);
+        XYLog("%s: firmware parse error %d, "
+              "section type %d\n", DEVNAME(sc), err, parsed.tlv_type);
+    }
+#else
     uhdr = (struct iwm_tlv_ucode_header *)fw->fw_rawdata;
     if (*(uint32_t *)fw->fw_rawdata != 0
         || le32toh(uhdr->magic) != IWM_TLV_UCODE_MAGIC) {
@@ -626,6 +706,7 @@ parse_out:
         XYLog("%s: firmware parse error %d, "
               "section type %d\n", DEVNAME(sc), err, tlv_type);
     }
+#endif
     
 out:
     if (err) {

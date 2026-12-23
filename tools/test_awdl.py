@@ -76,6 +76,8 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-rust-") as directory:
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
                     str(root / "tests" / "fw_walk_diff.cpp"), str(rust / "target/obj/itl_core.o"), "-o", str(output)], check=True)
     subprocess.run([str(output)], check=True)
+    # The driver functions that call the Rust (NVM, firmware and PNVM files, receive path, net80211) against the C they replaced.
+    subprocess.run(["python3", str(root / "tests" / "rust_port_diff.py")], check=True)
     # The Rust readers for the TLVs of AWDL action frames against the C++ they replaced.
     output = Path(directory) / "awdl_tlv_diff"
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
