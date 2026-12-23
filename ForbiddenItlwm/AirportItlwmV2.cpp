@@ -74,6 +74,8 @@ extern void itlAWDLTouchLlwTraffic();
 // of them end.
 extern void itlAWDLTrafficRegistration(const ItlAWDL::TrafficRegistration &);
 extern void itlAWDLTrafficRegistrationClear();
+extern bool itlAWDLSetLowLatency(const uint8_t *params, size_t length);
+extern void itlAWDLLowLatencyClear();
 static bool itlAWDLUmiOn()
 {
     static int cached = -1;
@@ -1664,8 +1666,10 @@ IOReturn ItlAWDLInterface::setAWDL_SYNC_ENABLED(apple80211_awdl_sync_enabled *da
     if (result == kIOReturnSuccess && nativeState.accept) {
         setProperty("ItlwmAWDLSyncEnabledRequested", data->enabled, 32);
         itlAWDLSyncOn = data->enabled ? 1 : 0;
-        if (!data->enabled)
+        if (!data->enabled) {
             itlAWDLTrafficRegistrationClear();
+            itlAWDLLowLatencyClear();
+        }
         // The peer manager exists by now. Reject reasons are behind these flags.
         if (data->enabled && debugFlagsWanted && !debugFlagsSet) {
             debugFlagsSet = true;
@@ -3261,6 +3265,7 @@ IOReturn ItlAWDLInterface::setLLW_PARAMS(apple80211_llw_params *data)
     memcpy(llwParamsStorage, data, sizeof(llwParamsStorage));
     llwParamsStored = true;
     ++llwParamsSets;
+    (void)itlAWDLSetLowLatency(llwParamsStorage, sizeof(llwParamsStorage));
     setProperty("ItlwmLLWParamsSets", llwParamsSets, 32);
     itlAWDLTouchLlwTraffic();
     return kIOReturnSuccess;
