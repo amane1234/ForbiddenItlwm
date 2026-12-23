@@ -1,4 +1,4 @@
-// Sharing the 2.4 GHz antenna with Bluetooth on the AX cards (-itlwmbtcoex, see docs/BOOT-FLAGS.md): the decisions.
+// Sharing the 2.4 GHz antenna with Bluetooth on the AX cards (-itlwmnobtcoex turns it off, see docs/BOOT-FLAGS.md): the decisions.
 //
 // The rules and the channel table are iwlwifi's (drivers/net/wireless/intel/iwlwifi/mvm/coex.c, Copyright (C) 2013-2014,
 // 2018-2020, 2022-2025 Intel Corporation, GPL-2.0 or BSD-3-Clause). The firmware reports how busy Bluetooth is; the driver
@@ -148,6 +148,34 @@ struct SmpsLink {
         const bool changed = applied != pending;
         applied = pending;
         return changed;
+    }
+};
+
+// Stops all this until the next boot when the firmware keeps failing right after one of its commands: the firmware
+// restarts, reports Bluetooth again, and would get the same command again.
+struct FaultGuard {
+    static constexpr uint64_t kWindowMs = 5000;
+    static constexpr uint8_t kLimit = 3;
+
+    uint64_t sentMs = 0;
+    uint32_t faultsSeen = 0;
+    uint8_t hits = 0;
+    bool waiting = false;       // a command went out since the last firmware start
+
+    bool tripped() const { return hits >= kLimit; }
+    void sent(uint64_t nowMs)
+    {
+        waiting = true;
+        sentMs = nowMs;
+    }
+    // The firmware stops. `faults`: the driver's count of restarts because of a fault so far.
+    void stopped(uint32_t faults, uint64_t nowMs)
+    {
+        const bool fault = faults != faultsSeen;
+        faultsSeen = faults;
+        if (fault && waiting && !tripped() && (nowMs <= sentMs || nowMs - sentMs <= kWindowMs))
+            ++hits;
+        waiting = false;
     }
 };
 

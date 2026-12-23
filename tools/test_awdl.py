@@ -34,7 +34,7 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-power-") as directory:
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",
                     str(root / "tests" / "power_request.cpp"), "-o", str(output)], check=True)
     subprocess.run([str(output)], check=True)
-# Sharing the 2.4 GHz antenna with Bluetooth (-itlwmbtcoex).
+# Sharing the 2.4 GHz antenna with Bluetooth (off with -itlwmnobtcoex).
 with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-btcoex-") as directory:
     output = Path(directory) / "bt_coex"
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-I" + str(root / "include"), "-fsanitize=address,undefined",

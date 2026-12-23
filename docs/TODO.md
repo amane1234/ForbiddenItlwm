@@ -18,6 +18,7 @@ Each of these is on by default now, was never run on a card, and can be turned o
 | TWT requester (with Wi-Fi 6) | `-itlwmnotwt` | Association still works on every router tried (it sends a new Extended Capabilities element), power use | "TWT requester enabled with this access point" |
 | HE MAC context data policy | `-itlwmnotwt` does not cover it | Zero instead of 2^32/DTIM interval: compare Wi-Fi 6 drops with 0.7.0-beta.4 on a router with a DTIM interval over 100 ms | |
 | Following a router's channel switch | `-itlwmnocsa` | Change the router's channel by hand, or let a DFS channel move: how long the Mac is off line | "access point announces channel…", "firmware reports the channel switch", "switched to channel…" |
+| Sharing the 2.4 GHz antenna with Bluetooth (AX cards) | `-itlwmnobtcoex` | Bluetooth music during a large download on 2.4 GHz: dropouts and speed with and without it, and that the speed comes back when the music stops | `ITLBtCoexState` in the I/O Registry |
 
 Also unchecked: DTIM skipping, on by default since this change (`-itlwmnodtimskip` turns it off), and the 30 s link-quality interval (`itlwm_lqmint=0` goes back to the old rule).
 

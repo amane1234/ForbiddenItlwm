@@ -148,9 +148,11 @@ static bool itlBfFlag = true, itlDtimSkipFlag = true;
 //                 Announcement), the PHY context follows it instead of waiting for the missed beacons and a rescan.
 static bool itlCsaFlag = true;
 static CTimeout *csaTimer, *csaPmTimer;
-//   -itlwmbtcoex  with it the driver reacts to how busy the firmware says Bluetooth is while connected on 2.4 GHz, as
-//                 Linux does (ItlBtCoex.hpp). Without it, as before, it only sets the coexistence mode at start.
-static bool itlBtCoexFlag = false;
+//   -itlwmnobtcoex  without it the driver reacts to how busy the firmware says Bluetooth is while connected on 2.4 GHz,
+//                 as Linux does (ItlBtCoex.hpp). With it, as in earlier releases, it only sets the coexistence mode at
+//                 start. -itlwmbtcoex, which turned this on before it was the default, does nothing now.
+static bool itlBtCoexFlag = true;
+static ItlBtCoex::FaultGuard btCoexGuard;
 static CTimeout *btCoexTimer;
 static ItlBtCoex::Notif btCoexNotif;        // the firmware's last report
 static ItlBtCoex::SmpsLink btCoexSmps;
@@ -17382,6 +17384,7 @@ static void btCoexReset(bool firmware)
     btCoexChainsDue = false;
     btCoexRssi = 0;
     if (firmware) {
+        btCoexGuard.stopped(itlFwFaultRestarts, awdlUptimeUS() / 1000);
         btCoexNotif = ItlBtCoex::Notif{};
         memset(&btCoexCi, 0, sizeof(btCoexCi));
     }
@@ -17391,6 +17394,7 @@ static int btCoexSetReducedTxp(ItlIwx *that, struct iwx_softc *sc, bool on)
 {
     struct iwx_bt_coex_reduced_txp_update_cmd cmd = {};
     cmd.reduced_txp = htole32(IWX_STATION_ID | (on ? IWX_BT_REDUCED_TX_POWER_BIT : 0));
+    btCoexGuard.sent(awdlUptimeUS() / 1000);
     const int err = that->iwx_send_cmd_pdu(sc, IWX_BT_COEX_UPDATE_REDUCED_TXP, IWX_CMD_ASYNC, sizeof(cmd), &cmd);
     if (err)
         ++btCoexErrors;
@@ -17442,17 +17446,19 @@ btCoexTimeout(void *arg)
     if (awdlStopping || (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL)))
         return;
     const int generation = sc->sc_generation;
-    if (itlBtCoexFlag && ItlAWDL::btCoexModeFor(awdlBtCoexRequest, IWX_BT_COEX_NW) == IWX_BT_COEX_NW)
+    const bool forced = ItlAWDL::btCoexModeFor(awdlBtCoexRequest, IWX_BT_COEX_NW) != IWX_BT_COEX_NW;
+    const bool on = itlBtCoexFlag && !forced && !btCoexGuard.tripped();
+    if (on)
         that->btCoexUpdate(sc);
     char state[192];
     snprintf(state, sizeof(state), "%s activity=%u lut=%u/%u notifs=%u smps=%u sent=%u acked=%u failed=%u txp=%u errors=%u",
-             itlBtCoexFlag ? "on" : "off", btCoexNotif.activity, btCoexNotif.primaryLut, btCoexNotif.secondaryLut,
+             on ? "on" : btCoexGuard.tripped() ? "stopped" : "off", btCoexNotif.activity, btCoexNotif.primaryLut, btCoexNotif.secondaryLut,
              btCoexNotifs, unsigned(btCoexSmps.applied), btCoexSmpsSent, btCoexSmpsAcked, btCoexSmpsFailed,
              btCoexReducedTxp ? 1 : 0, btCoexErrors);
     IORegistryEntry::getRegistryRoot()->setProperty("ITLBtCoexState", state);
     // While Bluetooth is on: the signal, the channel or its width may change without another report, and an
     // unanswered frame is sent again.
-    if (itlBtCoexFlag && generation == sc->sc_generation && !awdlStopping && !(sc->sc_flags & IWX_FLAG_SHUTDOWN) &&
+    if (on && generation == sc->sc_generation && !awdlStopping && !(sc->sc_flags & IWX_FLAG_SHUTDOWN) &&
         sc->sc_ic.ic_state == IEEE80211_S_RUN &&
         (btCoexNotif.activity != ItlBtCoex::kOff || btCoexSmps.applied != ItlBtCoex::Smps::Off))
         timeout_add_msec(&btCoexTimer, 2000);
@@ -17474,6 +17480,7 @@ btCoexUpdate(struct iwx_softc *sc)
         return;
     if (btCoexChainsDue) {
         btCoexChainsDue = false;
+        btCoexGuard.sent(awdlUptimeUS() / 1000);
         if (iwx_phy_ctxt_update(sc, in->in_phyctxt, in->in_phyctxt->channel, 2, 2, 0))
             ++btCoexErrors;
         if (!associated())
@@ -17500,6 +17507,7 @@ btCoexUpdate(struct iwx_softc *sc)
             ci.primary_ch_phy_id = htole32(phyId);
         }
         if (memcmp(&ci, &btCoexCi, sizeof(ci))) {
+            btCoexGuard.sent(awdlUptimeUS() / 1000);
             const int err = iwx_send_cmd_pdu(sc, IWX_BT_COEX_CI, 0, sizeof(ci), &ci);
             if (generation != sc->sc_generation)
                 return;
@@ -29279,7 +29287,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         timeout_set(&csaTimer, csaTimeout, sc);
         timeout_set(&csaPmTimer, csaPmTimeout, sc);
         timeout_set(&btCoexTimer, btCoexTimeout, sc);
-        itlBtCoexFlag = PE_parse_boot_argn("-itlwmbtcoex", &dummy, sizeof(dummy));
+        itlBtCoexFlag = !PE_parse_boot_argn("-itlwmnobtcoex", &dummy, sizeof(dummy));
         timeout_set(&rfkillPollTimer, rfkillPollTimeout, sc);
         rfkillReportPower = PE_parse_boot_argn("-itlwmrfkillpower", &dummy, sizeof(dummy));
         itlPsmFlag = !PE_parse_boot_argn("-itlwmnopsm", &dummy, sizeof(dummy));

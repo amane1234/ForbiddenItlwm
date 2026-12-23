@@ -1,4 +1,4 @@
-// ItlBtCoex.hpp: what the driver does about a busy Bluetooth (-itlwmbtcoex), against iwlwifi's rules.
+// ItlBtCoex.hpp: what the driver does about a busy Bluetooth, against iwlwifi's rules.
 #include <ItlBtCoex.hpp>
 #include <cassert>
 #include <cstdio>
@@ -87,6 +87,35 @@ int main()
         // Another access point starts from nothing, and an old frame's status changes nothing.
         l.reset();
         assert(!l.inFlight && l.applied == Smps::Off && !l.onResult(1, true) && l.applied == Smps::Off);
+    }
+    {   // A firmware that fails right after these commands, again and again, isn't sent them any more.
+        FaultGuard g;
+        uint32_t faults = 7;            // from before: not ours, whatever the first look finds
+        g.stopped(faults, 1000);
+        assert(g.hits == 0);
+        for (int i = 0; i < 5; ++i) {   // ordinary stops: sleep, Wi-Fi off, a reconnect
+            g.sent(2000);
+            g.stopped(faults, 2100);
+        }
+        g.stopped(++faults, 2200);      // a fault with nothing sent since the start
+        g.sent(3000);
+        g.stopped(++faults, 3000 + FaultGuard::kWindowMs + 1);      // a fault long after
+        assert(g.hits == 0 && !g.tripped());
+        g.sent(20000);
+        g.stopped(++faults, 20000 + FaultGuard::kWindowMs);
+        assert(g.hits == 1);
+        g.stopped(faults, 25001);       // iwx_stop and the next start both come here
+        g.sent(30000);
+        g.stopped(++faults, 29999);     // an older clock
+        assert(g.hits == 2 && !g.tripped());
+        g.sent(40000);
+        g.stopped(++faults, 40010);
+        assert(g.tripped());
+        for (int i = 0; i < 300; ++i) { // and it stays that way
+            g.sent(50000);
+            g.stopped(++faults, 50001);
+            assert(g.tripped());
+        }
     }
     puts("bt_coex: notification, SM power save, transmit power, channel table and acknowledgement passed");
 }
