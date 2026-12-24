@@ -132,10 +132,12 @@ import hashlib
 # CSA: the firmware's channel switch START and ERROR notifications go to iwx_rx_csa_start/_error, which check their
 # length, and CANCEL_CHANNEL_SWITCH_CMD joins the command responses. The station's session-protection start also wakes
 # iwx_auth's wait (itlSpStarted), after the existing length check (added lines only).
+# Bluetooth coexistence: its profile notification goes to iwx_rx_bt_coex_notif, and its two commands join the command
+# responses (added cases only).
 import re
 a=s.index('iwx_rx_pkt(struct');b=s.index("\nvoid ItlIwx::",a)
 wcl_dispatch=re.sub(r'#ifndef AIRPORT_WCL\n.*?#endif\n','',s[a:b],flags=re.S)
-assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='25b4e0fea9f83c3f9116800c4bdff525c0b7b960894af54947451a56a31970e0'
+assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='d49bd8682ae20a6c79aece78d6f20b207114c0fb94c60e0e6931f7a4496f845f'
 # iwx_rx_mpdu_mq: the next release adds only a read-only per-antenna signal tap (ITLAWDLChainRssi) after the RSSI,
 # and a read-only count of A-MSDU subframes with AWDL's BSSID inside the existing A-MSDU branch (ITLAWDLAmsduRx).
 # -itlrxdiag adds read-only counts of the frames already dropped as too short or failing hardware decryption.
