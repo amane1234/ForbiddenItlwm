@@ -11,6 +11,8 @@
 #include <Headers/plugin_start.hpp>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/usb/IOUSBHostDevice.h>
+#include <IOKit/usb/IOUSBHostInterface.h>
+#include <IOKit/usb/IOUSBHostPipe.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
@@ -24,6 +26,7 @@
 #include "BTLEAdvSwIrk.hpp"
 #include "BTLEAdvInquiry.hpp"
 #include "BTLEAdvSetup.hpp"
+#include "BTLEAdvIdle.hpp"
 
 // Patches bluetoothd's pages as they're validated, the same way BlueToolFixup does.
 // Lilu's onProcLoad route was tried first and didn't apply to this process.
@@ -74,6 +77,15 @@ static thread_call_t publishCall {};
 
 static void patched_cs_validate_page(vnode_t vp, memory_object_t pager, memory_object_offset_t page_offset,
                                      const void *data, int *validated_p, int *tainted_p, int *nx_p) {
+    // Every page of every program comes through here: the name first, which is there already, the whole path only for it.
+    if (const char *name = vnode_getname(vp)) {
+        const bool other = strncmp(name, "bluetoothd", sizeof("bluetoothd")) != 0;
+        vnode_putname(name);
+        if (LIKELY(other)) {
+            FunctionCast(patched_cs_validate_page, orig_cs_validate)(vp, pager, page_offset, data, validated_p, tainted_p, nx_p);
+            return;
+        }
+    }
     char path[PATH_MAX];
     int pathlen = PATH_MAX;
     if (vn_getpath(vp, path, &pathlen) != 0 || LIKELY(strcmp(path, "/usr/sbin/bluetoothd") != 0)) {
@@ -172,6 +184,11 @@ static uint32_t inquiryHolds {}, inquiryCancels {}, inquiryTimeouts {};
 static BTLEAdv::SetupState setupState {};
 static bool linuxSetup {};
 static uint32_t setupTimeouts {};
+// -btleadvusbidle: the controller's USB port may sleep while nothing is connected (BTLEAdvIdle.hpp). Under lengthLock.
+static bool usbIdle {};
+static BTLEAdv::IdleLinks idleLinks {};
+static BTLEAdv::IdlePipes idlePipes {};
+static uint32_t idleChanges {};
 
 static IOReturn patched_device_request(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
                                        IOMemoryDescriptor *descriptor, unsigned int &length,
@@ -973,6 +990,7 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 lengthState.aborts = aborts;
                 inquiryState = BTLEAdv::InquiryState{};
                 BTLEAdv::setupStart(setupState, linuxSetup, product);
+                idleLinks = BTLEAdv::IdleLinks{};
                 BTLEAdv::clearIrkMarkers(irkQueue);
                 irkMarkerSinceNs = 0;
                 resolutionRetry.reset();
@@ -995,6 +1013,8 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
             IOSimpleLockLock(lengthLock);
             remoteReads = BTLEAdv::extraRemoteReads(lengthState, hci, hciLength, nowNanoseconds());
             BTLEAdv::setupCommand(setupState, hci, hciLength);
+            if (hciLength >= 3 && BTLEAdv::hciOpcode(hci, hciLength) == BTLEAdv::kOpReset)
+                idleLinks = BTLEAdv::IdleLinks{};
             IOSimpleLockUnlock(lengthLock);
         }
     }
@@ -1160,15 +1180,72 @@ static void captureInterruptPipe(void *that, StandardUSB::EndpointDescriptor con
     }
 }
 
+// -btleadvusbidle: also the bulk pipe for data to the Mac, which always has a read waiting.
+static void captureIdlePipe(void *that, StandardUSB::EndpointDescriptor const *descriptor, IOUSBHostDevice *device, void *interface) {
+    if (!usbIdle || !lengthLock || !descriptor || !device || !interface || !isIntelBluetooth(device))
+        return;
+    auto *bytes = reinterpret_cast<const uint8_t *>(descriptor);    // as captureInterruptPipe
+    const uint8_t type = bytes[3] & 0x03;
+    if (!(bytes[2] & 0x80) || (type != 0x02 && type != 0x03))
+        return;
+    IOSimpleLockLock(lengthLock);
+    BTLEAdv::idleAdd(idlePipes, that, interface, type == 0x03);
+    IOSimpleLockUnlock(lengthLock);
+}
+static void forgetIdlePipe(void *that) {
+    if (!usbIdle || !lengthLock)
+        return;
+    IOSimpleLockLock(lengthLock);
+    BTLEAdv::idleForget(idlePipes, that);
+    IOSimpleLockUnlock(lengthLock);
+}
+// Before a read of the driver's on one of these pipes, in its thread, as the driver would do it itself: the pipe is in use,
+// and so is its interface. Both calls are virtual, so nothing has to be linked.
+static void applyIdlePolicy(void *that) {
+    for (;;) {
+        uint32_t policy = 0;
+        void *interface = nullptr;
+        IOSimpleLockLock(lengthLock);
+        const BTLEAdv::IdleStep step = BTLEAdv::idleBeforeRead(idlePipes, idleLinks, that, &policy, &interface);
+        IOSimpleLockUnlock(lengthLock);
+        auto *pipe = static_cast<IOUSBHostPipe *>(that);
+        if (step == BTLEAdv::IdleStep::Nothing)
+            return;
+        if (step == BTLEAdv::IdleStep::Ask) {
+            const uint32_t theirs = pipe->getIdlePolicy();
+            IOSimpleLockLock(lengthLock);
+            BTLEAdv::idleAsked(idlePipes, that, theirs);
+            IOSimpleLockUnlock(lengthLock);
+            noteHook("BTLEAdvUsbIdleTheirs", theirs);
+            continue;
+        }
+        IOReturn result = interface ? static_cast<IOUSBHostInterface *>(interface)->setIdlePolicy(BTLEAdv::kIdleInterfaceMS) :
+            kIOReturnSuccess;
+        if (result == kIOReturnSuccess)
+            result = pipe->setIdlePolicy(policy);
+        if (result != kIOReturnSuccess) {
+            IOSimpleLockLock(lengthLock);
+            BTLEAdv::idleRefused(idlePipes, that);
+            IOSimpleLockUnlock(lengthLock);
+        }
+        noteHook("BTLEAdvUsbIdleResult", uint32_t(result));
+        noteHook("BTLEAdvUsbIdleChanges", bumpCounter(idleChanges));
+        return;
+    }
+}
+
 // The pipe is created through one of two overloads, depending on the macOS version.
 static bool patched_init_pipe(void *that, StandardUSB::EndpointDescriptor const *descriptor,
                               StandardUSB::SuperSpeedEndpointCompanionDescriptor const *companion, void *controller,
                               IOUSBHostDevice *device, void *interface, unsigned char a7, unsigned short a8) {
     forgetInterruptPipe(that);
+    forgetIdlePipe(that);
     const bool result = FunctionCast(patched_init_pipe, orig_init_pipe)(that, descriptor, companion, controller, device,
                                                                         interface, a7, a8);
-    if (result)     // one that failed is freed
+    if (result) {   // one that failed is freed
         captureInterruptPipe(that, descriptor, device);
+        captureIdlePipe(that, descriptor, device, interface);
+    }
     return result;
 }
 
@@ -1176,10 +1253,13 @@ static bool patched_init_pipe_config(void *that, StandardUSB::EndpointDescriptor
                                      StandardUSB::ConfigurationDescriptor const *config, void *controller,
                                      IOUSBHostDevice *device, void *interface, unsigned char a7, unsigned short a8) {
     forgetInterruptPipe(that);
+    forgetIdlePipe(that);
     const bool result = FunctionCast(patched_init_pipe_config, orig_init_pipe_config)(that, descriptor, config, controller,
                                                                                       device, interface, a7, a8);
-    if (result)     // one that failed is freed
+    if (result) {   // one that failed is freed
         captureInterruptPipe(that, descriptor, device);
+        captureIdlePipe(that, descriptor, device, interface);
+    }
     return result;
 }
 
@@ -1222,7 +1302,7 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
         look = BTLEAdv::irkWantsEvents(irkQueue) || resolutionRetry.inFlight;
         IOSimpleLockUnlock(lengthLock);
     }
-    look |= linuxSetup && status == kIOReturnSuccess;
+    look |= (linuxSetup || usbIdle) && status == kIOReturnSuccess;
     if (!look && status == kIOReturnSuccess && lengthLock) {
         IOSimpleLockLock(lengthLock);
         look = BTLEAdv::inquiryActive(inquiryState);
@@ -1257,11 +1337,17 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                 bytesTransferred = 3;
         }
     }
-    if (held && linuxSetup && bytesTransferred >= 3) {
+    if (held && (linuxSetup || usbIdle) && bytesTransferred >= 3) {
         uint8_t event[16] = {};
         size_t size = min(size_t(bytesTransferred), sizeof(event));
         const size_t before = size;
-        if (buffer->readBytes(0, event, size) == size && BTLEAdv::setupEventKind(event[0])) {
+        const bool read = buffer->readBytes(0, event, size) == size;
+        if (read && usbIdle && (event[0] != BTLEAdv::kEvtLeMeta || BTLEAdv::setupWants(event, size) || event[2] == 0x29)) {
+            IOSimpleLockLock(lengthLock);
+            BTLEAdv::idleEvent(idleLinks, event, size);
+            IOSimpleLockUnlock(lengthLock);
+        }
+        if (read && linuxSetup && BTLEAdv::setupWants(event, size)) {
             IOSimpleLockLock(lengthLock);
             const uint32_t errors = setupState.hardwareErrors, hidden = setupState.codedHidden;
             const bool changed = BTLEAdv::setupEvent(setupState, event, &size, nowNanoseconds());
@@ -1528,6 +1614,8 @@ static IOReturn patched_pipe_io(void *that, IOMemoryDescriptor *dataBuffer, uint
     bool lengthWrapped = false;
     DelayedCompletion *delayed = nullptr;
     bool poolFull = false;
+    if (usbIdle && completion && dataBuffer && lengthLock)
+        applyIdlePolicy(that);
     if (completion && dataBuffer && lengthLock && that == __atomic_load_n(&interruptPipe, __ATOMIC_ACQUIRE)) {
         const size_t bufferLength = dataBuffer->getLength();
         IOSimpleLockLock(lengthLock);
@@ -1647,6 +1735,7 @@ PluginConfiguration ADDPR(config) {
         patchSwIrk = patchIrkList && checkKernelArgument("-btleadvswirk");
         linuxSetup = !checkKernelArgument("-btleadvnolinux");
         BTLEAdv::setupStart(setupState, linuxSetup, -1);
+        usbIdle = checkKernelArgument("-btleadvusbidle");
         if (patchSwIrk)
             noteHook("BTLEAdvSwIrkEnabled", 1);
         {

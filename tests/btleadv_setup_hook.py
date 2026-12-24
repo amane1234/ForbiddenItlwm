@@ -81,3 +81,16 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-btsetup-") as directory:
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-w", "-I" + str(root / "BTLEAdvFixup"), "-fsanitize=address,undefined",
                     str(test), "-o", str(output)], check=True)
     subprocess.run([str(output)], check=True)
+
+# -btleadvusbidle: off without its flag, asked before each read, and never with a lock held across a call into the USB stack
+idle = src[src.index("static void applyIdlePolicy("):]
+idle = idle[:idle.index("\n}\n")]
+for call in ("pipe->getIdlePolicy()", "->setIdlePolicy(BTLEAdv::kIdleInterfaceMS)", "pipe->setIdlePolicy(policy)"):
+    before = idle[:idle.index(call)]
+    assert before.count("IOSimpleLockLock(lengthLock);") == before.count("IOSimpleLockUnlock(lengthLock);")
+assert 'usbIdle = checkKernelArgument("-btleadvusbidle");' in src
+io = src[src.index("static IOReturn patched_pipe_io("):]
+assert io.index("if (usbIdle && completion && dataBuffer && lengthLock)\n        applyIdlePolicy(that);") < io.index("FunctionCast(patched_pipe_io")
+# Every page of every program: the file's name before its whole path
+page = src[src.index("static void patched_cs_validate_page("):]
+assert page.index("vnode_getname(vp)") < page.index("vnode_putname(name)") < page.index("vn_getpath(vp")

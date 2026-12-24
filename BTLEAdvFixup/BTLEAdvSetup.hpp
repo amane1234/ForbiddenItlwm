@@ -116,10 +116,12 @@ inline SetupLink *setupLink(SetupState &s, uint16_t handle, bool make) {
     free->handle = handle;
     return free;
 }
-// Whether setupEvent() looks at such an event. `kind` is its first byte.
-inline bool setupEventKind(uint8_t kind) {
-    return kind == kEvtComplete || kind == kEvtStatus || kind == kEvtLeMeta || kind == kEvtDisconnectionComplete ||
-        kind == kEvtHardwareError;
+// Whether setupEvent() does anything with such an event. Not with advertising reports, which are most of them.
+inline bool setupWants(const uint8_t *e, size_t length) {
+    if (length < 3) return false;
+    if (e[0] == kEvtLeMeta)
+        return e[2] == kLeMetaConnection || e[2] == kLeMetaEnhancedConnection || e[2] == kLeMetaDataLength || e[2] == kLeMetaPhyUpdate;
+    return e[0] == kEvtComplete || e[0] == kEvtStatus || e[0] == kEvtDisconnectionComplete || e[0] == kEvtHardwareError;
 }
 // The first bytes (up to 16) of every event from the controller, in order. True: changed, *length is the new length. An
 // answer to one of the commands above becomes the empty Command Complete, as FalCommandQueue does: bluetoothd didn't ask.
