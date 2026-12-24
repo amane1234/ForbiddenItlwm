@@ -13,6 +13,10 @@
 **Bluetooth**
 - **`-btleadvswirk`: the Filter Accept List commands BTLEAdvFixup adds no longer confuse `bluetoothd`.** The controller's answers to BTLEAdvFixup's own LE Add/Remove Device To Filter Accept List commands reached `bluetoothd`, which then took one of them as the answer to its own next add or remove. They are now turned into a Command Complete for no command (opcode `0x0000`), and their status is checked: an add the controller refuses is no longer recorded as being in the list. BTLEAdvFixup's own commands also go out one at a time (each waits up to 30 ms for the previous answer), so an IRK clear no longer sends up to 16 removes back to back, past the controller's 3-command limit. New counters: `BTLEAdvSwIrkFalSwallowed`, `BTLEAdvSwIrkFalRefused`, `BTLEAdvSwIrkFalExpired`, `BTLEAdvSwIrkFalPaceTimeouts`.
 
+**From Linux's iwlwifi, for the AX200 and its relatives** (not tested on hardware)
+- **The laptop BIOS's transmit power limits now reach the firmware.** They were read, but never sent: the driver took a firmware that names the command's version for one with another layout, and every bundled firmware names it. Only laptops whose BIOS has the table are affected; their transmit power can go down. `-itlwmnosar` turns it off.
+- **More Wi-Fi 6 capabilities are announced to the router:** beamforming, STBC, dual carrier modulation and punctured channels, as Linux does. `-itlwmhebasic` goes back.
+
 **Fixes ported from upstream 0.8.0-alpha.2** (not tested on hardware here)
 - **Wi-Fi missing after some boots:** the card's firmware now gets 3 seconds to start instead of 1, and a failed first start is tried twice more. `ItlwmFirmwareStartFailures` and `ItlwmFirmwareStartError` on the PCI device show a failed try.
 - **Wi-Fi not coming back after sleep** (upstream PR #196, not merged there): when the card isn't ready on wake, the driver prepares it again, and if that fails reports it instead of staying half on.

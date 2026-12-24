@@ -126,6 +126,8 @@ extern bool itlAWDLDefaults();
 #include <ItlStaPower.hpp>
 #include <ItlAmsduTx.hpp>
 #include <BssAmsdu.hpp>
+#include <ItlSar.hpp>
+#include <ItlHeCaps.hpp>
 #include <net/if_llc.h>
 #include <ItlPnvm.hpp>
 #include <ItlBtCoex.hpp>
@@ -6011,36 +6013,29 @@ iwx_setup_he_rates(struct iwx_softc *sc)
         return;
     if (!iwx_mimo_enabled(sc))
         rx = tx = 1;
-    /* Conservative station profile: no OMI, multi-TID or fragmentation, and TWT unless -itlwmnotwt. */
-    ic->ic_he_cap_elem.mac_cap_info[0] = IEEE80211_HE_MAC_CAP0_HTC_HE;
-    if (itlTwtWanted())
-        ic->ic_he_cap_elem.mac_cap_info[0] |= IEEE80211_HE_MAC_CAP0_TWT_REQ;
-    ic->ic_he_cap_elem.mac_cap_info[1] = IEEE80211_HE_MAC_CAP1_TF_MAC_PAD_DUR_16US;
-    ic->ic_he_cap_elem.mac_cap_info[2] = IEEE80211_HE_MAC_CAP2_32BIT_BA_BITMAP;
-    ic->ic_he_cap_elem.mac_cap_info[4] = IEEE80211_HE_MAC_CAP4_AMDSU_IN_AMPDU;
-    if (ic->ic_htcaps & IEEE80211_HTCAP_CBW20_40)
-        ic->ic_he_cap_elem.phy_cap_info[0] |= IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G;
-    if (sc->sc_nvm.sku_cap_band_52GHz_enable)
-        ic->ic_he_cap_elem.phy_cap_info[0] |= IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G;
-    ic->ic_he_cap_elem.phy_cap_info[1] = IEEE80211_HE_PHY_CAP1_DEVICE_CLASS_A |
-        IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD;
-    ic->ic_he_cap_elem.phy_cap_info[2] = IEEE80211_HE_PHY_CAP2_NDP_4x_LTF_AND_3_2US;
-    ic->ic_he_cap_elem.phy_cap_info[7] = IEEE80211_HE_PHY_CAP7_HE_SU_MU_PPDU_4XLTF_AND_08_US_GI;
-    /* Require 16us padding without advertising an optional PPE field. */
-    ic->ic_he_cap_elem.phy_cap_info[9] = IEEE80211_HE_PHY_CAP9_NOMIMAL_PKT_PADDING_16US |
-        IEEE80211_HE_PHY_CAP9_RX_FULL_BW_SU_USING_MU_WITH_COMP_SIGB |
-        IEEE80211_HE_PHY_CAP9_RX_FULL_BW_SU_USING_MU_WITH_NON_COMP_SIGB;
+    /* No OMI, multi-TID or fragmentation, and TWT unless -itlwmnotwt: see ItlHeCaps.hpp. */
+    uint32_t dummy = 0;
+    ItlHeCaps::Card card = {};
+    card.twoChains = rx > 1 && tx > 1;
+    card.width40on2 = (ic->ic_htcaps & IEEE80211_HTCAP_CBW20_40) != 0;
+    card.band5 = sc->sc_nvm.sku_cap_band_52GHz_enable;
+    card.width160 = sc->sc_nvm.vht160_supported;
+    card.twt = itlTwtWanted();
+    card.basic = PE_parse_boot_argn("-itlwmhebasic", &dummy, sizeof(dummy));
+    static_assert(sizeof(ic->ic_he_cap_elem.mac_cap_info) == ItlHeCaps::kMacBytes &&
+                  sizeof(ic->ic_he_cap_elem.phy_cap_info) == ItlHeCaps::kPhyBytes, "HE capabilities element");
+    ItlHeCaps::fill(card, ic->ic_he_cap_elem.mac_cap_info, ic->ic_he_cap_elem.phy_cap_info);
     ic->ic_he_mcs_nss_supp.rx_mcs_80 = htole16(rx > 1 ? 0xfffa : 0xfffe);
     ic->ic_he_mcs_nss_supp.tx_mcs_80 = htole16(tx > 1 ? 0xfffa : 0xfffe);
     if (sc->sc_nvm.vht160_supported) {
-        ic->ic_he_cap_elem.phy_cap_info[0] |= IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
         ic->ic_he_mcs_nss_supp.rx_mcs_160 = ic->ic_he_mcs_nss_supp.rx_mcs_80;
         ic->ic_he_mcs_nss_supp.tx_mcs_160 = ic->ic_he_mcs_nss_supp.tx_mcs_80;
     }
     ic->ic_flags |= IEEE80211_F_HEON;
-    XYLog("Experimental HE enabled: context-v%u rx80=%04x tx80=%04x width-bits=%02x\n",
+    XYLog("HE enabled: context-v%u rx80=%04x tx80=%04x width-bits=%02x beamformee=%u\n",
         version, le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_80),
-        le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80), ic->ic_he_cap_elem.phy_cap_info[0]);
+        le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_80), ic->ic_he_cap_elem.phy_cap_info[0],
+        ic->ic_he_cap_elem.phy_cap_info[4] & IEEE80211_HE_PHY_CAP4_SU_BEAMFORMEE);
 }
 
 #define IWX_MAX_RX_BA_SESSIONS 16
@@ -9592,10 +9587,10 @@ iwx_send_sar_cmd(struct iwx_softc *sc)
     }
     if (off)
         return 0;
-    // Only the layout every firmware shipped here uses (version 5); a firmware that names another version is left alone.
-    if (iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_REDUCE_TX_POWER_CMD) != IWX_FW_CMD_VER_UNKNOWN ||
-        !isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_REDUCE_TX_POWER_BIT)) {
-        XYLog("%s: the BIOS has transmit power limits but this firmware's command is not the one known: not sent\n", DEVNAME(sc));
+    const uint8_t version = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_REDUCE_TX_POWER_CMD);
+    if (!ItlSar::commandV5(version, isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_REDUCE_TX_POWER_BIT))) {
+        XYLog("%s: the BIOS has transmit power limits but this firmware's command (version %u) is not the one known: not sent\n",
+              DEVNAME(sc), version);
         return 0;
     }
     struct iwx_sar_cmd_v5 cmd = {};
