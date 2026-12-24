@@ -19,7 +19,7 @@ tx = tx[:tx.index("\n}\n")]
 assert tx.index("ieee80211_encrypt(ic, m, k)") < tx.index("iwx_tx_wants_checksum(m)) {") < tx.index("tx_gen2->offload_assist")
 assert "if (monitorQueue < 0 && type == IEEE80211_FC0_TYPE_DATA && iwx_tx_wants_checksum(m)) {" in tx
 assert "if (staAmsdu)\n            offload_assist |= IWX_TX_CMD_OFFLD_L3_EN;" in tx
-assert source.count("ifq_flush(&ifp->if_snd);\n    ml_purge(&sc->sc_tx_held);") == source.count("ifq_flush(&ifp->if_snd);") == 2
+assert source.count("ifq_flush(&ifp->if_snd);\n    ml_purge(&sc->sc_tx_held);\n    ml_purge(&sc->sc_tx_background);\n    sc->sc_tx_background_bytes = 0;") == source.count("ifq_flush(&ifp->if_snd);") == 2
 assert source.count("ifq_dequeue(&ifp->if_snd)") == 1 and "lockPrepend" not in source
 
 program = r"""
@@ -184,8 +184,8 @@ int main() {
         failIn = round % 5 == 4 ? 1 + int(below(40)) : 0;
         std::vector<uint8_t> got; unsigned n = 0; bool last = false;
         const uint32_t sequence = be16(&f[header - tcpo * 4 - 16]) << 16 | be16(&f[header - tcpo * 4 - 14]);
-        while (mbuf_t m = iwx_tx_next(sc, &ifp)) {
-            if (below(3) == 0) { iwx_tx_unget(sc, m); mbuf_t again = iwx_tx_next(sc, &ifp); assert(again == m); }
+        while (mbuf_t m = iwx_tx_take(sc, &ifp)) {
+            if (below(3) == 0) { iwx_tx_unget(sc, m); mbuf_t again = iwx_tx_take(sc, &ifp); assert(again == m); }
             auto p = flat(m); const uint8_t *ip = &p[14]; const size_t tcp = header - 20 - tcpo * 4, size = p.size() - header;
             assert(!last && m->tc == 3 && !(m->csum & 0x300000) && m->at >= 64 && size && size <= mss);
             assert(v6 ? be16(ip + 4) == p.size() - 54 : be16(ip + 2) == p.size() - 14 && ipChecksum(ip, tcp - 14) == 0);

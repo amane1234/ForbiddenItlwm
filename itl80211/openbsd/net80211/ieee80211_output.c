@@ -448,10 +448,15 @@ ieee80211_classify(struct ieee80211com *ic, mbuf_t m)
 {
 	u_int8_t head[16];
 	u_int8_t tid;
+	unsigned klass;
 
 	if (ic->ic_wmm_off || mbuf_pkthdr_len(m) < sizeof(head) || mbuf_copydata(m, 0, sizeof(head), head) != 0)
 		return ItlQos::kBestEffort;
-	tid = ItlQos::tidOf(head, sizeof(head), (unsigned)mbuf_get_traffic_class(m));
+	klass = (unsigned)mbuf_get_traffic_class(m);
+	/* Where one full send queue stops them all, everything would go at the pace of background transfers. */
+	if (klass == 1 && !ic->ic_tx_background)
+		klass = 0;
+	tid = ItlQos::tidOf(head, sizeof(head), klass);
 	/* Admission control isn't supported: a lower category that doesn't require it (802.11-2012 9.19.4.2.3). */
 	while (tid != ItlQos::kBackground &&
 	    ic->ic_edca_ac[tid == ItlQos::kVoice ? EDCA_AC_VO : tid == ItlQos::kVideo ? EDCA_AC_VI : EDCA_AC_BE].ac_acm)

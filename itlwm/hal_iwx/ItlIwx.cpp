@@ -16238,7 +16238,7 @@ iwx_clear_oactive(struct iwx_softc *sc, struct iwx_tx_ring *ring)
 
     if (ring->queued < ring->low_mark && itlTxLimit.room(ring->queued_bytes)) {
         sc->qfullmsk.clear(ring->qid);
-        if (sc->qfullmsk.empty() && ifq_is_oactive(&ifp->if_snd)) {
+        if (ifq_is_oactive(&ifp->if_snd) || !ml_empty(&sc->sc_tx_background)) {
             ifq_clr_oactive(&ifp->if_snd);
             (*ifp->if_start)(ifp);
         }
@@ -28432,6 +28432,8 @@ iwx_init(struct _ifnet *ifp)
     ifq_clr_oactive(&ifp->if_snd);
     ifq_flush(&ifp->if_snd);
     ml_purge(&sc->sc_tx_held);
+    ml_purge(&sc->sc_tx_background);
+    sc->sc_tx_background_bytes = 0;
     iwx_bss_amsdu_reset(sc);
     ifp->if_flags |= IFF_RUNNING;
     
@@ -28616,8 +28618,8 @@ static mbuf_t iwx_tx_prepare(struct iwx_softc *sc, struct _ifnet *ifp, mbuf_t m)
     return NULL;
 }
 
-// The next packet for the router, ready for iwx_tx() but for the 802.11 header.
-static mbuf_t iwx_tx_next(struct iwx_softc *sc, struct _ifnet *ifp)
+// The next packet macOS has for the router, ready for iwx_tx() but for the 802.11 header.
+static mbuf_t iwx_tx_take(struct iwx_softc *sc, struct _ifnet *ifp)
 {
     for (;;) {
         mbuf_t m = ml_dequeue(&sc->sc_tx_held);
@@ -28632,13 +28634,73 @@ static mbuf_t iwx_tx_next(struct iwx_softc *sc, struct _ifnet *ifp)
     }
 }
 
-// Puts the packet that iwx_tx_next() gave last back in front.
+// Puts the packet that iwx_tx_take() gave last back in front.
 static void iwx_tx_unget(struct iwx_softc *sc, mbuf_t m)
 {
     struct mbuf_list rest = sc->sc_tx_held;
     ml_init(&sc->sc_tx_held);
     ml_enqueue(&sc->sc_tx_held, m);
     ml_enlist(&sc->sc_tx_held, &rest);
+}
+
+// The send queue iwx_tx() puts the router's packets of this TID into: one of its own with a Block Ack session.
+static int iwx_tx_tid_queue(const struct iwx_softc *sc, int tid)
+{
+    const struct ieee80211_node *ni = sc->sc_ic.ic_bss;
+    const int qid = sc->sc_tid_data[tid].qid;
+    return ni != NULL && ni->ni_tx_ba[tid].ba_state == IEEE80211_BA_AGREED && qid != 0 && qid != IWX_INVALID_QUEUE ?
+        qid : sc->first_data_qid;
+}
+
+static bool iwx_tx_queue_full(const struct iwx_softc *sc, mbuf_t m, int tid)
+{
+    // Group packets and the ones of the handshake go without a TID.
+    uint8_t head[sizeof(struct ether_header)];
+    const bool plain = mbuf_pkthdr_len(m) < sizeof(head) || mbuf_copydata(m, 0, sizeof(head), head) != 0 || (head[0] & 1) ||
+        (head[12] == 0x88 && head[13] == 0x8e);
+    return sc->qfullmsk.isSet(plain ? sc->first_data_qid : iwx_tx_tid_queue(sc, tid));
+}
+
+// The next packet whose send queue has room. A full queue stops everything, so that the rest waits in macOS's queue, which
+// sorts it (ItlTxLimit.hpp). Not the one for background transfers: on a busy channel it empties slowly, on purpose, and
+// everything else would go at its pace. Its packets step aside, up to kTxBackgroundBytes.
+constexpr size_t kTxBackgroundBytes = 512 * 1024;
+static mbuf_t iwx_tx_next(struct iwx_softc *sc, struct _ifnet *ifp)
+{
+    mbuf_t m;
+    while ((m = iwx_tx_take(sc, ifp)) != NULL) {
+        const int tid = ieee80211_classify(&sc->sc_ic, m);
+        const bool behind = tid == ItlQos::kBackground && !ml_empty(&sc->sc_tx_background);
+        const bool full = iwx_tx_queue_full(sc, m, tid);
+        if (!full && !behind)
+            return m;
+        if (tid != ItlQos::kBackground || sc->sc_tx_background_bytes + mbuf_pkthdr_len(m) > kTxBackgroundBytes) {
+            iwx_tx_unget(sc, m);
+            break;
+        }
+        sc->sc_tx_background_bytes += mbuf_pkthdr_len(m);
+        ml_enqueue(&sc->sc_tx_background, m);
+    }
+    m = sc->sc_tx_background.ml_head;
+    if (m == NULL || iwx_tx_queue_full(sc, m, ItlQos::kBackground))
+        return NULL;
+    m = ml_dequeue(&sc->sc_tx_background);
+    sc->sc_tx_background_bytes -= MIN(sc->sc_tx_background_bytes, mbuf_pkthdr_len(m));
+    return m;
+}
+
+// Puts the packet that iwx_tx_next() gave last back, in front of the ones after it.
+static void iwx_tx_put_back(struct iwx_softc *sc, mbuf_t m)
+{
+    if (ml_empty(&sc->sc_tx_background) || ieee80211_classify(&sc->sc_ic, m) != ItlQos::kBackground) {
+        iwx_tx_unget(sc, m);
+        return;
+    }
+    struct mbuf_list rest = sc->sc_tx_background;
+    ml_init(&sc->sc_tx_background);
+    sc->sc_tx_background_bytes += mbuf_pkthdr_len(m);
+    ml_enqueue(&sc->sc_tx_background, m);
+    ml_enlist(&sc->sc_tx_background, &rest);
 }
 
 // Encapsulates `m` for the router and, when an A-MSDU is possible, appends up to 7 more frames that already wait in the
@@ -28737,14 +28799,14 @@ iwx_encap_amsdu(struct iwx_softc *sc, struct _ifnet *ifp, mbuf_t m,
             break;
         len2 = mbuf_pkthdr_len(nx);
         if (len2 < sizeof(eh2) || !(mbuf_flags(nx) & MBUF_PKTHDR)) {
-            iwx_tx_unget(sc, nx);
+            iwx_tx_put_back(sc, nx);
             break;
         }
         mbuf_copydata(nx, 0, sizeof(eh2), &eh2);
         if (ETHER_IS_MULTICAST(eh2.ether_dhost) || eh2.ether_type != htons(ETHERTYPE_IP) ||
             ieee80211_classify(ic, nx) != tid || iwx_tx_wants_checksum(nx) != cardSums ||
             !ItlBssAmsdu::nextSubframeFits(total, len2, maxlen, &pad, &sublen)) {
-            iwx_tx_unget(sc, nx);
+            iwx_tx_put_back(sc, nx);
             break;
         }
 #ifndef AIRPORT_VTD
@@ -28752,7 +28814,7 @@ iwx_encap_amsdu(struct iwx_softc *sc, struct _ifnet *ifp, mbuf_t m,
         for (mbuf_t cur = nx; cur; cur = mbuf_next(cur))
             ++nxSegs;
         if (chainSegs + nxSegs + 2 > IWX_TFH_NUM_TBS - 2) {
-            iwx_tx_unget(sc, nx);
+            iwx_tx_put_back(sc, nx);
             break;
         }
 #endif
@@ -28769,7 +28831,7 @@ iwx_encap_amsdu(struct iwx_softc *sc, struct _ifnet *ifp, mbuf_t m,
             if (mbuf_prepend(&m, hdrlen + sizeof(eh), MBUF_DONTWAIT) != 0 || !m ||
                 mbuf_copyback(m, 0, hdrlen + sizeof(eh), hbuf, MBUF_DONTWAIT) != 0 ||
                 (cardSums && mbuf_copyback(m, hdrlen + sizeof(eh) + kIpSum, sizeof(zero), zero, MBUF_DONTWAIT) != 0)) {
-                iwx_tx_unget(sc, nx);
+                iwx_tx_put_back(sc, nx);
                 if (m)
                     mbuf_freem(m);
                 ieee80211_release_node(ic, ni);
@@ -28859,12 +28921,6 @@ _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3
         if (itlCsaQuiet)
             break;
         
-        /* why isn't this done per-queue? */
-        if (!sc->qfullmsk.empty()) {
-            ifq_set_oactive(&ifp->if_snd);
-            break;
-        }
-        
         if (
 #ifndef AIRPORT
             ic->ic_state != IEEE80211_S_RUN ||
@@ -28873,8 +28929,12 @@ _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3
             break;
         
         m = iwx_tx_next(sc, ifp);
-        if (!m)
+        if (!m) {
+            // No more from macOS while a packet waits for its queue, or while the one for the usual traffic is full.
+            if (!ml_empty(&sc->sc_tx_held) || sc->qfullmsk.isSet(iwx_tx_tid_queue(sc, ItlQos::kBestEffort)))
+                ifq_set_oactive(&ifp->if_snd);
             break;
+        }
         if (mbuf_len(m) < sizeof (*eh) &&
             mbuf_pullup(&m, sizeof (*eh)) != 0) {
             ifp->netStat->outputErrors++;
@@ -29027,6 +29087,8 @@ iwx_stop(struct _ifnet *ifp)
     ifq_clr_oactive(&ifp->if_snd);
     ifq_flush(&ifp->if_snd);
     ml_purge(&sc->sc_tx_held);
+    ml_purge(&sc->sc_tx_background);
+    sc->sc_tx_background_bytes = 0;
     iwx_bss_amsdu_reset(sc);
     
     if (in != NULL) {
@@ -32112,6 +32174,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         ic->ic_linux_ies = !PE_parse_boot_argn("-itlwmhebasic", &dummy, sizeof(dummy));
         ic->ic_lintval = 10;    // beacons, as iwlwifi: how long the access point keeps packets for a sleeping station
         ml_init(&sc->sc_tx_held);
+        ml_init(&sc->sc_tx_background);
         if (OSSerializer *live = OSSerializer::forTarget(nullptr, itlTxOffloadSerialize)) {
             IORegistryEntry::getRegistryRoot()->setProperty("ITLTxOffload", live);
             live->release();
@@ -32551,6 +32614,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         int dummy;
         if (!PE_parse_boot_argn("-itlwmnoopmode", &dummy, sizeof(dummy)))
             ic->ic_update_peer_limit = iwx_update_peer_limit;
+        ic->ic_tx_background = true;     // iwx_tx_next()
         ic->ic_wmm_off = PE_parse_boot_argn("-itlwmnowmm", &dummy, sizeof(dummy));
     }
     /*

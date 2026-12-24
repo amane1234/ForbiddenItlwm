@@ -27,7 +27,7 @@
 - **Moving between access points**, opt-in with `-itlwmroam`: 802.11v requests to move are followed and answered, 802.11k neighbor lists shorten the search, and on Sequoia and Tahoe the driver moves by itself, which it didn't before because macOS names one access point per join. 802.11r is there with `-itlwmft`.
 
 **iwlwifi's other defaults, for the AX200 and AX201** (not tested on hardware; [flags](docs/BOOT-FLAGS.md))
-- **Calls and video go first again.** The packet's class was mixed up on the way to the card: voice left as ordinary traffic and video as background. `-itlwmnowmm` sends everything alike.
+- **Calls and video go first again.** The packet's class was mixed up on the way to the card: voice left as ordinary traffic and video as background. `-itlwmnowmm` sends everything alike. Background transfers have a send queue of their own, and a full one doesn't hold up the rest.
 - **Faster scans that get out of the way:** channels without any energy are left early (`-itlwmnoebs`), and the time a scan is away follows the traffic (`-itlwmnotcm`).
 - **Low latency mode during calls:** the firmware is told when more than 100 voice or video packets went by in 10 seconds (`-itlwmnotcm`).
 - **A join has priority over Bluetooth** until the keys are in, and TWT, which the MLD commands of firmware 77 left out, is on with them too.

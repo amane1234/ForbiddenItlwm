@@ -20,9 +20,9 @@ for tid in ("kBestEffort", "kBackground", "kVideo", "kVoice"):
     assert node.count("ni->ni_addba_req_to[ItlQos::%s]" % tid) == 3 and "ieee80211_node_addba_request(ni, ItlQos::%s)" % tid in node
 assert "ni_addba_req_to[EDCA" not in node
 assert "memset(&ni->ni_limit, 0, sizeof(ni->ni_limit));" in function(inp, "\nieee80211_recv_assoc_resp(")
-# Management frames before the check for a full data queue, but not into a full queue of their own
+# Management frames before the packets, whose queues may be full (tests/tx_background.py), but not into a full queue of their own
 start = function(driver, "\n_iwx_start_task(")
-assert start.index("isSet(sc->first_data_qid) ? NULL : mq_dequeue(&ic->ic_mgtq)") < start.index("if (!sc->qfullmsk.empty()) {") < start.index("iwx_tx_next(sc, ifp)")
+assert start.index("isSet(sc->first_data_qid) ? NULL : mq_dequeue(&ic->ic_mgtq)") < start.index("iwx_tx_next(sc, ifp)") and "qfullmsk.empty()" not in start
 assert "ifq_is_oactive" not in start[:start.index("for (;;)")]
 # The limit changes the rates only
 task = function(driver, "\niwx_chan_ctxt_task(void *arg)")
@@ -52,7 +52,7 @@ static int mbuf_copydata(mbuf_t m, size_t o, size_t n, void *to) { memcpy(to, &m
 static unsigned mbuf_get_traffic_class(mbuf_t m) { return m->tc; }
 struct ieee80211_frame { uint8_t i_fc[2], i_dur[2], i_addr1[6], i_addr2[6], i_addr3[6], i_seq[2]; };
 struct ieee80211_node { int ni_flags; uint8_t ni_bssid[6]; ItlPeerLimit::Limit ni_limit; uint8_t ni_rx_nss; enum ieee80211_chan_width ni_chw; };
-struct ieee80211com { bool ic_wmm_off; struct { int ac_acm; } ic_edca_ac[4]; int ic_opmode, ic_state; ieee80211_node *ic_bss; void (*ic_update_peer_limit)(ieee80211com *); };
+struct ieee80211com { bool ic_wmm_off, ic_tx_background; struct { int ac_acm; } ic_edca_ac[4]; int ic_opmode, ic_state; ieee80211_node *ic_bss; void (*ic_update_peer_limit)(ieee80211com *); };
 static int updates;
 static void updated(ieee80211com *) { updates++; }
 @CODE@
@@ -61,6 +61,7 @@ int main() {
     static const uint8_t linux[64] = {0,1,0,0,0,0,0,0, 1,1,0,1,0,1,0,1, 0,2,3,2,3,2,3,2, 4,3,4,3,4,3,4,3, 4,4,4,4,4,4,4,4, 5,5,5,5,6,5,6,5, 7,6,6,6,6,6,6,6, 7,7,7,7,7,7,7,7};
     for (unsigned d = 0; d < 64; d++) assert(ItlQos::priorityOfDscp(d) == linux[d]);
     ieee80211com ic = {};
+    ic.ic_tx_background = true;
     const auto tid = [&](unsigned dscp, unsigned tc, bool v6 = false, unsigned type = 0) {
         Mbuf m; m.d.assign(60, 0); m.tc = tc; type = type ? type : v6 ? 0x86dd : 0x0800; m.d[12] = uint8_t(type >> 8); m.d[13] = uint8_t(type);
         const unsigned tos = dscp << 2 | 3;
@@ -72,6 +73,7 @@ int main() {
         for (unsigned d = 1; d < 64; d++) for (unsigned tc = 0; tc < 4; tc++) assert(tid(d, tc, v6) == tids[linux[d]]);
         assert(tid(0, 0, v6) == 0 && tid(0, 1, v6) == 1 && tid(0, 2, v6) == 5 && tid(0, 3, v6) == 6 && tid(0, 9, v6) == 0);
     }
+    ic.ic_tx_background = false; assert(tid(0, 1) == 0 && tid(0, 3) == 6 && tid(8, 1) == 1); ic.ic_tx_background = true;
     assert(tid(46, 0) == 6 && tid(0, 3, false, 0x0806) == 0 && tid(0, 3, false, 0x888e) == 0);
     { Mbuf m; m.d.assign(15, 0); m.tc = 3; assert(ieee80211_classify(&ic, &m) == 0); }
     // Admission control demanded: a category lower, and never below background

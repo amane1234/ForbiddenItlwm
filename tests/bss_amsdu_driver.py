@@ -36,7 +36,7 @@ assert "bssAmsduBig = bssAmsduTx && stationId == IWX_STATION_ID && tid == ItlQos
 assert "bigMapsFit(sc->sc_dmat->freeBytes(), uint32_t(ring->ring_count))" in tvqm_fn
 assert "const bool staAmsdu = monitorQueue < 0" in tx_fn and "awdlAmsduFrame || staAmsdu" in tx_fn
 assert "bssAmsduTx ? that->iwx_encap_amsdu(sc, ifp, m, &ni, &nsubf) :" in start_fn
-assert "iwx_tx_unget(sc, nx)" in encap_fn
+assert "iwx_tx_put_back(sc, nx)" in encap_fn and "iwx_tx_unget" not in encap_fn
 assert "peek()" not in encap_fn, "iwx_encap_amsdu must use lockDequeue/lockPrepend, never unlocked peek()"
 
 harness = r"""
@@ -238,7 +238,7 @@ static int ieee80211_classify(ieee80211com *, mbuf_t m) { return m->tid; }
 static bool iwx_tx_wants_checksum(mbuf_t m) { return m->cardSum; }
 static mbuf_t iwx_tx_next(iwx_softc *, _ifnet *ifp) { return ifq_dequeue(&ifp->if_snd); }
 static FakeQueue *unget;
-static void iwx_tx_unget(iwx_softc *, mbuf_t m) { unget->lockPrepend(m); }
+static void iwx_tx_put_back(iwx_softc *, mbuf_t m) { unget->lockPrepend(m); }
 static ieee80211_key testKey;
 static ieee80211_key *ieee80211_get_txkey(ieee80211com *, const ieee80211_frame *, ieee80211_node *) {
     testKey.k_cipher = encapCipher;

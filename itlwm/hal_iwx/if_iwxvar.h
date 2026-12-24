@@ -762,6 +762,8 @@ struct iwx_softc {
         bool linkPresent, linkActive, timingSet; /* the Wi-Fi station's link, on the MLD commands only */
         IwxFw77::Trial trial;                   /* whether they, or then firmware 77, work on this card */
     } sc_mld;
+    struct mbuf_list sc_tx_background; /* background packets whose send queue is full, while the others go on */
+    size_t sc_tx_background_bytes;
     struct mbuf_list sc_tx_held;    /* packets for the router taken from if_snd but not sent yet, TCP segments mostly */
     IwxFw77::Held sc_fw_held;   /* what firmware 77 must be told to give up, empty with older firmware */
     uint16_t sc_amsdu_size;     /* the firmware's A-MSDU limit for the router's station, 0 = none */
