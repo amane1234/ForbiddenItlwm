@@ -25,6 +25,12 @@
 - **The BIOS's power corrections per region** (ACPI WGDS) are sent after its transmit power limits, as Linux does. Without them the plain limits applied in every country. `ItlwmBiosPower` on the card's PCI device shows which tables the BIOS has; `-itlwmnosar` turns both off. Tahoe and Sequoia builds.
 - **Moving between access points**, opt-in with `-itlwmroam`: 802.11v requests to move are followed and answered, 802.11k neighbor lists shorten the search, and on Sequoia and Tahoe the driver moves by itself, which it didn't before because macOS names one access point per join. 802.11r isn't part of it.
 
+**Fixes for the Wi-Fi 6 cards, the AX201 included** (found by reading the code next to Linux and OpenBSD; not tested on hardware)
+- **Joining a network no longer reserves the radio for minutes.** For a join the driver asks the firmware to stay on the access point's channel. It gave the time in the wrong unit, about 3.5 minutes with a usual router, and nothing ended it after the join, so it competed with AirDrop's listener and scans. It now asks for 10 seconds, and the first beacon after the join ends it. The upstream drivers have the same error.
+- A late notice about AirDrop's own radio time is no longer taken for one about the join.
+- **The card's transmit buffer sizes are read again.** The firmware's answer was thrown away, so the check that keeps a packed frame to the router (A-MSDU) within the buffer never applied.
+- The transmit rate is right with 802.11a/b/g access points, where it kept an old value.
+
 **Fixes ported from upstream 0.8.0-alpha.2** (not tested on hardware here)
 - **Wi-Fi missing after some boots:** the card's firmware now gets 3 seconds to start instead of 1, and a failed first start is tried twice more. `ItlwmFirmwareStartFailures` and `ItlwmFirmwareStartError` on the PCI device show a failed try.
 - **Wi-Fi not coming back after sleep** (upstream PR #196, not merged there): when the card isn't ready on wake, the driver prepares it again, and if that fails reports it instead of staying half on.

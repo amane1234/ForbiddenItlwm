@@ -141,10 +141,12 @@ import hashlib
 # does REDUCE_TX_POWER_CMD, which was sent but never completed; statistics notifications of version 15 on, another
 # structure, are not read for the noise (added lines only). With -itlwmmld its MAC, link and station commands too.
 # The BIOS's power corrections per region (PER_CHAIN_LIMIT_OFFSET_CMD) join the command responses (one added case).
+# SHARED_MEM_CFG moves from an empty case to the command responses, because its answer (the TX FIFO sizes) is read; and
+# a session-protection notice for another MAC context than the station's is not taken for the station's (one check).
 import re
 a=s.index('iwx_rx_pkt(struct');b=s.index("\nvoid ItlIwx::",a)
 wcl_dispatch=re.sub(r'#ifndef AIRPORT_WCL\n.*?#endif\n','',s[a:b],flags=re.S)
-assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='54d50b6ca861761703bb92c508b0f9c953dae641f629f55e4bd02c2e24919325'
+assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='8b151b5f3138ac8368e88e3110fec6e0fd1be6819aa27a960e8b1b36e3fa9113'
 # iwx_rx_mpdu_mq: the next release adds only a read-only per-antenna signal tap (ITLAWDLChainRssi) after the RSSI,
 # and a read-only count of A-MSDU subframes with AWDL's BSSID inside the existing A-MSDU branch (ITLAWDLAmsduRx).
 # -itlrxdiag adds read-only counts of the frames already dropped as too short or failing hardware decryption.

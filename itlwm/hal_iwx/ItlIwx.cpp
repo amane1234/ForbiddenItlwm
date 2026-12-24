@@ -5522,21 +5522,24 @@ iwx_protect_session(struct iwx_softc *sc, struct iwx_node *in,
 
 int ItlIwx::
 iwx_schedule_protect_session(struct iwx_softc *sc, struct iwx_node *in,
-                    uint32_t duration)
+                    uint32_t duration_tu)
 {
     struct iwx_session_prot_cmd cmd = {
         .id_and_color =
             htole32(IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color)),
         .action = htole32(IWX_FW_CTXT_ACTION_ADD),
-        .duration_tu = htole32(duration * IEEE80211_DUR_TU),
+        .duration_tu = htole32(duration_tu),
     };
     int err;
     
     cmd.conf_id = IWX_SESSION_PROTECT_CONF_ASSOC;
     
     DPRINTFN(1, ("Add new session protection, duration %d TU\n",
-             htole32(cmd.duration_tu)));
+             duration_tu));
     
+    // Before the command: the firmware may say that the session failed while the command is still waiting. The flag stays
+    // after an error, which restarts the firmware.
+    sc->sc_flags |= IWX_FLAG_TE_ACTIVE;
     err = iwx_send_cmd_pdu(sc, iwx_cmd_id(IWX_SESSION_PROTECTION_CMD, IWX_MAC_CONF_GROUP, 0), 0, sizeof(cmd), &cmd);
     if (err)
         XYLog("Couldn't send the SESSION_PROTECTION_CMD %d\n", err);
@@ -5555,6 +5558,7 @@ iwx_cancel_session_protection(struct iwx_softc *sc, struct iwx_node *in)
     int err;
     
     DPRINTFN(1, ("Remove session protection\n"));
+    sc->sc_flags &= ~IWX_FLAG_TE_ACTIVE;
     
     err = iwx_send_cmd_pdu(sc, iwx_cmd_id(IWX_SESSION_PROTECTION_CMD, IWX_MAC_CONF_GROUP, 0), 0, sizeof(cmd), &cmd);
     if (err)
@@ -6276,8 +6280,18 @@ iwx_mac_ctxt_task(void *arg)
         return;
     }
     
+    // Joined, and a beacon has come: the radio no longer has to stay on this channel for the join. As Linux and OpenBSD,
+    // for both commands; AirDrop's listener and scans get their airtime back.
     if (!isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD))
         that->iwx_unprotect_session(sc, in);
+    else if (sc->sc_flags & IWX_FLAG_TE_ACTIVE) {
+        const int generation = sc->sc_generation;
+        (void)that->iwx_cancel_session_protection(sc, in);
+        if (generation != sc->sc_generation) {
+            splx(s);
+            return;
+        }
+    }
     
     // The first beacon brought the DTIM period the power management was waiting for.
     if (itlPsmWaitsDtim && ItlPower::dtimKnown(in->in_ni.ni_dtimperiod))
@@ -22468,7 +22482,8 @@ iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
 
     rate_n_flags = le32toh(notif->rate);
     notifver = iwx_lookup_notif_ver(sc, IWX_DATA_PATH_GROUP, IWX_TLC_MNG_UPDATE_NOTIF);
-    if (notifver < 3 || notifver == IWX_FW_CMD_VER_UNKNOWN) {
+    const bool oldFormat = notifver < 3 || notifver == IWX_FW_CMD_VER_UNKNOWN;
+    if (oldFormat) {
         iwx_rs_pretty_print_rate_v1(pretty_rate, sizeof(pretty_rate),
                                     rate_n_flags);
         rate_n_flags = iwx_new_rate_from_v1(rate_n_flags);
@@ -22488,13 +22503,22 @@ iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
     } else if (format == IWX_RATE_MCS_HT_MSK) {
         ni->ni_txmcs = IWX_RATE_HT_MCS_INDEX(rate_n_flags);
     } else {
-        uint8_t plcp = (rate_n_flags & IWX_RATE_LEGACY_RATE_MSK_V1);
         uint8_t rval = 0;
-        for (i = IWX_RATE_1M_INDEX; i < nitems(iwx_rates); i++) {
-            if (iwx_rates[i].plcp == plcp) {
-                rval = iwx_rates[i].rate;
-                break;
+        if (oldFormat) {
+            const uint8_t plcp = le32toh(notif->rate) & IWX_RATE_LEGACY_RATE_MSK_V1;
+            for (i = IWX_RATE_1M_INDEX; i < nitems(iwx_rates); i++) {
+                if (iwx_rates[i].plcp == plcp) {
+                    rval = iwx_rates[i].rate;
+                    break;
+                }
             }
+        } else {
+            // The number of the rate, not its PLCP code.
+            const struct ieee80211_rateset *legacy = format == IWX_RATE_MCS_LEGACY_OFDM_MSK ?
+                &ieee80211_std_rateset_11a : &ieee80211_std_rateset_11b;
+            const uint32_t ridx = rate_n_flags & IWX_RATE_LEGACY_RATE_MSK;
+            if (ridx < legacy->rs_nrates)
+                rval = legacy->rs_rates[ridx] & IEEE80211_RATE_VAL;
         }
         if (rval) {
             uint8_t rv;
@@ -22728,13 +22752,17 @@ iwx_auth(struct iwx_softc *sc)
      * session for a much longer time since the firmware will internally
      * create two events: a 300TU one with a very high priority that
      * won't be fragmented which should be enough for 99% of the cases,
-     * and another one (which we configure here to be 900TU long) which
+     * and another one (as long as we say here) which
      * will have a slightly lower priority, but more importantly, can be
      * fragmented so that it'll allow other activities to run.
+     * Linux asks for 900TU again before each frame of the join. We ask
+     * once, for as long as net80211 waits for the authentication and the
+     * association; the first beacon after the join ends it
+     * (iwx_mac_ctxt_task).
      */
     if (isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD)) {
         itlSpStarted = false;
-        err = iwx_schedule_protect_session(sc, in, duration);
+        err = iwx_schedule_protect_session(sc, in, 2 * IEEE80211_TRANS_WAIT * 1000000 / IEEE80211_DUR_TU);
         if (err == 0 && itlSpWaitWanted()) {
             // The start notification may already have come in while the command was acknowledged.
             if (!itlSpStarted)
@@ -29135,6 +29163,8 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_MLD_STA_DISABLE_TX_CMD):
             case IWX_REDUCE_TX_POWER_CMD:
             case IWX_WIDE_ID(IWX_PHY_OPS_GROUP, IWX_PER_CHAIN_LIMIT_OFFSET_CMD):
+            case IWX_WIDE_ID(IWX_SYSTEM_GROUP, IWX_SHARED_MEM_CFG_CMD):
+            case IWX_SHARED_MEM_CFG:
             case IWX_SCD_QUEUE_CFG: {
                 size_t pkt_len;
                 
@@ -29294,9 +29324,6 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_WIDE_ID(IWX_SYSTEM_GROUP, IWX_INIT_EXTENDED_CFG_CMD):
                 break;
                 
-            case IWX_WIDE_ID(IWX_SYSTEM_GROUP, IWX_SHARED_MEM_CFG_CMD):
-                break;
-                
             case IWX_WIDE_ID(IWX_REGULATORY_AND_NVM_GROUP,
                              IWX_NVM_ACCESS_COMPLETE):
                 break;
@@ -29415,6 +29442,9 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                     }
                     break;
                 }
+                // A late notice for a listener that is gone says nothing about the station, whose MAC context is 0.
+                if (le32toh(notif->mac_id) != 0)
+                    break;
                 if (le32toh(notif->start)) {
                     itlSpStarted = true;   // also on a failure: nothing more to wait for
                     wakeupOn(&itlSpIdent);
