@@ -1950,6 +1950,18 @@ iwx_lookup_cmd_ver(struct iwx_softc *sc, uint8_t grp, uint8_t cmd)
     return IWX_FW_CMD_VER_UNKNOWN;
 }
 
+// Whether this firmware has a command of the data path group (its version isn't 0): iwx_fw77.h.
+static bool
+iwx_data_path_cmd(const struct iwx_softc *sc, uint8_t cmd)
+{
+    for (int i = 0; i < sc->n_cmd_versions; i++) {
+        const struct iwx_fw_cmd_version *entry = &sc->cmd_versions[i];
+        if (entry->group == IWX_DATA_PATH_GROUP && entry->cmd == cmd)
+            return entry->cmd_ver != 0 && entry->cmd_ver != IWX_FW_CMD_VER_UNKNOWN;
+    }
+    return false;
+}
+
 uint8_t ItlIwx::
 iwx_lookup_notif_ver(struct iwx_softc *sc, uint8_t grp, uint8_t cmd)
 {
@@ -4081,6 +4093,7 @@ iwx_tx_ring_init(struct iwx_softc *sc, struct iwx_tx_ring *ring, int size)
         high_mark = 2;
     ring->hi_mark = ring->ring_count - high_mark;
     ring->queued = 0;
+    ring->fw_station = 0;
     ring->queued_bytes = 0;
     ring->cur = 0;
     ring->tail = 0;
@@ -4242,6 +4255,7 @@ iwx_reset_tx_ring(struct iwx_softc *sc, struct iwx_tx_ring *ring)
     //        ring->desc_dma.size, BUS_DMASYNC_PREWRITE);
     sc->qfullmsk.clear(ring->qid);
     ring->queued = 0;
+    ring->fw_station = 0;
     ring->queued_bytes = 0;
     ring->cur = 0;
     ring->tail = 0;
@@ -4775,6 +4789,7 @@ iwx_stop_device(struct iwx_softc *sc)
     
     iwx_disable_interrupts(sc);
     sc->sc_flags &= ~IWX_FLAG_USE_ICT;
+    sc->sc_fw_held.clear();
     
     iwx_disable_rx_dma(sc);
 #ifndef AIRPORT_VTD
@@ -4989,6 +5004,8 @@ iwx_enable_txq(struct iwx_softc *sc, int sta_id, int qid, int tid,
         err = EIO;
         goto out;
     }
+    ring->fw_station = uint8_t(sta_id + 1);
+    ring->fw_tid = uint8_t(tid);
 out:
     iwx_free_resp(sc, &hcmd);
     return err;
@@ -5329,6 +5346,8 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     iwx_reset_tx_ring(sc, &sc->txq[fwqid]);
     iwx_free_tx_ring(sc, &sc->txq[fwqid]);
     memcpy(&sc->txq[fwqid], ring, sizeof(*ring));
+    sc->txq[fwqid].fw_station = uint8_t(stationId + 1);
+    sc->txq[fwqid].fw_tid = uint8_t(tid);
 #ifdef AIRPORT_VTD
     delete ring;
 #endif
@@ -16616,7 +16635,26 @@ iwx_phy_ctxt_cmd_v3(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
     cmd.rxchain_info |= htole32(idle_cnt << IWX_PHY_RX_CHAIN_CNT_POS);
     cmd.rxchain_info |= htole32(active_cnt <<
                                 IWX_PHY_RX_CHAIN_MIMO_CNT_POS);
-    return iwx_send_cmd_pdu(sc, IWX_PHY_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+    if (iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD) != 4)
+        return iwx_send_cmd_pdu(sc, IWX_PHY_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+    // Version 4 has the same layout, but the antennas go in a command of their own, once the context is there.
+    const uint32_t rxChains = cmd.rxchain_info;
+    cmd.rxchain_info = 0;
+    const int err = iwx_send_cmd_pdu(sc, IWX_PHY_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+    if (err || action == IWX_FW_CTXT_ACTION_REMOVE)
+        return err;
+    return iwx_phy_send_rlc(sc, ctxt, rxChains);
+}
+
+int ItlIwx::
+iwx_phy_send_rlc(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt, uint32_t rxChains)
+{
+    struct iwx_rlc_config_cmd cmd;
+    
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.phy_id = htole32(ctxt->id);
+    cmd.rx_chain_info = rxChains;
+    return iwx_send_cmd_pdu(sc, iwx_cmd_id(IWX_RLC_CONFIG_CMD, IWX_DATA_PATH_GROUP, 2), 0, sizeof(cmd), &cmd);
 }
 
 int ItlIwx::
@@ -16710,7 +16748,8 @@ iwx_phy_ctxt_cmd(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
     // Any other context set up from here is 20 MHz.
     if (!awdlWide80Trying && action != IWX_FW_CTXT_ACTION_REMOVE)
         awdlWide80Live = false;
-    if (iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD) == 3)
+    const uint8_t phyVersion = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD);
+    if (phyVersion == 3 || phyVersion == 4)
         return iwx_phy_ctxt_cmd_v3(sc, ctxt, chains_static,
                                    chains_dynamic, action, apply_time);
     
@@ -16758,6 +16797,30 @@ iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *hcmd)
                 ItlIwx *that = (ItlIwx *)arg0;
                 return that->iwx_send_cmd((struct iwx_softc *)arg1, (struct iwx_host_cmd *)arg2);
             }, this, sc, hcmd);
+    }
+
+    if (hcmd->id == IWX_SCD_QUEUE_CFG && hcmd->len[0] == sizeof(struct iwx_tx_queue_cfg_cmd) &&
+        iwx_data_path_cmd(sc, IWX_MLD_SCD_QUEUE_CONFIG)) {
+        const struct iwx_tx_queue_cfg_cmd *old = (const struct iwx_tx_queue_cfg_cmd *)hcmd->data[0];
+        const bool enable = (old->flags & htole16(IWX_TX_QUEUE_CFG_ENABLE_QUEUE)) != 0;
+        struct iwx_mld_txq_cfg_cmd queue;
+        hcmd->resp_pkt = NULL;
+        if (!IwxFw77::queueCommand(&queue, enable, old->sta_id, old->tid, le32toh(old->cb_size),
+                                   le64toh(old->byte_cnt_addr), le64toh(old->tfdq_addr)))
+            return EINVAL;
+        // A queue that this station and TID still have (a Block Ack session that ended) has to go first.
+        if (enable) {
+            const int err = iwx_fw_queue_remove(sc, old->sta_id, old->tid);
+            if (err)
+                return err;
+        }
+        struct iwx_host_cmd translated = *hcmd;
+        translated.id = IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SCD_QUEUE_CONFIG);
+        translated.data[0] = &queue;
+        translated.len[0] = sizeof(queue);
+        const int err = iwx_send_cmd(sc, &translated);
+        hcmd->resp_pkt = translated.resp_pkt;
+        return err;
     }
 
     struct iwx_tx_ring *ring = &sc->txq[IWX_DQA_CMD_QUEUE];
@@ -16979,6 +17042,77 @@ out:
     return err;
 }
 
+// Firmware 77: ends the queue of a station's TID, if the firmware has one (iwx_fw77.h). The host's ring stays as it is.
+int ItlIwx::
+iwx_fw_queue_remove(struct iwx_softc *sc, unsigned station, unsigned tid)
+{
+    for (int qid = 0; qid < nitems(sc->txq); qid++) {
+        struct iwx_tx_ring *ring = &sc->txq[qid];
+        if (ring->fw_station != station + 1 || ring->fw_tid != tid)
+            continue;
+        const int generation = sc->sc_generation;
+        struct iwx_mld_txq_cfg_cmd cmd;
+        if (!IwxFw77::queueCommand(&cmd, false, station, tid, 0, 0, 0))
+            return EINVAL;
+        (void)iwx_flush_sta_tids(sc, int(station), uint16_t(1U << tid));
+        int err = generation == sc->sc_generation ?
+            iwx_send_cmd_pdu(sc, IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SCD_QUEUE_CONFIG), 0, sizeof(cmd), &cmd) :
+            ENXIO;
+        if (generation != sc->sc_generation)
+            return ENXIO;
+        if (err) {
+            XYLog("%s: could not end queue %d of station %u TID %u (error %d)\n", DEVNAME(sc), qid, station, tid, err);
+            return err;
+        }
+        ring->fw_station = 0;
+    }
+    return 0;
+}
+
+// Firmware 77: a station's queues, receive sessions and keys end before the station. Older firmware drops them with it.
+int ItlIwx::
+iwx_fw_station_release(struct iwx_softc *sc, unsigned station)
+{
+    const int generation = sc->sc_generation;
+    int err;
+    
+    if (station >= IwxFw77::Held::kStations)
+        return 0;
+    if (iwx_data_path_cmd(sc, IWX_MLD_SCD_QUEUE_CONFIG)) {
+        for (unsigned tid = 0; tid < 16; tid++)
+            if ((err = iwx_fw_queue_remove(sc, station, tid)))
+                return err;
+    }
+    if (iwx_data_path_cmd(sc, IWX_MLD_RX_BAID_CONFIG)) {
+        for (unsigned tid = 0; tid < 16; tid++) {
+            struct iwx_mld_rx_baid_cfg_cmd cmd;
+            if (!(sc->sc_fw_held.sessions[station] & (1U << tid)) ||
+                !IwxFw77::sessionCommand(&cmd, false, station, tid, 0, 0))
+                continue;
+            err = iwx_send_cmd_pdu(sc, IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_RX_BAID_CONFIG), 0, sizeof(cmd), &cmd);
+            if (generation != sc->sc_generation)
+                return ENXIO;
+            if (err)
+                return err;
+            sc->sc_fw_held.sessions[station] &= ~(1U << tid);
+        }
+    }
+    if (station == IWX_STATION_ID && iwx_data_path_cmd(sc, IWX_MLD_SEC_KEY)) {
+        for (unsigned slot = 0; slot < nitems(sc->sc_fw_held.keys); slot++) {
+            struct iwx_mld_sec_key_cmd cmd;
+            if (!sc->sc_fw_held.keys[slot] || !IwxFw77::keyRemove(&cmd, station, slot & 3, sc->sc_fw_held.keys[slot]))
+                continue;
+            err = iwx_send_cmd_pdu(sc, IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SEC_KEY), 0, sizeof(cmd), &cmd);
+            if (generation != sc->sc_generation)
+                return ENXIO;
+            if (err)
+                return err;
+            sc->sc_fw_held.keys[slot] = 0;
+        }
+    }
+    return 0;
+}
+
 int ItlIwx::
 iwx_send_cmd_pdu(struct iwx_softc *sc, uint32_t id, uint32_t flags,
                  uint16_t len, const void *data)
@@ -16990,6 +17124,11 @@ iwx_send_cmd_pdu(struct iwx_softc *sc, uint32_t id, uint32_t flags,
         .flags = flags,
     };
     
+    if (id == IWX_REMOVE_STA && len == sizeof(struct iwx_rm_sta_cmd)) {
+        const int err = iwx_fw_station_release(sc, ((const struct iwx_rm_sta_cmd *)data)->sta_id);
+        if (err)
+            return err;
+    }
     return iwx_send_cmd(sc, &cmd);
 }
 
@@ -17037,6 +17176,55 @@ iwx_send_cmd_pdu_status(struct iwx_softc *sc, uint32_t id, uint16_t len,
         .data = { data, },
     };
     
+    const struct iwx_add_sta_cmd *sta = (const struct iwx_add_sta_cmd *)data;
+    if (id == IWX_ADD_STA && len == sizeof(*sta) &&
+        (sta->modify_mask == IWX_STA_MODIFY_ADD_BA_TID || sta->modify_mask == IWX_STA_MODIFY_REMOVE_BA_TID) &&
+        iwx_data_path_cmd(sc, IWX_MLD_RX_BAID_CONFIG)) {
+        const bool start = sta->modify_mask == IWX_STA_MODIFY_ADD_BA_TID;
+        const uint8_t tid = start ? sta->add_immediate_ba_tid : sta->remove_immediate_ba_tid;
+        const int generation = sc->sc_generation;
+        struct iwx_mld_rx_baid_cfg_cmd session;
+        uint32_t answer = IWX_MLD_BAID_INVALID;
+        if (sta->sta_id >= IwxFw77::Held::kStations ||
+            !IwxFw77::sessionCommand(&session, start, sta->sta_id, tid, le16toh(sta->add_immediate_ba_ssn),
+                                     le16toh(sta->rx_ba_window)))
+            return EINVAL;
+        uint16_t *held = &sc->sc_fw_held.sessions[sta->sta_id];
+        const auto end = [&]() -> int {
+            struct iwx_mld_rx_baid_cfg_cmd remove;
+            if (!IwxFw77::sessionCommand(&remove, false, sta->sta_id, tid, 0, 0))
+                return EINVAL;
+            const int err = iwx_send_cmd_pdu(sc, IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_RX_BAID_CONFIG), 0,
+                                             sizeof(remove), &remove);
+            if (!err && generation == sc->sc_generation)
+                *held &= ~uint16_t(1U << tid);
+            return generation != sc->sc_generation ? ENXIO : err;
+        };
+        // One the driver gave up without telling the firmware would make a second one for the TID.
+        if (start && (*held & (1U << tid))) {
+            const int err = end();
+            if (err)
+                return err;
+        }
+        if (!start && !(*held & (1U << tid))) {
+            *status = IwxFw77::sessionStatus(false, 0);
+            return 0;
+        }
+        cmd.id = IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_RX_BAID_CONFIG);
+        cmd.data[0] = &session;
+        cmd.len[0] = sizeof(session);
+        const int err = iwx_send_cmd_status(sc, &cmd, &answer);
+        if (err || generation != sc->sc_generation)
+            return err;
+        *status = IwxFw77::sessionStatus(start, answer);
+        if (start) {
+            *held |= uint16_t(1U << tid);
+            if (*status == IwxFw77::kAddStaBaFailure)   // a number the driver has no place for
+                return end();
+        } else
+            *held &= ~uint16_t(1U << tid);
+        return 0;
+    }
     return iwx_send_cmd_status(sc, &cmd, status);
 }
 
@@ -19609,7 +19797,7 @@ iwx_umac_scan_size(struct iwx_softc *sc)
     
     if (scan_ver == 12)
         return sizeof(iwx_scan_req_umac_v12);
-    else if (scan_ver == 14)
+    else if (scan_ver == 14 || scan_ver == 15)   // 15 names one reserved byte: more flags, none of them used here
         return sizeof(iwx_scan_req_umac_v14);
     
     if (isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_ADAPTIVE_DWELL_V2))
@@ -19742,7 +19930,7 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
     
     if (scan_ver == 12)
         return iwx_umac_scan_v12(sc, bgscan);
-    else if (scan_ver == 14)
+    else if (scan_ver == 14 || scan_ver == 15)
         return iwx_umac_scan_v14(sc, bgscan);
     
     req_len = iwx_umac_scan_size(sc);
@@ -25698,6 +25886,29 @@ iwx_set_key(struct ieee80211com *ic, struct ieee80211_node *ni,
         return (ieee80211_set_key(ic, ni, k));
     }
     
+    if (iwx_data_path_cmd(sc, IWX_MLD_SEC_KEY)) {
+        const uint32_t flags = IwxFw77::keyFlags((k->k_flags & IEEE80211_KEY_GROUP) != 0,
+                                                 ni && (ni->ni_flags & IEEE80211_NODE_MFP));
+        const uint32_t id = IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SEC_KEY);
+        uint8_t *held = &sc->sc_fw_held.keys[IwxFw77::Held::keySlot(k->k_id, flags)];
+        struct iwx_mld_sec_key_cmd key;
+        int err;
+        // The old key with this number first, as mac80211 does when a key is replaced.
+        if (*held && IwxFw77::keyRemove(&key, IWX_STATION_ID, k->k_id, *held)) {
+            err = that->iwx_send_cmd_pdu(sc, id, IWX_CMD_ASYNC, sizeof(key), &key);
+            if (err)
+                return err;
+            *held = 0;
+        }
+        if (!IwxFw77::keyAdd(&key, IWX_STATION_ID, k->k_id, flags, k->k_key, k->k_len, k->k_tsc))
+            return EINVAL;
+        err = that->iwx_send_cmd_pdu(sc, id, IWX_CMD_ASYNC, sizeof(key), &key);
+        if (!err)
+            *held = uint8_t(flags);
+        explicit_bzero(&key, sizeof(key));
+        return err;
+    }
+    
     memset(&cmd, 0, sizeof(cmd));
     
     cmd.common.key_flags = htole16(IWX_STA_KEY_FLG_CCM |
@@ -25736,6 +25947,18 @@ iwx_delete_key(struct ieee80211com *ic, struct ieee80211_node *ni,
     if (k->k_cipher != IEEE80211_CIPHER_CCMP) {
         /* Fallback to software crypto for other ciphers. */
         ieee80211_delete_key(ic, ni, k);
+        return;
+    }
+    
+    if (iwx_data_path_cmd(sc, IWX_MLD_SEC_KEY)) {
+        const uint32_t flags = IwxFw77::keyFlags((k->k_flags & IEEE80211_KEY_GROUP) != 0, false);
+        uint8_t *held = &sc->sc_fw_held.keys[IwxFw77::Held::keySlot(k->k_id, flags)];
+        struct iwx_mld_sec_key_cmd key;
+        // Nothing to do for a key that went with its station.
+        if (*held && IwxFw77::keyRemove(&key, IWX_STATION_ID, k->k_id, *held) &&
+            that->iwx_send_cmd_pdu(sc, IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SEC_KEY), IWX_CMD_ASYNC,
+                                   sizeof(key), &key) == 0)
+            *held = 0;
         return;
     }
     
@@ -30161,8 +30384,17 @@ iwx_preinit(struct iwx_softc *sc)
             sc->sc_pcitag->setProperty("ItlwmFirmwareStartFailures", tries, 32);
             sc->sc_pcitag->setProperty("ItlwmFirmwareStartError", uint32_t(err), 32);
         }
-        if (!FirmwareStart::tryAgain(err, tries, false))
+        if (!FirmwareStart::tryAgain(err, tries, false)) {
+            // -itlwmfw77 on a card that doesn't start with it: back to the firmware that is known to work.
+            if (err && !strcmp(sc->sc_fwname, "iwlwifi-cc-a0-77.ucode")) {
+                XYLog("%s: %s doesn't start, using version 68\n", DEVNAME(sc), sc->sc_fwname);
+                sc->sc_fwname = "iwlwifi-cc-a0-68.ucode";
+                sc->sc_fw.fw_status = IWX_FW_STATUS_NONE;
+                tries = 0;
+                continue;
+            }
             break;
+        }
     }
     if (err)
         return err;
@@ -30416,6 +30648,12 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
           device, subsystem_device,
           sc->sc_hw_rev, sc->sc_hw_rf_id, sc->sc_cfg->fwname);
     sc->sc_fwname = sc->sc_cfg->fwname;
+    {
+        // -itlwmfw77: the firmware Linux and OpenBSD run on the AX200 now, instead of 68 (iwx_fw77.h).
+        uint32_t dummy = 0;
+        if (PE_parse_boot_argn("-itlwmfw77", &dummy, sizeof(dummy)) && !strcmp(sc->sc_fwname, "iwlwifi-cc-a0-68.ucode"))
+            sc->sc_fwname = "iwlwifi-cc-a0-77.ucode";
+    }
     sc->sc_device_family = sc->sc_cfg->device_family;
     sc->sc_integrated = sc->sc_cfg_params->integrated;
     sc->sc_ltr_delay = sc->sc_cfg_params->ltr_delay;

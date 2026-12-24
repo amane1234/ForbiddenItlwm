@@ -123,6 +123,7 @@
 #include <sys/kpi_mbuf.h>
 
 #include "if_iwxreg.h"
+#include "iwx_fw77.h"
 #include "if_iwxvar.h"
 #include <sys/pcireg.h>
 
@@ -427,6 +428,9 @@ public:
     void    iwx_toggle_tx_ant(struct iwx_softc *sc, uint8_t *ant);
     void    iwx_tx_update_byte_tbl(struct iwx_softc *, struct iwx_tx_ring *, int, uint16_t, uint16_t);
     int    iwx_tx(struct iwx_softc *, mbuf_t, struct ieee80211_node *, int, int = -1);
+    int    iwx_fw_queue_remove(struct iwx_softc *, unsigned, unsigned);
+    int    iwx_fw_station_release(struct iwx_softc *, unsigned);
+    int    iwx_phy_send_rlc(struct iwx_softc *, struct iwx_phy_ctxt *, uint32_t);
     mbuf_t iwx_encap_amsdu(struct iwx_softc *, struct _ifnet *, mbuf_t, struct ieee80211_node **, int *);
     int iwx_tx_monitor_frame(struct iwx_softc *, mbuf_t, struct ieee80211_node *);
     int iwx_tx_monitor_burst(struct iwx_softc *, mbuf_t, struct ieee80211_node *);

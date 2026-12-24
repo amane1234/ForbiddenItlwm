@@ -149,6 +149,7 @@ struct iwx_tx_ring {
     int cur = 0;
     int tail = 0;
     uint32_t map_size = 0;
+    uint8_t fw_station = 0, fw_tid = 0;
     iwx_dma_info desc_dma, bc_tbl, cmd_dma;
     iwx_tfh_tfd *desc = nullptr;
     iwx_device_cmd *cmd = nullptr;

@@ -3471,6 +3471,17 @@ struct iwx_phy_context_cmd_v1 {
  * @dsp_cfg_flags: set to 0
  * @reserved: reserved to align to 64 bit
  */
+/* The receive antennas of a PHY context, a command of their own since PHY_CONTEXT_CMD version 4. */
+#define IWX_RLC_CONFIG_CMD    0x08
+struct iwx_rlc_config_cmd {
+    uint32_t phy_id;
+    uint32_t rx_chain_info; /* IWX_PHY_RX_CHAIN_* */
+    uint32_t reserved1;
+    uint32_t sad[4]; /* single antenna diversity, not used */
+    uint8_t flags;
+    uint8_t reserved2[3];
+} __packed; /* RLC_CONFIG_CMD_API_S_VER_2 */
+
 struct iwx_phy_context_cmd {
     /* COMMON_INDEX_HDR_API_S_VER_1 */
     uint32_t id_and_color;

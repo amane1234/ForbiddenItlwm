@@ -81,6 +81,7 @@ struct iwx_tx_data {
 };
 struct iwx_tx_ring {
     uint32_t queued_bytes = 0;
+    uint8_t fw_station = 0, fw_tid = 0;
     int qid = 0;
     int ring_count = 0;
     int queued = 0;
