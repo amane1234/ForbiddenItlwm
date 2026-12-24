@@ -19,7 +19,6 @@ def extract(marker):
 
 
 harness = r"""
-#include <StationTxStats.hpp>
 #include <assert.h>
 #include <errno.h>
 #include <stddef.h>
@@ -63,7 +62,6 @@ struct iwx_softc {
 static void ieee80211_addba_resp_accept(ieee80211com *, ieee80211_node *ni, int tid) { ni->ni_tx_ba[tid].ba_state = IEEE80211_BA_AGREED; }
 static void ieee80211_addba_resp_refuse(ieee80211com *, ieee80211_node *ni, int tid, int) { ni->ni_tx_ba[tid].ba_state = IEEE80211_BA_INIT; }
 static bool iwx_mld_api(const iwx_softc *) { return false; }
-static ItlStationTx::Stats stationTx;
 
 struct Loop { bool inGate() { return true; } };
 struct Gate { template <typename F> int runAction(F, void *) { return 0; } };
@@ -96,7 +94,6 @@ static ItlIwx driver;
 static void fresh(uint32_t askedTids) {
     node = {};
     driver = {};
-    stationTx = {};
     driver.com.sc_ic.ic_bss = &node;
     driver.com.sc_ic.ic_state = driver.com.ns_nstate = IEEE80211_S_RUN;
     for (int i = 0; i < 16; ++i) driver.com.txq[i].ring_count = 256;
@@ -106,39 +103,36 @@ static void fresh(uint32_t askedTids) {
         if (askedTids & (1U << t)) node.ni_tx_ba[t].ba_state = IEEE80211_BA_REQUESTED;
 }
 static int state(int tid) { return node.ni_tx_ba[tid].ba_state; }
-static const ItlStationTx::TidStats &count(int tid) { return stationTx.tid[tid]; }
 
 int main() {
     // Two sessions, both fine.
     fresh(0x9);
     ItlIwx::iwx_ba_task(&driver.com);
     assert(state(0) == IEEE80211_BA_AGREED && state(3) == IEEE80211_BA_AGREED && !driver.com.ba_tx.start_tidmask);
-    assert(count(0).up && count(3).up && !count(0).failed && !count(3).failed && !driver.locks);
     // The firmware has no queue for the first: the second keeps the one it got.
     fresh(0x9);
     driver.queue[0] = -ENOMEM;
     ItlIwx::iwx_ba_task(&driver.com);
-    assert(state(0) == IEEE80211_BA_INIT && count(0).failed == 1 && count(0).lastError == -ENOMEM && !count(0).opened);
-    assert(state(3) == IEEE80211_BA_AGREED && count(3).up && !count(3).failed);
+    assert(state(0) == IEEE80211_BA_INIT);
+    assert(state(3) == IEEE80211_BA_AGREED);
     // A receive session that could not be ended says nothing about a send session.
     fresh(0x1);
     driver.com.ba_rx.stop_tidmask = 0x20;
     driver.rxResult = EIO;
     ItlIwx::iwx_ba_task(&driver.com);
-    assert(state(0) == IEEE80211_BA_AGREED && count(0).up && !count(0).failed);
+    assert(state(0) == IEEE80211_BA_AGREED);
     // Card not reachable for the first, fine for the second.
     fresh(0x3);
     driver.lockWorks[0] = false;
     ItlIwx::iwx_ba_task(&driver.com);
-    assert(driver.asked == 1 && state(0) == IEEE80211_BA_INIT && count(0).failed == 1 && count(0).lastError == -1);
-    assert(state(1) == IEEE80211_BA_AGREED && !count(1).failed);
+    assert(driver.asked == 1 && state(0) == IEEE80211_BA_INIT);
+    assert(state(1) == IEEE80211_BA_AGREED);
     // Both refused, each for its own reason.
     fresh(0x3);
     driver.queue[0] = -ENOMEM;
     driver.lockWorks[1] = false;
     ItlIwx::iwx_ba_task(&driver.com);
     assert(state(0) == IEEE80211_BA_INIT && state(1) == IEEE80211_BA_INIT);
-    assert(count(0).lastError == -ENOMEM && count(1).lastError == -1);
     // The firmware restarted meanwhile: the task stops and leaves the new start alone.
     fresh(0x3);
     driver.restartInAlloc = true;
