@@ -130,7 +130,7 @@ subprocess.run(["python3", str(root / "tests/awdl_scan_visibility.py")], check=T
 # macOS (a newer one, such as a CI runner after an update) there is nothing to compare with: say so and go on.
 build = subprocess.check_output(["sw_vers", "-buildVersion"], text=True).strip()
 pattern_args = {"25G241": ["--set", "2671"], "25G332": ["--set", "2672"], "25G342": ["--set", "2673"],
-                "25G429": ["--set", "2674"],
+                "25G429": ["--set", "2674"], "25G450": ["--set", "2674"],
                 **{sequoia: ["--target", "sequoia"] for sequoia in ("24H23", "24H32", "24H232", "24H241")}}.get(build)
 if pattern_args is None:
     print("SKIPPED: the BTLEAdvFixup patterns were not made for this macOS build (" + build + ")", flush=True)
