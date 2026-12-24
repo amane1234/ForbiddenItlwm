@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * AWDL's contexts on the MLD firmware API. Written for Meteor Lake (iwlwifi-ma-b0-gf-a0-83), here for firmware 77 of
- * the AX200 and AX201 with -itlwmfw77 -itlwmmld.
+ * the AX200 and AX201 with firmware 77.
  *
  * The AWDL engine describes its listener, handles and peers with the older commands: MAC_CONTEXT, BINDING,
  * ADD_STA and REMOVE_STA. This firmware has none of them. Here each one becomes MAC_CONFIG, LINK_CONFIG,

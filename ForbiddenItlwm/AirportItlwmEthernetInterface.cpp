@@ -11,6 +11,7 @@
 
 #include <sys/_if_ether.h>
 #include <net80211/ieee80211_var.h>
+#include <ItlTxOffload.hpp>
 #ifdef AIRPORT_WCL
 #include <IOKit/IOCommandGate.h>
 extern IOCommandGate *_fCommandGate;
@@ -85,6 +86,10 @@ attachToDataLinkLayer( IOOptionBits options, void *parameter )
 #else
     isAttach = true;
 #endif
+    if (ret == kIOReturnSuccess && getController() && (getController()->getFeatures() & kIONetworkFeatureTSOIPv4)) {
+        ifnet_set_tso_mtu(getIfnet(), AF_INET, ItlTxOffload::kTsoBytes);
+        ifnet_set_tso_mtu(getIfnet(), AF_INET6, ItlTxOffload::kTsoBytes);
+    }
     return ret;
 }
 

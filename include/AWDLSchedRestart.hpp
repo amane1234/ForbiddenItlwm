@@ -18,7 +18,7 @@ namespace ItlAWDL {
 // fault: 1 a TX stall, 3 a failed state change, 4 a command timeout, 5 critical temperature, 7 and 9 a fatal firmware
 // error, 8 and 11 a hardware error.
 constexpr bool isFaultRestartSite(unsigned site) {
-    return site != 2 && site != 6 && site != 10 && site != 12;
+    return site != 2 && site != 5 && site != 6 && site != 10 && site != 12;   // 5: the card was too hot
 }
 
 constexpr unsigned kSchedFaultsInWindow = 3;

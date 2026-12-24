@@ -36,7 +36,7 @@ assert "bssAmsduBig = bssAmsduTx && stationId == IWX_STATION_ID && tid != IWX_MG
 assert "bigMapsFit(sc->sc_dmat->freeBytes(), uint32_t(ring->ring_count))" in tvqm_fn
 assert "const bool staAmsdu = monitorQueue < 0" in tx_fn and "awdlAmsduFrame || staAmsdu" in tx_fn
 assert "bssAmsduTx ? that->iwx_encap_amsdu(sc, ifp, m, &ni, &nsubf) :" in start_fn
-assert "lockPrepend(nx)" in encap_fn
+assert "iwx_tx_unget(sc, nx)" in encap_fn
 assert "peek()" not in encap_fn, "iwx_encap_amsdu must use lockDequeue/lockPrepend, never unlocked peek()"
 
 harness = r"""
@@ -118,6 +118,7 @@ struct TestMbuf {
     size_t pkthdrLen = 0;
     uint32_t flags = MBUF_PKTHDR;
     int tid = 0;
+    bool cardSum = false;       // the card fills in its checksum
 };
 using mbuf_t = TestMbuf *;
 
@@ -233,6 +234,11 @@ static size_t ieee80211_get_hdrlen(const ieee80211_frame *wh) {
     return ieee80211_has_qos(wh) ? sizeof(ieee80211_qosframe) : sizeof(ieee80211_frame);
 }
 static int ieee80211_classify(ieee80211com *, mbuf_t m) { return m->tid; }
+// tests/tx_offload.py has the driver's own
+static bool iwx_tx_wants_checksum(mbuf_t m) { return m->cardSum; }
+static mbuf_t iwx_tx_next(iwx_softc *, _ifnet *ifp) { return ifq_dequeue(&ifp->if_snd); }
+static FakeQueue *unget;
+static void iwx_tx_unget(iwx_softc *, mbuf_t m) { unget->lockPrepend(m); }
 static ieee80211_key testKey;
 static ieee80211_key *ieee80211_get_txkey(ieee80211com *, const ieee80211_frame *, ieee80211_node *) {
     testKey.k_cipher = encapCipher;
@@ -307,6 +313,7 @@ int main() {
     sc.txq[5].map_size = ItlBssAmsdu::kBaMapSize;
 
     FakeQueue fq;
+    unget = &fq;
     NetStat ns;
     _ifnet ifp = {{&fq}, &ns};
     ieee80211_node *ni = nullptr;
@@ -446,6 +453,26 @@ int main() {
     assert(r && nsubf == 8 && fq.q.size() == 2 && fq.q[0]->data[5] == 9 && bssAmsduTxMaxSubf == 8);
     mbuf_freem(r);
     while (!fq.q.empty()) { mbuf_freem(fq.q.front()); fq.q.pop_front(); }
+
+    // 8. The card fills in the checksums of all packets in a frame or of none, and then the IP headers' too: their field
+    //    is 0. (The payload is the packet's number, the IP header's checksum at 10.)
+    auto sums = [&](uint8_t tag, bool card) { mbuf_t m = makeEth(tag, 100); m->cardSum = card; return m; };
+    fq.q.push_back(sums(2, true)); fq.q.push_back(sums(3, false)); fq.q.push_back(sums(4, false));
+    r = drv.iwx_encap_amsdu(&sc, &ifp, sums(1, true), &ni, &nsubf);
+    assert(r && nsubf == 2 && r->cardSum && fq.q.size() == 2 && fq.q[0]->data[5] == 3);
+    flat = flatten(r);
+    for (size_t i = 0; i < 2; ++i) {
+        const size_t ip = 26 + i * (14 + 108 + 2) + 14 + 8;
+        for (size_t k = 0; k < 100; ++k)
+            assert(flat[ip + k] == (k == 10 || k == 11 ? 0 : i + 1));
+    }
+    mbuf_freem(r);
+    mbuf_t plain = fq.q.front(); fq.q.pop_front();
+    r = drv.iwx_encap_amsdu(&sc, &ifp, plain, &ni, &nsubf);
+    assert(r && nsubf == 2 && !r->cardSum && fq.q.empty());
+    flat = flatten(r);
+    assert(flat[26 + 22 + 10] == 3 && flat[26 + 124 + 22 + 10] == 4);
+    mbuf_freem(r);
 
     printf("BSS A-MSDU driver packing & off-isolation: passed (host only)\n");
     return 0;

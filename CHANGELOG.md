@@ -19,10 +19,10 @@
 - **More Wi-Fi 6 capabilities are announced to the router:** beamforming, STBC, dual carrier modulation and punctured channels, as Linux does. `-itlwmhebasic` goes back.
 - **Longer receive groups:** up to 256 frames at a time from a Wi-Fi 6 router instead of 64, and frames of up to 11454 bytes instead of 3895. `-itlwmrxba64` goes back.
 - **Lower ping during uploads:** at most 12 ms of packets wait in the card, instead of up to 2.5 MB. `itlwm_txlimit=N` sets another limit, 0 turns it off.
-- **Firmware 77 for the AX200**, opt-in with `-itlwmfw77`: the version Linux and OpenBSD use now. Everything else stays on 68. Its new commands' answers are taken now (without that neither Wi-Fi nor AirDrop worked with it), and an AirDrop peer that leaves while its queue or Block Ack session is being set up has both ended before its station.
+- **Firmware 77 for the AX200**, now the default: the version Linux and OpenBSD use. Everything else stays on 68. The driver goes back to 68 by itself if it doesn't start, keeps failing or no join works; `-itlwmfw68` does it from the start. Its new commands' answers are taken now (without that neither Wi-Fi nor AirDrop worked with it), and an AirDrop peer that leaves while its queue or Block Ack session is being set up has both ended before its station.
 - The BIOS transmit power limits no longer delay each start of the firmware by a second: the command's answer wasn't taken.
-- **AX201 on Comet Lake boards:** `-itlwmfw77` works for it too, with its own firmware file.
-- **AirDrop and Wi-Fi with the MLD commands** on firmware 77, opt-in with `-itlwmfw77 -itlwmmld`: upstream's Meteor Lake code for AirDrop's contexts and stations, on the AX200 and AX201. After three firmware faults the driver goes back to the older commands.
+- **AX201 on Comet Lake boards:** firmware 77 for it too, with its own firmware file.
+- **AirDrop and Wi-Fi with the MLD commands** on firmware 77, now the default (`-itlwmnomld` turns it off): upstream's Meteor Lake code for AirDrop's contexts and stations, on the AX200 and AX201. After three firmware faults or six failed joins the driver goes back to the older commands.
 - **The BIOS's power corrections per region** (ACPI WGDS) are sent after its transmit power limits, as Linux does. Without them the plain limits applied in every country. `ItlwmBiosPower` on the card's PCI device shows which tables the BIOS has; `-itlwmnosar` turns both off. Tahoe and Sequoia builds.
 - **Moving between access points**, opt-in with `-itlwmroam`: 802.11v requests to move are followed and answered, 802.11k neighbor lists shorten the search, and on Sequoia and Tahoe the driver moves by itself, which it didn't before because macOS names one access point per join. 802.11r isn't part of it.
 
@@ -30,6 +30,10 @@
 - **AirDrop's listener rests while nothing uses it.** It kept the radio awake the whole time, so the firmware's power management never came on with AirDrop there, which is the default. Now it goes 30 s after macOS turned AWDL off and comes back when macOS turns it on. `-itlwmnoawdlrest` keeps it there.
 - **One receive antenna while idle** (dynamic SM power save, Linux's default with power saving). `-itlwmnosmps` turns it off.
 - **Beacons with less power:** with the power management the firmware may receive a router's 1 and 6 Mbit/s beacons in its low-power mode. `-itlwmnolprx` turns it off.
+- **The card fills in TCP and UDP checksums** of packets it sends. `-itlwmnotxcsum` turns it off, and the driver does by itself if nobody answers such packets.
+- **TCP data is handed over 16 KB at a time** and cut into packets by the driver (TSO, done as in iwlwifi), so macOS's network code runs less often during uploads. `-itlwmnotso` turns it off.
+- **The radio wakes for every DTIM beacon again**, as with Linux while the computer is awake. Sleeping through several was the default for a while and lost Bonjour and ARP frames; `-itlwmdtimskip` brings it back.
+- **After the critical temperature the card starts again after 5 seconds.** It stayed off until Wi-Fi was turned off and on.
 - **The card's checksums are used:** macOS no longer adds up every downloaded packet again. `-itlwmnorxcsum` turns it off.
 - **Longer uploads per transmission on 2.4 GHz with Wi-Fi 6:** up to 512 KB instead of 64 KB, as much as the router says it takes. With every router the limits are now the ones it announces, for the length and for the gap between frames; the gap was always the Mac's own.
 
@@ -56,7 +60,7 @@
 - **BTLEAdvFixup:** a running device search is ended before a classic Bluetooth connection (headphones that needed several clicks).
 - **Larger A-MSDUs to the router** (upstream's `-itlwmamsdutx`, on by default here; `-itlwmnoamsdu` turns it off): up to 8 packets per frame instead of 2. The fork read the router's maximum MPDU length after it was lowered to the driver's own, so it was always 3895 on 5 GHz. It now keeps the router's own value, and Wi-Fi send queues get 12 KB buffers while 12 MB of the DMA pool stays free. An HT-only router's limit is sent to the firmware as 4095 instead of 7935, and A-MSDU is only offered with firmware that supports checksum offload, both as iwlwifi. New counters: `ITLBssAmsduTx`.
 - `tw` and `tr` in `tools/compat/awdl_timeline.sh` show the width and rate AirDrop frames were sent at, from the card's block-ack reports. They came from the firmware's rate notices, which could still say 20 MHz while frames went out at 80.
-- Not ported: Meteor Lake support (its MLD commands are, see `-itlwmmld`), AirDrop on the older iwm cards. [docs/UPSTREAM.md](docs/UPSTREAM.md) lists every upstream commit and what became of it.
+- Not ported: Meteor Lake support (its MLD commands are, see `-itlwmnomld`), AirDrop on the older iwm cards. [docs/UPSTREAM.md](docs/UPSTREAM.md) lists every upstream commit and what became of it.
 
 ## 0.7.0-beta.4
 

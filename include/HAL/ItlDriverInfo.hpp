@@ -34,6 +34,9 @@ public:
     virtual const char *getFirmwareCountryCode() = 0;
 
     virtual uint32_t getTxQueueSize() = 0;
+
+    // Whether macOS may leave TCP and UDP checksums to the card (ItlTxOffload.hpp).
+    virtual bool fillsChecksums() { return false; }
 };
 
 #endif /* ItlDriverInfo_h */

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Firmware 77 (-itlwmfw77): the driver's old commands arrive as the ones that firmware has, and everything a station had
+"""Firmware 77: the driver's old commands arrive as the ones that firmware has, and everything a station had
 in the firmware ends before the station. Production code of ItlIwx.cpp against a firmware that keeps count, under ASan;
 and with firmware 68 not a byte changes."""
 from pathlib import Path
@@ -127,7 +127,13 @@ static void ieee80211_delete_key(ieee80211com *, ieee80211_node *, ieee80211_key
 struct iwx_softc {
     ieee80211com sc_ic; int sc_generation = 1, n_cmd_versions = 0; iwx_fw_cmd_version cmd_versions[8];
     IwxFw77::Held sc_fw_held = {};
+    struct { bool wanted; IwxFw77::Trial trial; } sc_mld = {};
+    const char *sc_fwname = nullptr; struct { int fw_status; } sc_fw = {};
+    struct Tag { void setProperty(const char *, const char *) {} } tag, *sc_pcitag = &tag;
 };
+#define IWX_FW_STATUS_NONE 0
+static uint32_t itlFwFaultRestarts;
+// STEP_BACK
 
 // The firmware: what it was told, and what it holds. It stops (fault) where the real one asserts.
 struct Firmware {
@@ -274,6 +280,29 @@ int main() {
     assert(!strcmp(IwxFw77::counterpart("iwlwifi-cc-a0-77.ucode", false), "iwlwifi-cc-a0-68.ucode"));
     assert(!IwxFw77::counterpart("iwlwifi-cc-a0-68.ucode", false) && !IwxFw77::counterpart("iwlwifi-so-a0-gf-a0-68.ucode", true) &&
            !IwxFw77::counterpart(nullptr, true));
+    // Steps back: three faults, or six joins of which none worked. A join that worked settles the second for good.
+    {
+        IwxFw77::Trial t; t.begin(5);
+        assert(!t.failed(5) && !t.failed(7) && t.failed(8));
+        for (int i = 0; i < 6; i++) assert(!t.failed(5) && t.join());
+        assert(!t.join() && t.failed(5));
+        t.begin(6);
+        assert(!t.failed(8) && t.join() && t.failed(9));
+        t.worked = true;
+        for (int i = 0; i < 100; i++) assert(t.join());
+        assert(!t.failed(8) && t.failed(9));
+    }
+    // iwx_fw77_step_back(): MLD commands, older commands, firmware 68, and no further
+    {
+        iwx_softc s = {}; s.sc_fwname = "iwlwifi-QuZ-a0-hr-b0-77.ucode"; s.sc_mld.wanted = true; s.sc_mld.trial.begin(0);
+        itlFwFaultRestarts = 2; iwx_fw77_step_back(&s); assert(s.sc_mld.wanted);
+        itlFwFaultRestarts = 3; iwx_fw77_step_back(&s); assert(!s.sc_mld.wanted && strstr(s.sc_fwname, "77"));
+        iwx_fw77_step_back(&s); assert(strstr(s.sc_fwname, "77"));
+        for (int i = 0; i < 7; i++) s.sc_mld.trial.join();
+        s.sc_fw.fw_status = 2; iwx_fw77_step_back(&s); assert(strstr(s.sc_fwname, "68") && s.sc_fw.fw_status == IWX_FW_STATUS_NONE);
+        itlFwFaultRestarts = 99; s.sc_fw.fw_status = 2; iwx_fw77_step_back(&s); assert(strstr(s.sc_fwname, "68") && s.sc_fw.fw_status == 2);
+        itlFwFaultRestarts = 0;
+    }
     uint32_t status;
     ieee80211_node ni;
     boot(true);
@@ -373,7 +402,8 @@ int main() {
     puts("firmware 77 commands: passed (host only)");
 }
 """
-code = program.replace("// DATA_PATH", function("iwx_data_path_cmd", "static")).replace("// TRANSLATION", translation).replace(
+at = source.index("static void\niwx_fw77_step_back(")
+code = program.replace("// STEP_BACK", source[at:source.index("\n}\n", at) + 3]).replace("// DATA_PATH", function("iwx_data_path_cmd", "static")).replace("// TRANSLATION", translation).replace(
     "// FUNCTIONS", "\n".join(function(n) for n in ("iwx_fw_queue_remove", "iwx_fw_station_release", "iwx_send_cmd_pdu",
                                                     "iwx_send_cmd_pdu_status", "iwx_set_key", "iwx_delete_key")))
 with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-fw77-") as directory:

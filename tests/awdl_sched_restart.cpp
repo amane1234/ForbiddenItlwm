@@ -11,7 +11,7 @@ int main() {
     uint64_t at = 0;
     // Only 2, 6, 10 and 12 are not faults.
     for (unsigned site = 0; site < 16; ++site, ++cases)
-        assert(isFaultRestartSite(site) == !(site == 2 || site == 6 || site == 10 || site == 12));
+        assert(isFaultRestartSite(site) == !(site == 2 || site == 5 || site == 6 || site == 10 || site == 12));
     {
         // 2026-11-27: two joins, then a crash at the third join, then a join: the joins are free.
         SchedFaultPolicy p;

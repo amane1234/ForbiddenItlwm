@@ -252,7 +252,7 @@ int main(int, char **argv) {
         check(image, IWX_DEVICE_FAMILY_22000, name, 0);
         assert(ported::driver.com.sc_fw.fw_status == IWX_FW_STATUS_DONE);
     }
-    // The AX200's and AX201's newer ones (-itlwmfw77), which have records the driver doesn't know
+    // The AX200's and AX201's newer ones (77), which have records the driver doesn't know
     for (const char *name : {"cc-a0-77", "QuZ-a0-hr-b0-77"}) {
         check(load(firmware + name + ".ucode"), IWX_DEVICE_FAMILY_22000, name, 0);
         assert(ported::driver.com.sc_fw.fw_status == IWX_FW_STATUS_DONE && ported::driver.com.n_cmd_versions == 192);

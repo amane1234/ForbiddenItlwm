@@ -23,7 +23,7 @@ Each of these is on by default now, was never run on a card, and can be turned o
 | Sharing the 2.4 GHz antenna with Bluetooth (AX cards) | `-itlwmnobtcoex` | Bluetooth music during a large download on 2.4 GHz: dropouts and speed with and without it, and that the speed comes back when the music stops | `ITLBtCoexState` in the I/O Registry |
 | A-MSDU to the router, up to 8 packets per frame | `-itlwmnoamsdu` | Upload speed (iperf3) with and without it, AirDrop during an upload (they share the DMA pool), and that no firmware error follows | `ITLBssAmsduTx` in the I/O Registry |
 
-Also unchecked: DTIM skipping, on by default since this change (`-itlwmnodtimskip` turns it off), and the 30 s link-quality interval (`itlwm_lqmint=0` goes back to the old rule).
+Also unchecked: checksums and TCP segmentation when sending (`ITLTxOffload` should say "(answered)"; compare upload speed and processor time with `-itlwmnotso` and `-itlwmnotxcsum`), the 5 s rest after the critical temperature, and the 30 s link-quality interval (`itlwm_lqmint=0` goes back to the old rule).
 
 Also unchecked: that the firmware's channel switch notifications have the layout iwlwifi's sources give (the driver ignores one that is too short, and the timer takes over).
 
@@ -39,7 +39,7 @@ Also unchecked: that the firmware's channel switch notifications have the layout
 
 1. **Transmit power limits from the BIOS.** WRDS (the limits) and WGDS (corrections per region) are sent on the AX200, AX201 and AX101 (`-itlwmnosar` turns them off), not checked on a card: compare the signal the router sees with and without. Missing: the version 6 command of the AX210 family, the Sonoma and Ventura builds, EWRD (tables for a sensor macOS doesn't have) and PPAG (more antenna gain in the EU and China; a wrong table can exceed a regulatory limit).
 2. **A-MSDU for the router's station.** Done (`-itlwmnoamsdu` turns it off), not run on a card. To measure: upload speed with and without it, and `ITLBssAmsduTx`.
-3. **Firmware 77** (`-itlwmfw77`) needs a card: joining, rekeying after an hour, roaming, AirDrop. It becomes the default only after that. `-itlwmmld` too: compare AirDrop with and without it, then keep the one that works.
+3. **Firmware 77 and its MLD commands**, the default since this change, need a card: joining, rekeying after an hour, roaming, AirDrop. Compare AirDrop with `-itlwmnomld` and `-itlwmfw68`, then keep the one that works.
 4. **Moving between access points** (`-itlwmroam`) needs a network with two access points: whether Sequoia and Tahoe take a second LinkStatus with another BSSID as a move, whether the address in the Wi-Fi menu follows, and AirDrop during a move.
 5. **802.11r (fast transition)** isn't there. It needs the FT key hierarchy, the mobility domain elements in the association and the four-way handshake, and FT authentication. With a password it saves only the four-way handshake, a few frames, because the driver has the PMK; the gain is with 802.1X, where macOS would have to hand over the second half of the MSK.
 6. **RLC_CONFIG with firmware 68.** Linux sends the receive antennas with this command whenever the firmware has version 2 of it, 68 included; the driver does so too, unless `-itlwmnosmps` is set; then only with 77. Not checked on a card.

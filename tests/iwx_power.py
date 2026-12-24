@@ -43,7 +43,7 @@ beacon = source[source.index("    // The rate of the access point's beacons, for
 beacon = beacon[:beacon.index("    ni = ieee80211_find_rxnode(ic, wh);")]
 # The checksums are noted on a frame that passed the decryption, before it can wait in the reorder buffer.
 mpdu = method("iwx_rx_mpdu_mq")
-assert mpdu.index("if (iwx_rx_hwdecrypt(") < mpdu.index("iwx_rx_checksum(sc, m, desc);") < mpdu.index("if (iwx_rx_reorder(")
+assert mpdu.index("if (iwx_rx_hwdecrypt(") < mpdu.index("iwx_rx_checksum(sc, m, desc, (rxi.rxi_flags & IEEE80211_RXI_HWDEC) != 0);") < mpdu.index("if (iwx_rx_reorder(")
 # The interrupt time follows the listener, and starts right with the firmware.
 listener = source[source.index("int ItlIwx::\nawdlCoexListener("):source.index("int ItlIwx::\nawdlCoexListenerBody(")]
 assert "IWX_WRITE_1(sc, IWX_CSR_INT_COALESCING, itlIntCoalescing());" in listener
@@ -66,6 +66,8 @@ program = r"""
 #include <ItlAmpdu.hpp>
 #include <ItlRxCsum.hpp>
 #include <ItlStaPower.hpp>
+#include <ItlTxOffload.hpp>
+#include <iwx_fw77.h>
 #undef htole16
 #undef htole32
 #undef le16toh
@@ -110,14 +112,17 @@ typedef Frame *mbuf_t;
 static int mbuf_set_csum_performed(mbuf_t m, uint32_t flags, uint32_t value) { m->flags = flags; m->value = value; m->sets++; return 0; }
 struct ieee80211_channel { int ic_flags; };
 struct ieee80211_node {
-    uint8_t ni_macaddr[6], ni_bssid[6], ni_ampdu_param; int ni_dtimperiod, ni_intval; uint32_t ni_flags, ni_vhtcaps;
+    uint8_t ni_macaddr[6], ni_bssid[6], ni_ampdu_param; int ni_dtimperiod, ni_intval; uint32_t ni_flags, ni_vhtcaps; int ni_rsncipher;
     struct { uint8_t mac_cap_info[6]; } ni_he_cap_elem; ieee80211_channel *ni_chan;
 };
 struct iwx_node { ieee80211_node in_ni; int in_id, in_color; };
-struct ieee80211com { ieee80211_node *ic_bss; int ic_state, ic_opmode; };
-struct iwx_softc { ieee80211com sc_ic; int sc_generation, sc_flags, sc_device_family; };
+struct ieee80211com { ieee80211_node *ic_bss; int ic_state, ic_opmode, ic_flags; };
+struct iwx_softc { ieee80211com sc_ic; int sc_generation, sc_flags, sc_device_family; struct { IwxFw77::Trial trial; } sc_mld; };
 struct iwx_rx_mpdu_desc { uint16_t l3l4_flags; };
 static bool ieee80211_has_qos(const ieee80211_frame *wh) { return (wh->i_fc[0] & 0x8c) == 0x88; }
+static size_t ieee80211_get_hdrlen(const ieee80211_frame *wh) { return ((wh->i_fc[1] & 3) == 3 ? 30 : 24) + (ieee80211_has_qos(wh) ? 2 : 0); }
+enum { IEEE80211_F_RSNON = 0x200000, IEEE80211_CIPHER_TKIP = 0x000fac02, IEEE80211_CIPHER_CCMP = 0x000fac04, IEEE80211_CCMP_HDRLEN = 8, LLC_SNAPFRAMELEN = 8 };
+static ItlTxOffload::Proof itlTxProof;
 static uint16_t ieee80211_get_qos(const ieee80211_frame *wh) { const uint8_t *b = (const uint8_t *)wh; const int at = (wh->i_fc[1] & 3) == 3 ? 30 : 24; return uint16_t(b[at] | b[at + 1] << 8); }
 
 static bool itlPsm = true, itlPsmWaitsDtim, itlDtimSkipFlag = true, itlLprxFlag = true, itlBeaconSeen, itlBeaconLowRate, itlRxCsumFlag = true;
@@ -221,7 +226,7 @@ int main() {
         Frame f; f.bytes.assign(size, 0); f.bytes[0] = fc0; f.bytes[1] = 2; memcpy(&f.bytes[10], from ? from : ap, 6);
         if (size > 24) f.bytes[24] = qos;
         const iwx_rx_mpdu_desc desc = {flags};
-        iwx_rx_checksum(sc, &f, &desc);
+        iwx_rx_checksum(sc, &f, &desc, false);
         return f.sets ? int(f.flags | f.value << 16) : 0;
     };
     const int ip = MBUF_CSUM_DID_IP | MBUF_CSUM_IP_GOOD, data = int(MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR | 0xffffu << 16);
@@ -235,6 +240,22 @@ int main() {
     s.sc_device_family = IWX_DEVICE_FAMILY_AX210; assert(!csum(0x13)); s.sc_device_family = IWX_DEVICE_FAMILY_22000;
     s.sc_ic.ic_opmode = IEEE80211_M_MONITOR; assert(!csum(0x13)); s.sc_ic.ic_opmode = IEEE80211_M_STA;
     itlRxCsumFlag = false; assert(!csum(0x13)); itlRxCsumFlag = true;
+
+    // A join has worked once a data frame of the access point decrypts, and the card's own checksums once TCP is answered.
+    auto &trial = s.sc_mld.trial;
+    const auto rx = [&](bool decrypted, bool tcp = false) {
+        Frame f; f.bytes.assign(26 + (decrypted ? 8 : 0) + 8, 0); f.bytes[0] = 0x88; f.bytes[1] = 2; memcpy(&f.bytes[10], ap, 6);
+        uint8_t head[40] = {0x45}; head[9] = 6; head[33] = tcp ? 0x10 : 2; f.bytes.insert(f.bytes.end(), head, head + 40);
+        const iwx_rx_mpdu_desc desc = {};
+        iwx_rx_checksum(sc, &f, &desc, decrypted);
+    };
+    s.sc_ic.ic_flags = IEEE80211_F_RSNON; node.in_ni.ni_rsncipher = IEEE80211_CIPHER_CCMP;
+    trial.begin(0); rx(false); assert(!trial.worked); rx(true); assert(trial.worked);
+    trial.begin(0); node.in_ni.ni_rsncipher = IEEE80211_CIPHER_TKIP; rx(false); assert(trial.worked);
+    trial.begin(0); s.sc_ic.ic_flags = 0; rx(false); assert(trial.worked);
+    rx(true, true); assert(!itlTxProof.proven);
+    itlTxProof.use(1); rx(true); assert(!itlTxProof.proven); itlRxCsumFlag = false; rx(true, true); assert(itlTxProof.proven);
+    itlTxProof = {}; itlTxProof.use(1); rx(false, true); assert(itlTxProof.proven); itlRxCsumFlag = true;
 
     // A-MPDU limits
     ieee80211_node &ni = node.in_ni;
@@ -263,6 +284,6 @@ for key, value in (("DEFINES", "\n".join(names)), ("STRUCTS", structs), ("CODE",
 with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-power-") as directory:
     test, output = Path(directory) / "test.cpp", Path(directory) / "test"
     test.write_text(program)
-    subprocess.run(["xcrun", "clang++", "-std=c++14", "-w", "-I" + str(root / "include"), "-fsanitize=address,undefined",
+    subprocess.run(["xcrun", "clang++", "-std=c++14", "-w", "-I" + str(root / "include"), "-I" + str(root / "itlwm/hal_iwx"), "-fsanitize=address,undefined",
                     str(test), "-o", str(output)], check=True)
     subprocess.run([str(output)], check=True)

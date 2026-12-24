@@ -201,6 +201,8 @@ public:
     virtual const char *getFirmwareName() override;
     
     virtual UInt32 supportedFeatures() override;
+    
+    virtual bool fillsChecksums() override;
 
     virtual const char *getFirmwareCountryCode() override;
 
@@ -592,6 +594,7 @@ public:
     void    awdlCountryScan(struct iwx_softc *);
     static void    mccProbeTimeout(void *);
     static void    rfkillPollTimeout(void *);
+    static void    ctKillTimeout(void *);
     int    iwx_send_temp_report_ths_cmd(struct iwx_softc *);
     int    iwx_init_hw(struct iwx_softc *);
     int    iwx_init(struct _ifnet *);

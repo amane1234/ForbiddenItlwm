@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""-itlwmfw77 -itlwmmld: the Wi-Fi station and AirDrop together on the MLD commands. Production functions of ItlIwx.cpp
+"""the Wi-Fi station and AirDrop together on the MLD commands. Production functions of ItlIwx.cpp
 against a firmware that stops at anything out of order: a link without its MAC, a station without its link, a PHY context
 that changes under an active link, a station removed before its queues, sessions and keys. Then the same join on the older
 commands, where none of this may appear."""

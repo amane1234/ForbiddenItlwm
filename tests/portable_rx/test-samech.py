@@ -143,17 +143,19 @@ import hashlib
 # The BIOS's power corrections per region (PER_CHAIN_LIMIT_OFFSET_CMD) join the command responses (one added case).
 # SHARED_MEM_CFG moves from an empty case to the command responses, because its answer (the TX FIFO sizes) is read; and
 # a session-protection notice for another MAC context than the station's is not taken for the station's (one check).
+# The critical temperature notice also starts the 5 s rest (one call, tests/iwx_critical_heat.py).
 import re
 a=s.index('iwx_rx_pkt(struct');b=s.index("\nvoid ItlIwx::",a)
 wcl_dispatch=re.sub(r'#ifndef AIRPORT_WCL\n.*?#endif\n','',s[a:b],flags=re.S)
-assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='8b151b5f3138ac8368e88e3110fec6e0fd1be6819aa27a960e8b1b36e3fa9113'
+assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='e6d35bd054ccd2b2db373db2762a000c85c71f437afafbf830837076c128bf91'
 # iwx_rx_mpdu_mq: the next release adds only a read-only per-antenna signal tap (ITLAWDLChainRssi) after the RSSI,
 # and a read-only count of A-MSDU subframes with AWDL's BSSID inside the existing A-MSDU branch (ITLAWDLAmsduRx).
 # -itlrxdiag adds read-only counts of the frames already dropped as too short or failing hardware decryption.
 # The promiscuous listener's encrypted and too-short frames are dropped before those checks count them, with the
 # same rule as iwx_rx_frame's receive isolation (awdlCoexListenerFrame, tests/awdl_scan_visibility.py).
 # The checksums the card has checked are noted on the mbuf after decryption (iwx_rx_checksum, one call).
-a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='e0ff8d89ad7498c19e0e6005d1ddc4a89c20dbfaa4cd01d55df9a8fd48a7b95a'
+# That call also says whether the card decrypted the frame (tests/iwx_power.py).
+a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='14587aa5b2472a6bf9f89af65649e935c3fc0c9f742d668cef34f9c527d9d242'
 # iwx_rx_frame: 0.6.0 adds only the phone's 5 GHz channel tracking from its TLV 18 sequence (PR #21). The AWDL
 # scheduler adds, each behind its own flag: frame counts while the follower runs (-itlschedsp); each peer's election v2
 # and sync TLV for the election (-itlschedclock), with the frame's RSSI, band and version (-itlschedelecrssi,

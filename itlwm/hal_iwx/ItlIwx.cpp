@@ -127,6 +127,7 @@ extern bool itlAWDLDefaults();
 #include <ItlSar.hpp>
 #include <ItlAmpdu.hpp>
 #include <ItlRxCsum.hpp>
+#include <ItlTxOffload.hpp>
 #include <AWDLRest.hpp>
 #include "iwx_mld_awdl.h"
 #include <ItlHeCaps.hpp>
@@ -146,12 +147,10 @@ static bool itlPnvmFlag = true;
 //   -itlwmnobf    without it the beacon filter and beacon abort are on whenever the power management is: the firmware
 //                 passes the host a beacon only when something changed (RSSI, temperature) or after 50 beacons, and
 //                 does not receive the rest of a beacon it doesn't need. With it every beacon reaches the host.
-//   -itlwmnodtimskip  without it the firmware may sleep through several DTIM beacons (as many as fit in 900 TU)
-//                 instead of waking for every one; Linux only goes that far while the computer itself sleeps. With it
-//                 the radio wakes for every DTIM: multicast and broadcast frames (Bonjour, ARP, IPv6 neighbour
+//   -itlwmdtimskip  the firmware may sleep through several DTIM beacons (as many as fit in 900 TU). Without it the radio
+//                 wakes for every DTIM, as with Linux: multicast and broadcast frames (Bonjour, ARP, IPv6 neighbour
 //                 discovery) are only sent after a DTIM beacon and the ones in the skipped periods are lost.
-//                 -itlwmdtimskip is still read and changes nothing.
-static bool itlBfFlag = true, itlDtimSkipFlag = true;
+static bool itlBfFlag = true, itlDtimSkipFlag;
 //   -itlwmnocsa   without it, when the access point announces that it is moving to another channel (Channel Switch
 //                 Announcement), the PHY context follows it instead of waiting for the missed beacons and a rescan.
 static bool itlCsaFlag = true;
@@ -198,6 +197,10 @@ static uint32_t itlRxCsumGood, itlRxCsumOther;
 // it off.
 static bool itlSmpsFlag;
 static bool itlPsmWanted();
+// Checksums the card fills in and TCP data the driver cuts up when sending (ItlTxOffload.hpp). ITLTxOffload.
+static bool itlTxCsumFlag = true, itlTsoFlag = true;
+static ItlTxOffload::Proof itlTxProof;
+static uint32_t itlTxCsumCard, itlTxCsumDriver, itlTsoPackets, itlTsoSegments, itlTxOffloadErrors;
 static ItlAWDL::ListenerRest awdlRest;
 //   -itlwmnotwt   without it, with Wi-Fi 6 (on unless itlwm_he=0), target wake time (Wi-Fi 6 power saving): the association request says the
 //                 Mac can be a TWT requester (HE capabilities and Extended Capabilities bit 77), and when the access
@@ -1582,7 +1585,13 @@ getFirmwareName()
 UInt32 ItlIwx::
 supportedFeatures()
 {
-    return kIONetworkFeatureMultiPages;
+    return kIONetworkFeatureMultiPages | (itlTsoFlag ? kIONetworkFeatureTSOIPv4 | kIONetworkFeatureTSOIPv6 : 0);
+}
+
+bool ItlIwx::
+fillsChecksums()
+{
+    return itlTxCsumFlag;
 }
 
 const char *ItlIwx::
@@ -1976,7 +1985,7 @@ iwx_data_path_cmd(const struct iwx_softc *sc, uint8_t cmd)
     return false;
 }
 
-// Contexts and stations by the MLD commands: -itlwmmld, with a firmware 77 running (iwx_fw77.h).
+// Contexts and stations by the MLD commands (off with -itlwmnomld), with a firmware 77 running (iwx_fw77.h).
 static bool
 iwx_mld_api(const struct iwx_softc *sc)
 {
@@ -1988,6 +1997,27 @@ iwx_mld_api(const struct iwx_softc *sc)
         iwx_data_path_cmd(sc, IWX_MLD_SEC_KEY);
 }
 static void awdlMldResetHearing();
+
+// With the firmware stopped: from the MLD commands to the older ones, or from firmware 77 to 68, if they don't work here
+// (IwxFw77::Trial).
+static void
+iwx_fw77_step_back(struct iwx_softc *sc)
+{
+    const char *older = IwxFw77::counterpart(sc->sc_fwname, false);
+    if (older == NULL || !sc->sc_mld.trial.failed(itlFwFaultRestarts))
+        return;
+    if (sc->sc_mld.wanted) {
+        sc->sc_mld.wanted = false;
+        sc->sc_pcitag->setProperty("ItlwmMld", "off: faults or failed joins");
+        XYLog("%s: faults or failed joins with the MLD commands, back to the older ones\n", DEVNAME(sc));
+    } else {
+        XYLog("%s: faults or failed joins with %s, back to version 68\n", DEVNAME(sc), sc->sc_fwname);
+        sc->sc_fwname = older;
+        sc->sc_fw.fw_status = IWX_FW_STATUS_NONE;   // read again at the next start
+        sc->sc_pcitag->setProperty("ItlwmFirmware77", "off: faults or failed joins");
+    }
+    sc->sc_mld.trial.begin(itlFwFaultRestarts);
+}
 
 uint8_t ItlIwx::
 iwx_lookup_notif_ver(struct iwx_softc *sc, uint8_t grp, uint8_t cmd)
@@ -4815,12 +4845,7 @@ iwx_stop_device(struct iwx_softc *sc)
     iwx_disable_interrupts(sc);
     sc->sc_flags &= ~IWX_FLAG_USE_ICT;
     sc->sc_fw_held.clear();
-    if (iwx_mld_api(sc) && itlFwFaultRestarts - sc->sc_mld.faultsBefore >= 3) {
-        // -itlwmmld: three faults with these commands since the driver started, so the older ones from here on.
-        sc->sc_mld.wanted = false;
-        sc->sc_pcitag->setProperty("ItlwmMld", "off after three firmware faults");
-        XYLog("%s: three firmware faults with the MLD commands, back to the older ones\n", DEVNAME(sc));
-    }
+    iwx_fw77_step_back(sc);
     sc->sc_mld.linkPresent = sc->sc_mld.linkActive = sc->sc_mld.timingSet = false;
     awdlMldResetHearing();
     
@@ -7413,6 +7438,20 @@ static bool bssAmsduTxSerialize(void *, void *, OSSerialize *serializer)
     str->release();
     return ok;
 }
+static bool itlTxOffloadSerialize(void *, void *, OSSerialize *serializer)
+{
+    char buf[224];
+    snprintf(buf, sizeof(buf), "checksums by %s%s; packets %u by the card, %u by the driver; TSO %s: %u made into %u; errors %u",
+             !itlTxCsumFlag ? "macOS" : itlTxProof.failed ? "the driver (no answer to the card's)" : "the card",
+             itlTxProof.proven ? " (answered)" : "", itlTxCsumCard, itlTxCsumDriver, itlTsoFlag ? "on" : "off",
+             itlTsoPackets, itlTsoSegments, itlTxOffloadErrors);
+    OSString *str = OSString::withCString(buf);
+    if (!str)
+        return false;
+    const bool ok = str->serialize(serializer);
+    str->release();
+    return ok;
+}
 static bool itlRxCsumSerialize(void *, void *, OSSerialize *serializer)
 {
     char buf[96];
@@ -9552,6 +9591,29 @@ rfkillPollTimeout(void *arg)
     }
     rfkillPollArm(sc);
 }
+// The card got too hot and was stopped: it starts again after 5 s, as iwlwifi (ct_kill_duration). It stayed off until Wi-Fi
+// was turned off and on. If it is still too hot, the firmware stops it once more.
+static CTimeout *ctKillTimer;
+static uint32_t ctKills;
+static void ctKillRest(struct iwx_softc *sc)
+{
+    ++ctKills;
+    IORegistryEntry::getRegistryRoot()->setProperty("ITLCriticalTemperature", ctKills, 32);
+    if (ctKillTimer && !awdlStopping)
+        timeout_add_msec(&ctKillTimer, 5000);
+}
+
+void ItlIwx::
+ctKillTimeout(void *arg)
+{
+    auto *sc = static_cast<struct iwx_softc *>(arg);
+    const int flags = sc->sc_ic.ic_if.if_flags;
+    // Wi-Fi was turned off meanwhile, or off and on, or the radio switch is off (rfkillPollTimeout).
+    if (awdlStopping || (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL)) || !(flags & IFF_UP) || (flags & IFF_RUNNING))
+        return;
+    XYLog("%s: 5 s after the critical temperature, starting the card again\n", DEVNAME(sc));
+    task_add(systq, &sc->init_task);
+}
 static bool mccProbeNoticePending;
 // AWDL on channel 149: the firmware's own country notice, answered at startup.
 static bool awdlCountryDiscovery, awdlCountryScanDone, awdlCountryNoticeSeen, awdlCountryAnswerPending;
@@ -10790,6 +10852,7 @@ static void awdlStopTimers()
     timeout_free(&csaPmTimer);
     timeout_free(&btCoexTimer);
     timeout_free(&rfkillPollTimer);
+    timeout_free(&ctKillTimer);
     task_del(systq, &awdlSchedFollowTaskEntry);
     task_del(systq, &awdlCoexTxTaskEntry);
     task_del(systq, &awdlCoexTaskEntry);
@@ -15520,15 +15583,24 @@ drop:
 
 // Tells macOS which checksums of a packet from the access point the card has checked (ItlRxCsum.hpp).
 static void
-iwx_rx_checksum(struct iwx_softc *sc, mbuf_t m, const struct iwx_rx_mpdu_desc *desc)
+iwx_rx_checksum(struct iwx_softc *sc, mbuf_t m, const struct iwx_rx_mpdu_desc *desc, bool decrypted)
 {
     const struct ieee80211com *ic = &sc->sc_ic;
-    if (!itlRxCsumFlag || sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210 || ic->ic_opmode != IEEE80211_M_STA ||
-        ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL || mbuf_len(m) < sizeof(struct ieee80211_frame))
+    if (ic->ic_opmode != IEEE80211_M_STA || ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL || mbuf_len(m) < sizeof(struct ieee80211_frame))
         return;
     const struct ieee80211_frame *wh = mtod(m, const struct ieee80211_frame *);
     if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_DATA ||
         !IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_macaddr))
+        return;
+    // With WEP and TKIP the driver decrypts, later: any data frame will do.
+    if (decrypted || !(ic->ic_flags & IEEE80211_F_RSNON) || ic->ic_bss->ni_rsncipher != IEEE80211_CIPHER_CCMP)
+        sc->sc_mld.trial.worked = true;     // the join got all the way (IwxFw77::Trial)
+    if (itlTxProof.sent && !itlTxProof.proven) {
+        const size_t ip = ieee80211_get_hdrlen(wh) + (decrypted ? IEEE80211_CCMP_HDRLEN : 0) + LLC_SNAPFRAMELEN;
+        if (mbuf_len(m) > ip && ItlTxOffload::tcpAnswer((const uint8_t *)wh + ip, mbuf_len(m) - ip))
+            itlTxProof.answered();
+    }
+    if (!itlRxCsumFlag || sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210)
         return;
     // An A-MSDU that the card left whole has several packets, and one verdict.
     if (ieee80211_has_qos(wh) && (mbuf_len(m) < sizeof(struct ieee80211_qosframe_addr4) ||
@@ -15773,7 +15845,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         return;
     }
     
-    iwx_rx_checksum(sc, m, desc);
+    iwx_rx_checksum(sc, m, desc, (rxi.rxi_flags & IEEE80211_RXI_HWDEC) != 0);
     
     bool awdlPeerData = false;
     if (awdlRx && mbuf_len(m) >= 24 && ItlAWDL::knownAddress(awdlOwnAddress)) {
@@ -16661,7 +16733,7 @@ iwx_rx_bmiss(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
 
 static void iwx_build_he_sta(const struct ieee80211_node *, struct iwx_he_sta_context_cmd *);
 
-// The Wi-Fi station on the MLD commands (-itlwmmld), from upstream's Meteor Lake support (18d9199): MAC_CONFIG,
+// The Wi-Fi station on the MLD commands, from upstream's Meteor Lake support (18d9199): MAC_CONFIG,
 // LINK_CONFIG and STA_CONFIG in place of MAC_CONTEXT, BINDING and ADD_STA, in iwlwifi's order. Queues, Block Ack
 // sessions and keys are firmware 77's own commands either way (iwx_fw77.h).
 int ItlIwx::
@@ -18726,6 +18798,8 @@ int ItlIwx::iwx_tx_monitor_frame(struct iwx_softc *sc, mbuf_t packet, struct iee
     return result;
 }
 
+static bool iwx_tx_wants_checksum(mbuf_t m);
+
 int ItlIwx::
 iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int monitorQueue)
 {
@@ -18985,6 +19059,12 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
         // A-MSDU subheaders provide alignment; Linux omits MAC-header padding.
         offload_assist &= ~IWX_TX_CMD_OFFLD_PAD;
         offload_assist |= IWX_TX_CMD_OFFLD_AMSDU;
+    }
+    if (monitorQueue < 0 && type == IEEE80211_FC0_TYPE_DATA && iwx_tx_wants_checksum(m)) {
+        // iwl_mvm_tx_csum(): the TCP or UDP checksum, and in an A-MSDU (IPv4 only here) the IP header's of each packet.
+        offload_assist |= IWX_TX_CMD_OFFLD_L4_EN | IWX_TX_CMD_OFFLD_IP_HDR(ItlTxOffload::kIpWords);
+        if (staAmsdu)
+            offload_assist |= IWX_TX_CMD_OFFLD_L3_EN;
     }
     
     if (sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210) {
@@ -19791,8 +19871,8 @@ iwx_power_build_cmd(struct iwx_softc *sc, struct iwx_node *in,
         itlPsmWaitsDtim = itlPsmWanted() && !ItlPower::dtimKnown(ni->ni_dtimperiod);
         if (itlPsmWanted() && !itlPsmWaitsDtim) {
             // Legacy power management as Linux uses by default: the radio goes to sleep 100 ms after the last packet
-            // sent or received. It wakes for every few DTIMs, as many as fit in 900 TU (ItlStaPower.hpp), or
-            // with -itlwmnodtimskip for every one, as Linux does while the computer is awake. No uAPSD (Linux leaves
+            // sent or received. It wakes for every DTIM, as Linux does while the computer is awake, or with -itlwmdtimskip
+            // for every few, as many as fit in 900 TU (ItlStaPower.hpp). No uAPSD (Linux leaves
             // it off for a station by default as well).
             cmd->flags |= htole16(IWX_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK);
             cmd->rx_data_timeout = htole32(100 * 1000);
@@ -22807,6 +22887,9 @@ iwx_auth(struct iwx_softc *sc)
     int generation = sc->sc_generation, err = 0;
     
     splassert(IPL_NET);
+    
+    if (ic->ic_opmode == IEEE80211_M_STA && IwxFw77::counterpart(sc->sc_fwname, false) && !sc->sc_mld.trial.join())
+        return EIO;     // the restart that follows steps back (iwx_fw77_step_back)
     
     // A new access point counts its own sequence numbers. ic_bss outlives a change of network, and 0 is a valid
     // number, so start outside the 12-bit space (as iwlwifi does when it adds a station).
@@ -28121,6 +28204,7 @@ iwx_init(struct _ifnet *ifp)
     
     ifq_clr_oactive(&ifp->if_snd);
     ifq_flush(&ifp->if_snd);
+    ml_purge(&sc->sc_tx_held);
     iwx_bss_amsdu_reset(sc);
     ifp->if_flags |= IFF_RUNNING;
     
@@ -28192,6 +28276,142 @@ iwx_init(struct _ifnet *ifp)
         ic->ic_event_handler(ic, IEEE80211_EVT_DRIVER_READY, NULL);
 #endif
     return 0;
+}
+
+// Exported to kexts (com.apple.kpi.bsd, macOS 13 to 26) but not in the SDK's kpi_mbuf.h.
+extern "C" errno_t mbuf_set_csum_requested(mbuf_t mbuf, mbuf_csum_request_flags_t request, u_int32_t value);
+
+constexpr uint32_t kTxChecksums = MBUF_CSUM_REQ_TCP | MBUF_CSUM_REQ_UDP | MBUF_CSUM_REQ_TCPIPV6 | MBUF_CSUM_REQ_UDPIPV6;
+
+// After iwx_tx_prepare(): the card has to fill in this packet's checksum.
+static bool iwx_tx_wants_checksum(mbuf_t m)
+{
+    mbuf_csum_request_flags_t request = 0;
+    return mbuf_get_csum_requested(m, &request, NULL) == 0 && (request & kTxChecksums) != 0;
+}
+
+// The checksum of one packet for the router that macOS left open: for the card, whose field has to be 0, or computed here.
+static bool iwx_tx_checksum(mbuf_t m, const ItlTxOffload::Layout &l, bool card)
+{
+    static const uint8_t zero[2] = {0, 0};
+    if (card && l.tcp)
+        card = itlTxProof.use(awdlUptimeUS());
+    else if (card)
+        card = !itlTxProof.failed;
+    if (card) {
+        ++itlTxCsumCard;
+        return mbuf_copyback(m, l.checksum, sizeof(zero), zero, MBUF_DONTWAIT) == 0;
+    }
+    ++itlTxCsumDriver;
+    mbuf_outbound_finalize(m, l.v6 ? PF_INET6 : PF_INET, ItlTxOffload::kEthernet);
+    return mbuf_clear_csum_requested(m) == 0;
+}
+
+// Cuts TCP data into packets of `mss` bytes, onto `out`. The data stays where it is: each packet is a new header in front of
+// a reference. False, with nothing on `out`, when memory is short; TCP sends it again.
+static bool iwx_tx_segment(mbuf_t m, const uint8_t *header, const ItlTxOffload::Layout &l, uint32_t mss, bool card,
+                           struct mbuf_list *out)
+{
+    const uint32_t total = uint32_t(mbuf_pkthdr_len(m) - l.payload);
+    uint8_t bytes[ItlTxOffload::kMaxHeader];
+    struct mbuf_list made = MBUF_LIST_INITIALIZER();
+    unsigned index = 0;
+    for (uint32_t offset = 0; offset < total; offset += mss, ++index) {
+        const uint32_t size = MIN(mss, total - offset);
+        // Room in front for the 802.11 header and an A-MSDU's.
+        constexpr size_t kRoom = 64;
+        unsigned int chunks = 1;
+        mbuf_t head = NULL, data = NULL;
+        if (mbuf_allocpacket(MBUF_DONTWAIT, kRoom + ItlTxOffload::kMaxHeader, &chunks, &head) != 0 || head == NULL)
+            break;
+        memcpy(bytes, header, l.payload);
+        ItlTxOffload::segmentHeader(bytes, l, index, offset, size, offset + size == total);
+        if (mbuf_setdata(head, (uint8_t *)mbuf_data(head) + kRoom, l.payload) != 0 ||
+            mbuf_copym(m, l.payload + offset, size, MBUF_DONTWAIT, &data) != 0 || data == NULL) {
+            mbuf_freem(head);
+            break;
+        }
+        memcpy(mbuf_data(head), bytes, l.payload);
+        mbuf_setnext(head, data);
+        mbuf_pkthdr_setlen(head, l.payload + size);
+        mbuf_set_traffic_class(head, mbuf_get_traffic_class(m));
+        if (mbuf_set_csum_requested(head, mbuf_csum_request_flags_t(l.v6 ? MBUF_CSUM_REQ_TCPIPV6 : MBUF_CSUM_REQ_TCP),
+                                    l.checksum - l.transport) != 0 ||
+            !iwx_tx_checksum(head, l, card)) {
+            mbuf_freem(head);
+            break;
+        }
+        ml_enqueue(&made, head);
+    }
+    if (uint64_t(index) * mss < total || ml_empty(&made)) {
+        ml_purge(&made);
+        return false;
+    }
+    itlTsoSegments += index;
+    ml_enlist(out, &made);
+    return true;
+}
+
+// What macOS left to do for a packet to the router. The packet, or NULL when it is on sc_tx_held in pieces, or gone.
+static mbuf_t iwx_tx_prepare(struct iwx_softc *sc, struct _ifnet *ifp, mbuf_t m)
+{
+    const struct ieee80211com *ic = &sc->sc_ic;
+    mbuf_tso_request_flags_t tso = 0;
+    u_int32_t mss = 0;
+    if (mbuf_get_tso_requested(m, &tso, &mss) != 0)
+        tso = 0;
+    if (!tso && !iwx_tx_wants_checksum(m))
+        return m;
+
+    uint8_t header[ItlTxOffload::kMaxHeader];
+    const size_t length = mbuf_pkthdr_len(m), have = MIN(length, sizeof(header));
+    ItlTxOffload::Layout l;
+    bool ok = mbuf_copydata(m, 0, have, header) == 0 && ItlTxOffload::parse(header, have, length, &l);
+    // Encryption by the driver (WEP, TKIP) comes before the card could fill in anything.
+    const bool card = itlTxCsumFlag && !(ic->ic_flags & IEEE80211_F_WEPON) &&
+        (!(ic->ic_flags & IEEE80211_F_RSNON) ||
+         (ic->ic_bss != NULL && ic->ic_bss->ni_pairwise_key.k_cipher == IEEE80211_CIPHER_CCMP));
+    if (ok && tso) {
+        ok = l.tcp && mss >= 64 && length > l.payload && iwx_tx_segment(m, header, l, mss, card, &sc->sc_tx_held);
+        if (ok) {
+            ++itlTsoPackets;
+            mbuf_freem(m);
+            return NULL;
+        }
+    } else if (ok)
+        ok = iwx_tx_checksum(m, l, card);
+    if (ok)
+        return m;
+    ++itlTxOffloadErrors;
+    if (ifp->netStat)
+        ifp->netStat->outputErrors++;
+    mbuf_freem(m);
+    return NULL;
+}
+
+// The next packet for the router, ready for iwx_tx() but for the 802.11 header.
+static mbuf_t iwx_tx_next(struct iwx_softc *sc, struct _ifnet *ifp)
+{
+    for (;;) {
+        mbuf_t m = ml_dequeue(&sc->sc_tx_held);
+        if (m != NULL)
+            return m;
+        m = ifq_dequeue(&ifp->if_snd);
+        if (m == NULL)
+            return NULL;
+        m = iwx_tx_prepare(sc, ifp, m);
+        if (m != NULL)
+            return m;
+    }
+}
+
+// Puts the packet that iwx_tx_next() gave last back in front.
+static void iwx_tx_unget(struct iwx_softc *sc, mbuf_t m)
+{
+    struct mbuf_list rest = sc->sc_tx_held;
+    ml_init(&sc->sc_tx_held);
+    ml_enqueue(&sc->sc_tx_held, m);
+    ml_enlist(&sc->sc_tx_held, &rest);
 }
 
 // Encapsulates `m` for the router and, when an A-MSDU is possible, appends up to 7 more frames that already wait in the
@@ -28270,6 +28490,10 @@ iwx_encap_amsdu(struct iwx_softc *sc, struct _ifnet *ifp, mbuf_t m,
     body = mbuf_pkthdr_len(m) - hdrlen;
     if (body > 0xffffU)
         return m;
+    // The card fills in the checksums of all packets in the frame or of none, the IP headers' too (their field has to be 0).
+    const bool cardSums = iwx_tx_wants_checksum(m);
+    static const uint8_t zero[2] = {0, 0};
+    constexpr size_t kIpSum = LLC_SNAPFRAMELEN + 10;
     total = sizeof(eh) + body;
     if (total >= maxlen)
         return m;
@@ -28279,21 +28503,21 @@ iwx_encap_amsdu(struct iwx_softc *sc, struct _ifnet *ifp, mbuf_t m,
 #endif
 
     while (n < int(ItlBssAmsdu::kMaxSubframes)) {
-        mbuf_t nx = ifq_dequeue(&ifp->if_snd);
+        mbuf_t nx = iwx_tx_next(sc, ifp);
         size_t len2, pad = 0, sublen = 0;
 
         if (!nx)
             break;
         len2 = mbuf_pkthdr_len(nx);
         if (len2 < sizeof(eh2) || !(mbuf_flags(nx) & MBUF_PKTHDR)) {
-            ifp->if_snd.queue->lockPrepend(nx);
+            iwx_tx_unget(sc, nx);
             break;
         }
         mbuf_copydata(nx, 0, sizeof(eh2), &eh2);
         if (ETHER_IS_MULTICAST(eh2.ether_dhost) || eh2.ether_type != htons(ETHERTYPE_IP) ||
-            ieee80211_classify(ic, nx) != tid ||
+            ieee80211_classify(ic, nx) != tid || iwx_tx_wants_checksum(nx) != cardSums ||
             !ItlBssAmsdu::nextSubframeFits(total, len2, maxlen, &pad, &sublen)) {
-            ifp->if_snd.queue->lockPrepend(nx);
+            iwx_tx_unget(sc, nx);
             break;
         }
 #ifndef AIRPORT_VTD
@@ -28301,7 +28525,7 @@ iwx_encap_amsdu(struct iwx_softc *sc, struct _ifnet *ifp, mbuf_t m,
         for (mbuf_t cur = nx; cur; cur = mbuf_next(cur))
             ++nxSegs;
         if (chainSegs + nxSegs + 2 > IWX_TFH_NUM_TBS - 2) {
-            ifp->if_snd.queue->lockPrepend(nx);
+            iwx_tx_unget(sc, nx);
             break;
         }
 #endif
@@ -28316,8 +28540,9 @@ iwx_encap_amsdu(struct iwx_softc *sc, struct _ifnet *ifp, mbuf_t m,
             memcpy(hbuf + hdrlen + 2 * ETHER_ADDR_LEN, &blen, 2);
             mbuf_adj(m, int(hdrlen));
             if (mbuf_prepend(&m, hdrlen + sizeof(eh), MBUF_DONTWAIT) != 0 || !m ||
-                mbuf_copyback(m, 0, hdrlen + sizeof(eh), hbuf, MBUF_DONTWAIT) != 0) {
-                ifp->if_snd.queue->lockPrepend(nx);
+                mbuf_copyback(m, 0, hdrlen + sizeof(eh), hbuf, MBUF_DONTWAIT) != 0 ||
+                (cardSums && mbuf_copyback(m, hdrlen + sizeof(eh) + kIpSum, sizeof(zero), zero, MBUF_DONTWAIT) != 0)) {
+                iwx_tx_unget(sc, nx);
                 if (m)
                     mbuf_freem(m);
                 ieee80211_release_node(ic, ni);
@@ -28341,7 +28566,8 @@ iwx_encap_amsdu(struct iwx_softc *sc, struct _ifnet *ifp, mbuf_t m,
         }
         const size_t prefixLen = ItlBssAmsdu::writeSubframePrefix(
             sb, pad, eh2.ether_dhost, eh2.ether_shost, eh2.ether_type, len2 - sizeof(eh2));
-        if (mbuf_copyback(nx, 0, prefixLen, sb, MBUF_DONTWAIT) != 0) {
+        if (mbuf_copyback(nx, 0, prefixLen, sb, MBUF_DONTWAIT) != 0 ||
+            (cardSums && mbuf_copyback(nx, prefixLen - LLC_SNAPFRAMELEN + kIpSum, sizeof(zero), zero, MBUF_DONTWAIT) != 0)) {
             mbuf_freem(nx);
             if (ifp->netStat)
                 ifp->netStat->outputErrors++;
@@ -28413,7 +28639,7 @@ _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3
             (ic->ic_xflags & IEEE80211_F_TX_MGMT_ONLY))
             break;
         
-        m = ifq_dequeue(&ifp->if_snd);
+        m = iwx_tx_next(sc, ifp);
         if (!m)
             break;
         if (mbuf_len(m) < sizeof (*eh) &&
@@ -28565,6 +28791,7 @@ iwx_stop(struct _ifnet *ifp)
 
     ifq_clr_oactive(&ifp->if_snd);
     ifq_flush(&ifp->if_snd);
+    ml_purge(&sc->sc_tx_held);
     iwx_bss_amsdu_reset(sc);
     
     if (in != NULL) {
@@ -29306,8 +29533,9 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 XYLog("%s: device at critical temperature (%u degC), "
                        "stopping device\n",
                        DEVNAME(sc), IWX_NOTIF_FITS(pkt, struct iwx_ct_kill_notif) ? le16toh(notif->temperature) : 0);
-                sc->sc_flags |= IWX_FLAG_HW_ERR;
+                sc->sc_flags |= IWX_FLAG_HW_ERR;    // the task only stops the card
                 { itlFwNoteRestart(5); task_add(systq, &sc->init_task); }
+                ctKillRest(sc);
                 break;
             }
                 
@@ -31254,12 +31482,14 @@ iwx_preinit(struct iwx_softc *sc)
             sc->sc_pcitag->setProperty("ItlwmFirmwareStartError", uint32_t(err), 32);
         }
         if (!FirmwareStart::tryAgain(err, tries, false)) {
-            // -itlwmfw77 on a card that doesn't start with it: back to the firmware that is known to work.
+            // A card that doesn't start with firmware 77: back to the one that is known to work.
             const char *older = err ? IwxFw77::counterpart(sc->sc_fwname, false) : NULL;
             if (older) {
                 XYLog("%s: %s doesn't start, using version 68\n", DEVNAME(sc), sc->sc_fwname);
                 sc->sc_fwname = older;
                 sc->sc_fw.fw_status = IWX_FW_STATUS_NONE;
+                sc->sc_mld.wanted = false;
+                sc->sc_pcitag->setProperty("ItlwmFirmware77", "off: it didn't start");
                 tries = 0;
                 continue;
             }
@@ -31519,14 +31749,16 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
           sc->sc_hw_rev, sc->sc_hw_rf_id, sc->sc_cfg->fwname);
     sc->sc_fwname = sc->sc_cfg->fwname;
     {
-        // -itlwmfw77: the firmware Linux runs on the AX200 and AX201 now, instead of 68 (iwx_fw77.h).
+        // The firmware Linux runs on the AX200 and AX201 now, instead of 68 (iwx_fw77.h). -itlwmfw68: the older one.
         uint32_t dummy = 0;
         const char *newer = IwxFw77::counterpart(sc->sc_fwname, true);
-        if (newer && PE_parse_boot_argn("-itlwmfw77", &dummy, sizeof(dummy))) {
+        if (newer && !PE_parse_boot_argn("-itlwmfw68", &dummy, sizeof(dummy))) {
             sc->sc_fwname = newer;
-            // Its contexts and stations by the MLD commands, as iwlwifi, instead of the older ones, as OpenBSD.
-            sc->sc_mld.wanted = PE_parse_boot_argn("-itlwmmld", &dummy, sizeof(dummy));
-            sc->sc_mld.faultsBefore = itlFwFaultRestarts;
+            // Its contexts and stations by the MLD commands, as iwlwifi, or with -itlwmnomld by the older ones, as OpenBSD.
+            // AirDrop without a network (-itlawdlunassoc) works only with those.
+            sc->sc_mld.wanted = !PE_parse_boot_argn("-itlwmnomld", &dummy, sizeof(dummy)) &&
+                !PE_parse_boot_argn("-itlawdlunassoc", &dummy, sizeof(dummy));
+            sc->sc_mld.trial.begin(itlFwFaultRestarts);
             if (sc->sc_mld.wanted)
                 sc->sc_pcitag->setProperty("ItlwmMld", "on");
         }
@@ -31604,6 +31836,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         timeout_set(&btCoexTimer, btCoexTimeout, sc);
         itlBtCoexFlag = !PE_parse_boot_argn("-itlwmnobtcoex", &dummy, sizeof(dummy));
         timeout_set(&rfkillPollTimer, rfkillPollTimeout, sc);
+        timeout_set(&ctKillTimer, ctKillTimeout, sc);
         rfkillReportPower = PE_parse_boot_argn("-itlwmrfkillpower", &dummy, sizeof(dummy));
         bssAmsduTx = !PE_parse_boot_argn("-itlwmnoamsdu", &dummy, sizeof(dummy));
         ic->ic_roam.enabled = PE_parse_boot_argn("-itlwmroam", &dummy, sizeof(dummy));
@@ -31627,11 +31860,18 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         itlPnvmFlag = !PE_parse_boot_argn("-itlwmnopnvm", &dummy, sizeof(dummy));
         itlBfFlag = !PE_parse_boot_argn("-itlwmnobf", &dummy, sizeof(dummy));
         itlCsaFlag = !PE_parse_boot_argn("-itlwmnocsa", &dummy, sizeof(dummy));
-        itlDtimSkipFlag = !PE_parse_boot_argn("-itlwmnodtimskip", &dummy, sizeof(dummy));
+        itlDtimSkipFlag = PE_parse_boot_argn("-itlwmdtimskip", &dummy, sizeof(dummy));
         itlLprxFlag = !PE_parse_boot_argn("-itlwmnolprx", &dummy, sizeof(dummy));
         itlSmpsFlag = !PE_parse_boot_argn("-itlwmnosmps", &dummy, sizeof(dummy));
         awdlRest.enabled = !PE_parse_boot_argn("-itlwmnoawdlrest", &dummy, sizeof(dummy));
         itlRxCsumFlag = !PE_parse_boot_argn("-itlwmnorxcsum", &dummy, sizeof(dummy));
+        itlTxCsumFlag = !PE_parse_boot_argn("-itlwmnotxcsum", &dummy, sizeof(dummy));
+        itlTsoFlag = itlTxCsumFlag && !PE_parse_boot_argn("-itlwmnotso", &dummy, sizeof(dummy));
+        ml_init(&sc->sc_tx_held);
+        if (OSSerializer *live = OSSerializer::forTarget(nullptr, itlTxOffloadSerialize)) {
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLTxOffload", live);
+            live->release();
+        }
         if (OSSerializer *live = OSSerializer::forTarget(nullptr, itlRxCsumSerialize)) {
             IORegistryEntry::getRegistryRoot()->setProperty("ITLRxChecksum", live);
             live->release();

@@ -1,4 +1,4 @@
-// The commands that firmware 77 has in place of older ones (-itlwmfw77: the AX200's iwlwifi-cc-a0-77, and
+// The commands that firmware 77 has in place of older ones (the default; -itlwmfw68 goes back: the AX200's iwlwifi-cc-a0-77, and
 // iwlwifi-QuZ-a0-hr-b0-77 of the AX201 on Comet Lake boards, which names the same versions). The driver, AirDrop's code
 // included, fills in the old commands; iwx_send_cmd(), iwx_send_cmd_pdu() and iwx_send_cmd_pdu_status() turn them into
 // these when the firmware names a version for the new one. Firmware 68 names none of them, so nothing changes there.
@@ -30,6 +30,30 @@ inline const char *counterpart(const char *name, bool newer)
             return file[newer ? 1 : 0];
     return nullptr;
 }
+
+// Firmware 77 and its MLD commands are what Linux uses, and the default here. A card on which they don't work steps back by
+// itself, first to the older commands, then to firmware 68: after three firmware faults, or when no join got as far as a
+// frame from the access point that decrypts (or any data without encryption). For the rest of the boot.
+struct Trial {
+    static constexpr uint32_t kFaults = 3;
+    static constexpr unsigned kJoins = 6;      // a wrong password counts too, and costs nothing but one restart
+
+    uint32_t faultsBefore;
+    uint8_t joins;
+    bool worked;
+
+    void begin(uint32_t faults) { faultsBefore = faults; joins = 0; worked = false; }
+    // A join begins. False: the ones before all failed, so the firmware has to restart another way.
+    bool join()
+    {
+        if (!worked && joins >= kJoins)
+            return false;
+        if (!worked)
+            ++joins;
+        return true;
+    }
+    bool failed(uint32_t faults) const { return faults - faultsBefore >= kFaults || (!worked && joins >= kJoins); }
+};
 
 // What the firmware holds for each station and has to be told to give up before the station goes. A command waits in the
 // command gate, and AirDrop may remove the peer meanwhile: so a queue or session counts from the moment it is asked for

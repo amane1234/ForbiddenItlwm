@@ -5137,18 +5137,29 @@ IOReturn AirportItlwm::outputStart(IONetworkInterface *interface, IOOptionBits o
     const uint32_t queued = ifq_len(&ifp->if_snd);
     if (ifq_is_oactive(&ifp->if_snd) || queued >= capacity)
         return kIOReturnNoResources;
-    const uint32_t count = MIN(32U, capacity - queued);
-    if (interface->dequeueOutputPackets(count, &m) != kIOReturnSuccess || !m)
-        return kIOReturnSuccess;
-    while (m) {
-        mbuf_t next = mbuf_nextpkt(m);
-        mbuf_setnextpkt(m, NULL);
-        enqueuePacket(m);
-        m = next;
+    // 32 packets, but not 32 times the 16 KB of TCP data that one can have (ItlTxOffload.hpp): the rest waits in macOS's
+    // queue, which sorts it. If the card took all of this, it is asked for at once.
+    uint32_t left = MIN(32U, capacity - queued);
+    size_t bytes = 0;
+    while (left && bytes < 64 * 1024) {
+        const uint32_t count = MIN(left, 8U);
+        if (interface->dequeueOutputPackets(count, &m) != kIOReturnSuccess || !m)
+            break;
+        left -= count;
+        while (m) {
+            mbuf_t next = mbuf_nextpkt(m);
+            mbuf_setnextpkt(m, NULL);
+            bytes += mbuf_pkthdr_len(m);
+            enqueuePacket(m);
+            m = next;
+        }
+        m = NULL;
     }
     (*ifp->if_start)(ifp);
     if (ifq_is_oactive(&ifp->if_snd))
         return kIOReturnNoResources;
+    if (left && bytes >= 64 * 1024)
+        interface->signalOutputThread();
     return kIOReturnSuccess;
 #else
     if (ifq_is_oactive(&ifp->if_snd))
@@ -5330,6 +5341,16 @@ IOReturn AirportItlwm::setHardwareAddress(const void *addrP, UInt32 addrBytes)
 UInt32 AirportItlwm::getFeatures() const
 {
     return fHalService->getDriverInfo()->supportedFeatures();
+}
+
+// What macOS may leave to the card (ItlTxOffload.hpp). IONetworkInterface asks when en0 attaches, and wants the answer for
+// both directions; a received packet counts as checked only when the driver says so on it, whatever is said here.
+IOReturn AirportItlwm::getChecksumSupport(UInt32 *checksumMask, UInt32 checksumFamily, bool isOutput)
+{
+    if (!checksumMask || checksumFamily != kChecksumFamilyTCPIP || !fHalService->getDriverInfo()->fillsChecksums())
+        return kIOReturnUnsupported;
+    *checksumMask = kChecksumTCP | kChecksumUDP | kChecksumTCPIPv6 | kChecksumUDPIPv6;
+    return kIOReturnSuccess;
 }
 
 IOReturn AirportItlwm::setPromiscuousMode(IOEnetPromiscuousMode mode)
