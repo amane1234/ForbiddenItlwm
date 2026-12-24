@@ -68,6 +68,7 @@
 
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_priv.h>
+#include <ItlQos.hpp>
 #if defined(ITL_RUST)
 #include <ItlCore.h>
 #endif
@@ -681,6 +682,8 @@ ieee80211_set_ess(struct ieee80211com *ic, struct ieee80211_ess *ess,
         
         ic->ic_rsnprotos = ess->rsnprotos;
         ic->ic_rsnakms = ess->rsnakms;
+        if ((ic->ic_rsnakms & IEEE80211_AKM_PSK) && ic->ic_ft.enabled)
+            ic->ic_rsnakms |= IEEE80211_AKM_FT_PSK;
         ic->ic_rsngroupcipher = ess->rsngroupcipher;
         ic->ic_rsnciphers = ess->rsnciphers;
         ic->ic_flags |= IEEE80211_F_RSNON;
@@ -1113,7 +1116,7 @@ ieee80211_match_bss(struct ieee80211com *ic, struct ieee80211_node *ni,
         if ((ni->ni_rsnakms & ic->ic_rsnakms) == 0)
             fail |= IEEE80211_NODE_ASSOCFAIL_WPA_PROTO;
         if ((ni->ni_rsnakms & ic->ic_rsnakms &
-             ~(IEEE80211_AKM_PSK | IEEE80211_AKM_SHA256_PSK |
+             ~(IEEE80211_AKM_PSK | IEEE80211_AKM_SHA256_PSK | IEEE80211_AKM_FT_PSK |
                IEEE80211_AKM_SAE)) == 0) {
             /* AP only supports PSK/SAE AKMPs */
             if (!(ic->ic_flags & IEEE80211_F_PSK) &&
@@ -1127,6 +1130,8 @@ ieee80211_match_bss(struct ieee80211com *ic, struct ieee80211_node *ni,
          */
         if ((ni->ni_rsnakms & ic->ic_rsnakms) == IEEE80211_AKM_SAE &&
             !ieee80211_node_allow_wpa3(ic, ni))
+            fail |= IEEE80211_NODE_ASSOCFAIL_WPA_PROTO;
+        if ((ni->ni_rsnakms & ic->ic_rsnakms) == IEEE80211_AKM_FT_PSK && ni->ni_mde[0] == 0)
             fail |= IEEE80211_NODE_ASSOCFAIL_WPA_PROTO;
         if (ni->ni_rsngroupcipher != IEEE80211_CIPHER_WEP40 &&
             ni->ni_rsngroupcipher != IEEE80211_CIPHER_TKIP &&
@@ -1253,7 +1258,32 @@ ieee80211_node_switch_bss(struct ieee80211com *ic, struct ieee80211_node *ni)
     ic->ic_roam.held = 0;
     ic->ic_roam.holdLink = ic->ic_roam.enabled && ic->ic_if.if_link_state == LINK_STATE_UP;
 #endif
+    ic->ic_ft.moving = true;
+    IEEE80211_ADDR_COPY(ic->ic_ft.from, curbs->ni_bssid);
     ieee80211_node_join_bss(ic, selbs); /* frees arg and ic->ic_bss */
+}
+
+/* Whether the join that begins is a move by fast transition (ItlFt.hpp), and what its first frame needs. */
+static void
+ieee80211_ft_begin(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+    ItlFt::State *ft = &ic->ic_ft;
+    ItlFt::Domain domain;
+    u_int8_t r0[ItlFt::kKeySize];
+    const bool moving = ft->moving;
+    
+    ft->end();
+    memcpy(domain.mde, ni->ni_mde, sizeof(domain.mde));
+    if (!moving || !(ic->ic_flags & IEEE80211_F_RSNON) || ni->ni_rsnakms != IEEE80211_AKM_FT_PSK ||
+        !ft->sameNetwork(ni->ni_essid, ni->ni_esslen, ic->ic_myaddr) || !ft->domain.same(domain))
+        return;
+    ft->fast = true;
+    ft->tries++;
+    arc4random_buf(ft->snonce, sizeof(ft->snonce));
+    ft->deriveName(ic->ic_psk, r0);
+    explicit_bzero(r0, sizeof(r0));
+    memcpy(ni->ni_pmkid, ft->keys.r0Name, IEEE80211_PMKID_LEN);
+    ni->ni_flags |= IEEE80211_NODE_PMKID;
 }
 
 void
@@ -1304,6 +1334,7 @@ ieee80211_node_join_bss(struct ieee80211com *ic, struct ieee80211_node *selbs, i
         ieee80211_choose_rsnparams(ic);
     else if (ic->ic_flags & IEEE80211_F_WEPON)
         ni->ni_rsncipher = IEEE80211_CIPHER_USEGROUP;
+    ieee80211_ft_begin(ic, ni);
 
     /*
      * SAE derives the password element (PWE) from the password token and
@@ -1475,7 +1506,7 @@ ieee80211_roam_ready(struct ieee80211com *ic)
     
     return ic->ic_roam.enabled && ic->ic_opmode == IEEE80211_M_STA && ic->ic_state == IEEE80211_S_RUN &&
         (ic->ic_flags & IEEE80211_F_RSNON) && ni != NULL && ni->ni_port_valid &&
-        (ni->ni_rsnakms & (IEEE80211_AKM_PSK | IEEE80211_AKM_SHA256_PSK | IEEE80211_AKM_SAE));
+        (ni->ni_rsnakms & (IEEE80211_AKM_PSK | IEEE80211_AKM_SHA256_PSK | IEEE80211_AKM_SAE | IEEE80211_AKM_FT_PSK));
 }
 
 /* Before a search: only the channels the network named, if it named any, and the one in use. */
@@ -1821,9 +1852,11 @@ ieee80211_choose_rsnparams(struct ieee80211com *ic)
         (ni->ni_rsncaps & IEEE80211_RSNCAP_MFPC)) {
         ni->ni_rsnakms = IEEE80211_AKM_SAE;
     } else if ((ic->ic_flags & IEEE80211_F_PSK) && (ni->ni_rsnakms &
-                                             (IEEE80211_AKM_PSK | IEEE80211_AKM_SHA256_PSK))) {
+                                             (IEEE80211_AKM_PSK | IEEE80211_AKM_SHA256_PSK | IEEE80211_AKM_FT_PSK))) {
         /* AP supports PSK AKMP and a PSK is configured */
-        if ((ni->ni_rsnakms & IEEE80211_AKM_SHA256_PSK) && (ic->ic_caps & IEEE80211_C_MFP))
+        if ((ni->ni_rsnakms & IEEE80211_AKM_FT_PSK) && ni->ni_mde[0] != 0)
+            ni->ni_rsnakms = IEEE80211_AKM_FT_PSK;      /* -itlwmft */
+        else if ((ni->ni_rsnakms & IEEE80211_AKM_SHA256_PSK) && (ic->ic_caps & IEEE80211_C_MFP))
             ni->ni_rsnakms = IEEE80211_AKM_SHA256_PSK;
         else if (ni->ni_rsnakms & IEEE80211_AKM_PSK)
             ni->ni_rsnakms = IEEE80211_AKM_PSK;
@@ -2001,13 +2034,13 @@ ieee80211_node_set_timeouts(struct ieee80211_node *ni)
     timeout_set(&ni->ni_eapol_to, ieee80211_eapol_timeout, ni);
     timeout_set(&ni->ni_sa_query_to, ieee80211_sa_query_timeout, ni);
 #endif
-    timeout_set(&ni->ni_addba_req_to[EDCA_AC_BE],
+    timeout_set(&ni->ni_addba_req_to[ItlQos::kBestEffort],
                 ieee80211_node_addba_request_ac_be_to, ni);
-    timeout_set(&ni->ni_addba_req_to[EDCA_AC_BK],
+    timeout_set(&ni->ni_addba_req_to[ItlQos::kBackground],
                 ieee80211_node_addba_request_ac_bk_to, ni);
-    timeout_set(&ni->ni_addba_req_to[EDCA_AC_VI],
+    timeout_set(&ni->ni_addba_req_to[ItlQos::kVideo],
                 ieee80211_node_addba_request_ac_vi_to, ni);
-    timeout_set(&ni->ni_addba_req_to[EDCA_AC_VO],
+    timeout_set(&ni->ni_addba_req_to[ItlQos::kVoice],
                 ieee80211_node_addba_request_ac_vo_to, ni);
     for (i = 0; i < nitems(ni->ni_addba_req_intval); i++)
         ni->ni_addba_req_intval[i] = 1;
@@ -2300,10 +2333,10 @@ ieee80211_ba_del(struct ieee80211_node *ni)
         }
     }
     
-    timeout_del(&ni->ni_addba_req_to[EDCA_AC_BE]);
-    timeout_del(&ni->ni_addba_req_to[EDCA_AC_BK]);
-    timeout_del(&ni->ni_addba_req_to[EDCA_AC_VI]);
-    timeout_del(&ni->ni_addba_req_to[EDCA_AC_VO]);
+    timeout_del(&ni->ni_addba_req_to[ItlQos::kBestEffort]);
+    timeout_del(&ni->ni_addba_req_to[ItlQos::kBackground]);
+    timeout_del(&ni->ni_addba_req_to[ItlQos::kVideo]);
+    timeout_del(&ni->ni_addba_req_to[ItlQos::kVoice]);
 }
 
 void ieee80211_ba_free(struct ieee80211_node *ni)
@@ -2321,10 +2354,10 @@ void ieee80211_ba_free(struct ieee80211_node *ni)
         timeout_free(&ba->ba_to);
     }
     
-    timeout_free(&ni->ni_addba_req_to[EDCA_AC_BE]);
-    timeout_free(&ni->ni_addba_req_to[EDCA_AC_BK]);
-    timeout_free(&ni->ni_addba_req_to[EDCA_AC_VI]);
-    timeout_free(&ni->ni_addba_req_to[EDCA_AC_VO]);
+    timeout_free(&ni->ni_addba_req_to[ItlQos::kBestEffort]);
+    timeout_free(&ni->ni_addba_req_to[ItlQos::kBackground]);
+    timeout_free(&ni->ni_addba_req_to[ItlQos::kVideo]);
+    timeout_free(&ni->ni_addba_req_to[ItlQos::kVoice]);
 }
 
 void
@@ -3280,28 +3313,28 @@ void
 ieee80211_node_addba_request_ac_be_to(void *arg)
 {
     struct ieee80211_node *ni = (struct ieee80211_node *)arg;
-    ieee80211_node_addba_request(ni, EDCA_AC_BE);
+    ieee80211_node_addba_request(ni, ItlQos::kBestEffort);
 }
 
 void
 ieee80211_node_addba_request_ac_bk_to(void *arg)
 {
     struct ieee80211_node *ni = (struct ieee80211_node *)arg;
-    ieee80211_node_addba_request(ni, EDCA_AC_BK);
+    ieee80211_node_addba_request(ni, ItlQos::kBackground);
 }
 
 void
 ieee80211_node_addba_request_ac_vi_to(void *arg)
 {
     struct ieee80211_node *ni = (struct ieee80211_node *)arg;
-    ieee80211_node_addba_request(ni, EDCA_AC_VI);
+    ieee80211_node_addba_request(ni, ItlQos::kVideo);
 }
 
 void
 ieee80211_node_addba_request_ac_vo_to(void *arg)
 {
     struct ieee80211_node *ni = (struct ieee80211_node *)arg;
-    ieee80211_node_addba_request(ni, EDCA_AC_VO);
+    ieee80211_node_addba_request(ni, ItlQos::kVoice);
 }
 
 #ifndef IEEE80211_STA_ONLY

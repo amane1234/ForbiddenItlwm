@@ -128,6 +128,7 @@ extern bool itlAWDLDefaults();
 #include <ItlAmpdu.hpp>
 #include <ItlRxCsum.hpp>
 #include <ItlTxOffload.hpp>
+#include <ItlQos.hpp>
 #include <AWDLRest.hpp>
 #include "iwx_mld_awdl.h"
 #include <ItlHeCaps.hpp>
@@ -5202,7 +5203,8 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     ring->cmd = (struct iwx_device_cmd*)ring->cmd_dma.vaddr;
 
     paddr = ring->cmd_dma.paddr;
-    bssAmsduBig = bssAmsduTx && stationId == IWX_STATION_ID && tid != IWX_MGMT_TID;
+    // Only for the usual traffic: the queues for calls, video and background transfers take less memory.
+    bssAmsduBig = bssAmsduTx && stationId == IWX_STATION_ID && tid == ItlQos::kBestEffort;
     ring->map_size = bssAmsduBig ? ItlBssAmsdu::kBaMapSize : 0;
 #ifdef AIRPORT_VTD
     // Every packet map is carved from the 32 MB pool AWDL's queues share: 12 KB ones only while enough stays free.
@@ -6368,8 +6370,9 @@ iwx_chan_ctxt_task(void *arg)
         return;
     }
     
-    err = that->iwx_phy_ctxt_update(sc, in->in_phyctxt,
-                                    in->in_phyctxt->channel, chains, chains, 0);
+    err = !sc->sc_chw_changed ? 0 :
+        that->iwx_phy_ctxt_update(sc, in->in_phyctxt, in->in_phyctxt->channel, chains, chains, 0);
+    sc->sc_chw_changed = false;
     if (err) {
         XYLog("%s: failed to update PHY (error %d)\n",
               __FUNCTION__, err);
@@ -6392,6 +6395,17 @@ iwx_chan_ctxt_task(void *arg)
 
 void ItlIwx::
 iwx_update_chw(struct ieee80211com *ic)
+{
+    struct iwx_softc *sc = (struct iwx_softc *)ic->ic_softc;
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    
+    if (ic->ic_state == IEEE80211_S_RUN && (sc->sc_flags & IWX_FLAG_STA_ACTIVE))
+        { sc->sc_chw_changed = true; that->iwx_add_task(sc, systq, &sc->chan_ctxt_task); }
+}
+
+// The router takes less for a while (ItlPeerLimit.hpp): only the rates for it change, not the channel.
+void ItlIwx::
+iwx_update_peer_limit(struct ieee80211com *ic)
 {
     struct iwx_softc *sc = (struct iwx_softc *)ic->ic_softc;
     ItlIwx *that = container_of(sc, ItlIwx, com);
@@ -22203,6 +22217,21 @@ int rs_fw_vht_highest_rx_mcs_index(struct iwx_softc *sc,
     return 0;
 }
 
+// What the router takes at the moment (ItlPeerLimit.hpp).
+static enum ieee80211_chan_width
+iwx_peer_chw(const struct ieee80211_node *ni)
+{
+    const unsigned most = ni->ni_limit.mhz == 20 ? IEEE80211_CHAN_WIDTH_20 : ni->ni_limit.mhz == 40 ? IEEE80211_CHAN_WIDTH_40 :
+        ni->ni_limit.mhz == 80 ? IEEE80211_CHAN_WIDTH_80 : IEEE80211_CHAN_WIDTH_160;
+    return static_cast<enum ieee80211_chan_width>(MIN(unsigned(ni->ni_chw), most));
+}
+
+static uint8_t
+iwx_peer_nss(const struct ieee80211_node *ni)
+{
+    return ni->ni_limit.streams != 0 && ni->ni_limit.streams < ni->ni_rx_nss ? ni->ni_limit.streams : ni->ni_rx_nss;
+}
+
 static void
 iwx_rs_fw_vht_set_enabled_rates(struct iwx_softc *sc,
                 struct iwx_tlc_config_cmd_v4 *cmd)
@@ -22211,17 +22240,17 @@ iwx_rs_fw_vht_set_enabled_rates(struct iwx_softc *sc,
     int i, highest_mcs;
     struct ieee80211com *ic = &sc->sc_ic;
 
-    for (i = 0; i < IWX_TLC_NSS_MAX && i < ic->ic_bss->ni_rx_nss; i++) {
+    for (i = 0; i < IWX_TLC_NSS_MAX && i < iwx_peer_nss(ic->ic_bss); i++) {
         highest_mcs = rs_fw_vht_highest_rx_mcs_index(sc, i + 1);
         if (!highest_mcs)
             continue;
 
         supp = (1 << (highest_mcs + 1)) - 1;
-        if (ic->ic_bss->ni_chw == IEEE80211_CHAN_WIDTH_20)
+        if (iwx_peer_chw(ic->ic_bss) == IEEE80211_CHAN_WIDTH_20)
             supp &= ~(1 << IWX_TLC_MNG_HT_RATE_MCS9);
 
         cmd->ht_rates[i][IWX_TLC_MCS_PER_BW_80] = htole16(supp);
-        if (ic->ic_bss->ni_chw == IEEE80211_CHAN_WIDTH_80P80 || ic->ic_bss->ni_chw == IEEE80211_CHAN_WIDTH_160)
+        if (iwx_peer_chw(ic->ic_bss) == IEEE80211_CHAN_WIDTH_80P80 || iwx_peer_chw(ic->ic_bss) == IEEE80211_CHAN_WIDTH_160)
             cmd->ht_rates[i][1] = cmd->ht_rates[i][0];
     }
 }
@@ -22267,12 +22296,12 @@ iwx_rs_fw_he_set_enabled_rates(struct iwx_softc *sc,
         ieee80211_he_mcs_intersection(le16toh(ni->ni_he_mcs_nss_supp.rx_mcs_160),
             le16toh(ic->ic_he_mcs_nss_supp.tx_mcs_160))
     };
-    if (ni->ni_chw != IEEE80211_CHAN_WIDTH_160)
+    if (iwx_peer_chw(ni) != IEEE80211_CHAN_WIDTH_160)
         maps[IWX_TLC_MCS_PER_BW_160] = 0xffff;
     bool ldpc = ni->ni_he_cap_elem.phy_cap_info[1] & IEEE80211_HE_PHY_CAP1_LDPC_CODING_IN_PAYLOAD;
     for (unsigned ss = 0; ss < IWX_TLC_NSS_MAX; ss++) {
         for (unsigned bw = 0; bw < 2; bw++) {
-            uint16_t mask = ss < ni->ni_rx_nss ?
+            uint16_t mask = ss < iwx_peer_nss(ni) ?
                 rs_fw_he_ieee80211_mcs_to_rs_mcs((maps[bw] >> (2 * ss)) & 3) : 0;
             if (!ldpc)
                 mask &= 0x03ff; /* HE MCS10/11 requires LDPC. */
@@ -22445,16 +22474,16 @@ iwx_rs_init(struct iwx_softc *sc, struct iwx_node *in, bool update)
         iwx_rs_fw_vht_set_enabled_rates(sc, &cfg_cmd);
     } else if (ni->ni_flags & IEEE80211_NODE_HT) {
         cfg_cmd.mode = IWX_TLC_MNG_MODE_HT;
-        cfg_cmd.ht_rates[IWX_TLC_NSS_1][IWX_TLC_MCS_PER_BW_80] = htole16(iwx_rs_ht_rates(sc, ni, ni->ni_chw == IEEE80211_CHAN_WIDTH_40 ? IEEE80211_HT_RATESET_CBW40_SISO : IEEE80211_HT_RATESET_SISO));
+        cfg_cmd.ht_rates[IWX_TLC_NSS_1][IWX_TLC_MCS_PER_BW_80] = htole16(iwx_rs_ht_rates(sc, ni, iwx_peer_chw(ni) == IEEE80211_CHAN_WIDTH_40 ? IEEE80211_HT_RATESET_CBW40_SISO : IEEE80211_HT_RATESET_SISO));
         // Not for an access point in static SM power save (one receive chain), as iwlwifi (ItlTlcRates.hpp).
-        if (ItlTlc::htTwoStreams(ni->ni_htcaps, ni->ni_rx_nss))
-            cfg_cmd.ht_rates[IWX_TLC_NSS_2][IWX_TLC_MCS_PER_BW_80] = htole16(iwx_rs_ht_rates(sc, ni, ni->ni_chw == IEEE80211_CHAN_WIDTH_40 ? IEEE80211_HT_RATESET_CBW40_MIMO2 : IEEE80211_HT_RATESET_MIMO2));
+        if (ItlTlc::htTwoStreams(ni->ni_htcaps, iwx_peer_nss(ni)))
+            cfg_cmd.ht_rates[IWX_TLC_NSS_2][IWX_TLC_MCS_PER_BW_80] = htole16(iwx_rs_ht_rates(sc, ni, iwx_peer_chw(ni) == IEEE80211_CHAN_WIDTH_40 ? IEEE80211_HT_RATESET_CBW40_MIMO2 : IEEE80211_HT_RATESET_MIMO2));
     } else
         cfg_cmd.mode = IWX_TLC_MNG_MODE_NON_HT;
 
     if (ni->ni_flags & IEEE80211_NODE_HE)
         XYLog("HE TLC: mode=%u width=%s nss=%u rates80=%04x/%04x rates160=%04x/%04x\n",
-            cfg_cmd.mode, ieee80211_chan_width_name[ni->ni_chw], ni->ni_rx_nss,
+            cfg_cmd.mode, ieee80211_chan_width_name[iwx_peer_chw(ni)], iwx_peer_nss(ni),
             le16toh(cfg_cmd.ht_rates[0][0]), le16toh(cfg_cmd.ht_rates[1][0]),
             le16toh(cfg_cmd.ht_rates[0][1]), le16toh(cfg_cmd.ht_rates[1][1]));
     if (awdlBaTlc) {
@@ -22494,7 +22523,7 @@ iwx_rs_init(struct iwx_softc *sc, struct iwx_node *in, bool update)
         goto send;
     }
     cfg_cmd.sta_id = IWX_STATION_ID;
-    cfg_cmd.max_ch_width = update ? iwx_rs_fw_bw_from_sta_bw(ni->ni_chw) : IWX_RATE_MCS_CHAN_WIDTH_20;
+    cfg_cmd.max_ch_width = update ? iwx_rs_fw_bw_from_sta_bw(iwx_peer_chw(ni)) : IWX_RATE_MCS_CHAN_WIDTH_20;
     cfg_cmd.chains = iwx_rs_fw_set_active_chains(iwx_fw_valid_tx_ant(sc));
     cfg_cmd.flags = iwx_rs_fw_get_config_flags(sc);
     if ((ni->ni_flags & IEEE80211_NODE_HE) == 0) {
@@ -28606,7 +28635,7 @@ _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3
     int ac = EDCA_AC_BE; /* XXX */
     int nsubf;
     
-    if (!(ifp->if_flags & IFF_RUNNING) || ifq_is_oactive(&ifp->if_snd) ||
+    if (!(ifp->if_flags & IFF_RUNNING) ||
         (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_TXFLUSH)) ||
         (ic->ic_state == IEEE80211_S_RUN && sc->ns_nstate != IEEE80211_S_RUN)) {
         return kIOReturnError;
@@ -28614,22 +28643,24 @@ _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3
     
     for (;;) {
         nsubf = 1;
-        /* why isn't this done per-queue? */
-        if (!sc->qfullmsk.empty()) {
-            ifq_set_oactive(&ifp->if_snd);
-            break;
-        }
-
         /* Don't queue additional frames while flushing Tx queues. */
         if (sc->sc_flags & IWX_FLAG_TXFLUSH)
             break;
         
         /* need to send management frames even if we're not RUNning */
-        m = mq_dequeue(&ic->ic_mgtq);
+        // They have their own queue and pass a full one for data, as with Linux: on a bad link that takes a while to
+        // drain, and the router doesn't wait that long for an answer.
+        m = sc->qfullmsk.isSet(sc->first_data_qid) ? NULL : mq_dequeue(&ic->ic_mgtq);
         if (m) {
             //            ni = m->m_pkthdr.ph_cookie;
             ni = (struct ieee80211_node *)mbuf_pkthdr_rcvif(m);
             goto sendit;
+        }
+        
+        /* why isn't this done per-queue? */
+        if (!sc->qfullmsk.empty()) {
+            ifq_set_oactive(&ifp->if_snd);
+            break;
         }
         
         if (
@@ -31839,7 +31870,8 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         timeout_set(&ctKillTimer, ctKillTimeout, sc);
         rfkillReportPower = PE_parse_boot_argn("-itlwmrfkillpower", &dummy, sizeof(dummy));
         bssAmsduTx = !PE_parse_boot_argn("-itlwmnoamsdu", &dummy, sizeof(dummy));
-        ic->ic_roam.enabled = PE_parse_boot_argn("-itlwmroam", &dummy, sizeof(dummy));
+        ic->ic_ft.enabled = PE_parse_boot_argn("-itlwmft", &dummy, sizeof(dummy));
+        ic->ic_roam.enabled = ic->ic_ft.enabled || PE_parse_boot_argn("-itlwmroam", &dummy, sizeof(dummy));
         if (bssAmsduTx) {
             if (OSSerializer *live = OSSerializer::forTarget(nullptr, bssAmsduTxSerialize)) {
                 IORegistryEntry::getRegistryRoot()->setProperty("ITLBssAmsduTx", live);
@@ -32300,6 +32332,12 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     ic->ic_ampdu_tx_start = iwx_ampdu_tx_start;
     ic->ic_ampdu_tx_stop = iwx_ampdu_tx_stop;
     ic->ic_update_chw = iwx_update_chw;
+    {
+        int dummy;
+        if (!PE_parse_boot_argn("-itlwmnoopmode", &dummy, sizeof(dummy)))
+            ic->ic_update_peer_limit = iwx_update_peer_limit;
+        ic->ic_wmm_off = PE_parse_boot_argn("-itlwmnowmm", &dummy, sizeof(dummy));
+    }
     /*
      * We cannot read the MAC address without loading the
      * firmware from disk. Postpone until mountroot is done.

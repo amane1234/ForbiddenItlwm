@@ -48,6 +48,7 @@
 
 #include <sys/tree.h>
 #include <sys/_mbuf.h>
+#include <ItlPeerLimit.hpp>
 #include <libkern/OSAtomic.h>
 
 #define	IEEE80211_PSCAN_WAIT	5		/* passive scan wait */
@@ -500,6 +501,8 @@ struct ieee80211_node {
 	int			ni_vht_ss;	/* VHT # spatial streams */
     
     uint8_t     ni_rx_nss;
+    u_int8_t    ni_mde[5];      /* Mobility Domain element, read only with -itlwmft (ItlFt.hpp) */
+    ItlPeerLimit::Limit ni_limit;   /* what the AP takes for now, less than it announced (ItlPeerLimit.hpp) */
 
 	/* others */
 	u_int16_t		ni_associd;	/* assoc response */

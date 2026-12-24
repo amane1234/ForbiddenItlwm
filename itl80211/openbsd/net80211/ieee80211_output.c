@@ -74,6 +74,7 @@
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_priv.h>
 #include <ItlHeCaps.hpp>
+#include <ItlQos.hpp>
 #include <crypto/sha1.h>
 #include <crypto/hmac.h>
 #include <crypto/sha2.h>
@@ -441,59 +442,21 @@ ieee80211_up_to_ac(struct ieee80211com *ic, int up)
 	return ac;
 }
 
-/*
- * Get mbuf's user-priority: if mbuf is not VLAN tagged, select user-priority
- * based on the DSCP (Differentiated Services Codepoint) field.
- */
+/* The TID of an Ethernet frame: by its DSCP or the class macOS gave it (ItlQos.hpp). */
 int
 ieee80211_classify(struct ieee80211com *ic, mbuf_t m)
 {
-	struct ether_header eh;
-	u_int8_t ds_field;
-#if NVLAN > 0
-	if (m->m_flags & M_VLANTAG)	/* use VLAN 802.1D user-priority */
-		return EVL_PRIOFTAG(m->m_pkthdr.ether_vtag);
-#endif
-    mbuf_copydata(m, 0, sizeof(eh), (caddr_t)&eh);
-    if (eh.ether_type == htons(ETHERTYPE_IP)) {
-        struct ip ip;
-        mbuf_copydata(m, sizeof(eh), sizeof(ip), (caddr_t)&ip);
-        if (ip.ip_v != 4)
-            return 0;
-        ds_field = ip.ip_tos;
-    }
-#ifdef INET6
-    else if (eh.ether_type == htons(ETHERTYPE_IPV6)) {
-        struct ip6_hdr ip6;
-        u_int32_t flowlabel;
-        mbuf_copydata(m, sizeof(eh), sizeof(ip6), (caddr_t)&ip6);
-        flowlabel = ntohl(ip6.ip6_flow);
-        if ((flowlabel >> 28) != 6)
-            return 0;
-        ds_field = (flowlabel >> 20) & 0xff;
-    }
-#endif    /* INET6 */
-    else    /* neither IPv4 nor IPv6 */
-        return 0;
+	u_int8_t head[16];
+	u_int8_t tid;
 
-    /*
-     * Map Differentiated Services Codepoint field (see RFC2474).
-     * Preserves backward compatibility with IP Precedence field.
-     */
-    switch (ds_field & 0xfc) {
-        case IPTOS_PREC_PRIORITY:
-            return EDCA_AC_VI;
-        case IPTOS_PREC_IMMEDIATE:
-            return EDCA_AC_BK;
-        case IPTOS_PREC_FLASH:
-        case IPTOS_PREC_FLASHOVERRIDE:
-        case IPTOS_PREC_CRITIC_ECP:
-        case IPTOS_PREC_INTERNETCONTROL:
-        case IPTOS_PREC_NETCONTROL:
-            return EDCA_AC_VO;
-        default:
-            return EDCA_AC_BE;
-    }
+	if (ic->ic_wmm_off || mbuf_pkthdr_len(m) < sizeof(head) || mbuf_copydata(m, 0, sizeof(head), head) != 0)
+		return ItlQos::kBestEffort;
+	tid = ItlQos::tidOf(head, sizeof(head), (unsigned)mbuf_get_traffic_class(m));
+	/* Admission control isn't supported: a lower category that doesn't require it (802.11-2012 9.19.4.2.3). */
+	while (tid != ItlQos::kBackground &&
+	    ic->ic_edca_ac[tid == ItlQos::kVoice ? EDCA_AC_VO : tid == ItlQos::kVideo ? EDCA_AC_VI : EDCA_AC_BE].ac_acm)
+		tid = ItlQos::lower(tid);
+	return tid;
 }
 
 int
@@ -1070,6 +1033,11 @@ ieee80211_add_rsn_body(u_int8_t *frm, struct ieee80211com *ic,
         *frm++ = 2;
         count++;
     }
+    if (!wpa && (ni->ni_rsnakms & IEEE80211_AKM_FT_PSK)) {
+        memcpy(frm, oui, 3); frm += 3;
+        *frm++ = 4;
+        count++;
+    }
     if (!wpa && (ni->ni_rsnakms & IEEE80211_AKM_SHA256_8021X)) {
         memcpy(frm, oui, 3); frm += 3;
         *frm++ = 5;
@@ -1343,15 +1311,16 @@ ieee80211_add_vhtcaps(uint8_t *frm, struct ieee80211com *ic)
 }
 
 /* Extended Capabilities (9.4.2.26) of ten octets: bit 77, TWT Requester Support (octet 9, bit 5), and bit 19, BSS
- * Transition (octet 2, bit 3). */
+ * Transition (octet 2, bit 3), and bit 62, Operating Mode Notification (octet 7, bit 6: ItlPeerLimit.hpp). */
 uint8_t *
-ieee80211_add_xcaps(uint8_t *frm, bool twt, bool transition)
+ieee80211_add_xcaps(uint8_t *frm, bool twt, bool transition, bool opmode)
 {
     *frm++ = IEEE80211_ELEMID_XCAPS;
     *frm++ = IEEE80211_TWT_XCAPS_LEN;
     memset(frm, 0, IEEE80211_TWT_XCAPS_LEN);
     frm[9] = twt ? 0x20 : 0;
     frm[2] = transition ? 0x08 : 0;
+    frm[7] = opmode ? 0x40 : 0;
     return frm + IEEE80211_TWT_XCAPS_LEN;
 }
 
@@ -1599,6 +1568,23 @@ ieee80211_get_auth(struct ieee80211com *ic, struct ieee80211_node *ni,
 	u_int8_t pmk[IEEE80211_PMK_LEN] = {0};
 	u_int8_t pmkid[IEEE80211_PMKID_LEN] = {0};
 
+	/* The first authentication frame of a fast transition (ItlFt.hpp) */
+	if (ic->ic_ft.fast && ni == ic->ic_bss && status == IEEE80211_STATUS_SUCCESS && seq == IEEE80211_AUTH_OPEN_REQUEST) {
+		m = ieee80211_getmgmt(MBUF_DONTWAIT, MT_DATA, 2 * 3 + 2 + IEEE80211_RSNIE_MAXLEN + ItlFt::kMaxRequest);
+		if (m == NULL)
+			return NULL;
+		u_int8_t *const body = mtod(m, u_int8_t *);
+		frm = body;
+		LE_WRITE_2(frm, ItlFt::kAuthAlgorithm); frm += 2;
+		LE_WRITE_2(frm, seq); frm += 2;
+		LE_WRITE_2(frm, status); frm += 2;
+		frm = ieee80211_add_rsn(frm, ic, ni);
+		frm = ItlFt::add(frm, ic->ic_ft.domain, NULL, ic->ic_ft.snonce, ic->ic_ft.holder, NULL);
+		mbuf_pkthdr_setlen(m, frm - body);
+		mbuf_setlen(m, frm - body);
+		return m;
+	}
+
 	/*
 	 * SAE auth frames replace the open/shared sequence with a commit
 	 * then a confirm.  Nothing here runs unless WPA3 is on
@@ -1785,8 +1771,9 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 	    ((ic->ic_flags & IEEE80211_F_HTON) ? sizeof(struct ieee80211_ie_htcap) + sizeof(struct ieee80211_wme_info) : 0) +
         (vht_on ? sizeof(struct ieee80211_ie_vhtcap) + 2 : 0) +
         ((ic->ic_flags & IEEE80211_F_HEON) ? (sizeof(struct ieee80211_he_cap_elem) + 2 + 1 + sizeof(struct ieee80211_he_mcs_nss_supp) + IEEE80211_HE_PPE_THRES_MAX_LEN) : 0)
-        + (((ic->ic_flags & IEEE80211_F_HEON) || ic->ic_roam.enabled) ? 2 + IEEE80211_TWT_XCAPS_LEN : 0)
+        + (((ic->ic_flags & IEEE80211_F_HEON) || ic->ic_roam.enabled || vht_on) ? 2 + IEEE80211_TWT_XCAPS_LEN : 0)
         + (ic->ic_roam.enabled ? 2 + 5 : 0)
+        + (ni->ni_rsnakms == IEEE80211_AKM_FT_PSK ? ItlFt::kMaxRequest : 0)
         + 9
 	);
 	if (m == NULL)
@@ -1807,13 +1794,17 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 	LE_WRITE_2(frm, capinfo); frm += 2;
 	LE_WRITE_2(frm, ic->ic_lintval); frm += 2;
 	if (type == IEEE80211_FC0_SUBTYPE_REASSOC_REQ) {
-		IEEE80211_ADDR_COPY(frm, ic->ic_bss->ni_bssid);
+		IEEE80211_ADDR_COPY(frm, ic->ic_ft.fast ? ic->ic_ft.from : ic->ic_bss->ni_bssid);
 		frm += IEEE80211_ADDR_LEN;
 	}
 	frm = ieee80211_add_ssid(frm, ni->ni_essid, ni->ni_esslen);
 	frm = ieee80211_add_rates(frm, rs);
 	if (rs->rs_nrates > IEEE80211_RATE_SIZE)
 		frm = ieee80211_add_xrates(frm, rs);
+	const u_int8_t *const rsn = frm;
+	/* A first association names no key: the one of the last handshake is another access point's or an old one. */
+	if (ni->ni_rsnakms == IEEE80211_AKM_FT_PSK && !ic->ic_ft.fast)
+		ni->ni_flags &= ~IEEE80211_NODE_PMKID;
 	if ((ic->ic_flags & IEEE80211_F_RSNON) &&
 		(ni->ni_rsnprotos & IEEE80211_PROTO_RSN)) {
 #ifdef USE_APPLE_SUPPLICANT
@@ -1824,6 +1815,19 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 		else
 #endif
 		frm = ieee80211_add_rsn(frm, ic, ni);
+	}
+	if ((ic->ic_flags & IEEE80211_F_RSNON) && ni->ni_rsnakms == IEEE80211_AKM_FT_PSK) {
+		ItlFt::State *ft = &ic->ic_ft;
+		if (ft->fast) {
+			const u_int8_t *mde = frm;
+			frm = ItlFt::add(frm, ft->domain, ft->anonce, ft->snonce, ft->holder, ft->r1);
+			u_int8_t *fte = (u_int8_t *)mde + ItlFt::kMdeSize;
+			ItlFt::mic(ft->keys.ptk, ft->own, ni->ni_bssid, 5, { rsn, (size_t)(mde - rsn) },
+			    { mde, ItlFt::kMdeSize }, { fte, (size_t)(frm - fte) }, fte + 4);
+		} else {
+			memcpy(frm, ni->ni_mde, sizeof(ni->ni_mde));
+			frm += sizeof(ni->ni_mde);
+		}
 	}
 	/*
 	 * SAE-capable APs expect the RSNXE right after the RSN IE.  We only
@@ -1859,11 +1863,13 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
     ni->ni_he_requested = ieee80211_he_supported(ic, ni);
     /*
      * TWT requester (unless -itlwmnotwt): the Extended Capabilities element with bit 77 set, to match the TWT Requester
-     * Support bit in the HE capabilities. Only then: an association request without TWT carries no such element.
+     * Support bit in the HE capabilities. Bit 62 when the driver follows
+     * the router's Operating Mode notifications, which it may send only then.
      */
     const bool twt = ni->ni_he_requested && (ic->ic_he_cap_elem.mac_cap_info[0] & IEEE80211_HE_MAC_CAP0_TWT_REQ);
-    if (twt || ic->ic_roam.enabled)
-        frm = ieee80211_add_xcaps(frm, twt, ic->ic_roam.enabled);
+    const bool opmode = vht_on && ic->ic_update_peer_limit != NULL;
+    if (twt || ic->ic_roam.enabled || opmode)
+        frm = ieee80211_add_xcaps(frm, twt, ic->ic_roam.enabled, opmode);
     
     if (vht_on)
         frm = ieee80211_add_vhtcaps(frm, ic);

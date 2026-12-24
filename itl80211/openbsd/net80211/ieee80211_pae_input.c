@@ -264,6 +264,96 @@ done:
     mbuf_freem(m);
 }
 
+/* The session keys from message 1 or 3. 0: there is nothing to make them from. */
+static int
+ieee80211_sta_derive_ptk(struct ieee80211com *ic, struct ieee80211_node *ni, const u_int8_t *anonce, struct ieee80211_ptk *ptk)
+{
+    ItlFt::State *ft = &ic->ic_ft;
+    
+    if (ni->ni_rsnakms != IEEE80211_AKM_FT_PSK) {
+        ieee80211_derive_ptk((enum ieee80211_akm)ni->ni_rsnakms, ni->ni_pmk, ni->ni_macaddr,
+                             ic->ic_myaddr, anonce, ic->ic_nonce, ptk);
+        return 1;
+    }
+    if (!ft->known)
+        return 0;
+    static_assert(sizeof(ptk->kck) == 16 && offsetof(struct ieee80211_ptk, kek) == 16 && offsetof(struct ieee80211_ptk, tk) == 32,
+                  "ItlFt::Keys::ptk");
+    memcpy(ft->anonce, anonce, sizeof(ft->anonce));
+    memcpy(ft->snonce, ic->ic_nonce, sizeof(ft->snonce));
+    ft->derive(ni->ni_pmk, ni->ni_macaddr);
+    memset(ptk, 0, sizeof(*ptk));
+    memcpy(ptk, ft->keys.ptk, sizeof(ft->keys.ptk));
+    return 1;
+}
+
+/*
+ * The end of a fast transition (ItlFt.hpp), once the driver is in the RUN state: the keys that came with the reassociation
+ * go in, and the port opens without a handshake. As ieee80211_recv_4way_msg3().
+ */
+void
+ieee80211_ft_install(struct ieee80211com *ic, struct ieee80211_node *ni)
+{
+    ItlFt::State *ft = &ic->ic_ft;
+    struct ieee80211_key *k = &ni->ni_pairwise_key;
+    int error;
+    
+    memset(&ni->ni_ptk, 0, sizeof(ni->ni_ptk));
+    memcpy(&ni->ni_ptk, ft->keys.ptk, sizeof(ft->keys.ptk));
+    memcpy(ni->ni_pmk, ic->ic_psk, IEEE80211_PMK_LEN);
+    ni->ni_flags |= IEEE80211_NODE_PMK;
+    ni->ni_flags &= ~IEEE80211_NODE_RSN_NEW_PTK;
+    ni->ni_replaycnt_ok = 0;
+    
+    memset(k, 0, sizeof(*k));
+    k->k_cipher = ni->ni_rsncipher;
+    k->k_len = MIN(ieee80211_cipher_keylen(ni->ni_rsncipher), 16);
+    memcpy(k->k_key, ni->ni_ptk.tk, k->k_len);
+    error = ni->ni_rsncipher != IEEE80211_CIPHER_CCMP ? EINVAL : (*ic->ic_set_key)(ic, ni, k);
+    if (error == 0) {
+        k = &ic->ic_nw_keys[ft->group.id];
+        memset(k, 0, sizeof(*k));
+        k->k_id = ft->group.id;
+        k->k_cipher = ni->ni_rsngroupcipher;
+        k->k_flags = IEEE80211_KEY_GROUP;
+        k->k_rsc[0] = LE_READ_6(ft->group.sequence);
+        k->k_len = ft->group.length;
+        memcpy(k->k_key, ft->group.key, k->k_len);
+        error = (*ic->ic_set_key)(ic, ni, k);
+    }
+    if (error == 0 && ft->integrity.present) {
+        k = &ic->ic_nw_keys[ft->integrity.id];
+        memset(k, 0, sizeof(*k));
+        k->k_id = ft->integrity.id;
+        k->k_cipher = ni->ni_rsngroupmgmtcipher;
+        k->k_flags = IEEE80211_KEY_IGTK;
+        k->k_mgmt_rsc = LE_READ_6(ft->integrity.sequence);
+        k->k_len = 16;
+        memcpy(k->k_key, ft->integrity.key, k->k_len);
+        error = (*ic->ic_set_key)(ic, ni, k);
+        if (error == 0) {
+            ni->ni_flags |= IEEE80211_NODE_TXMGMTPROT | IEEE80211_NODE_RXMGMTPROT;
+            ic->ic_igtk_kid = ft->integrity.id;
+        }
+    }
+    ft->end();
+    if (error != 0) {
+        XYLog("%s: could not install the keys (%d)\n", __FUNCTION__, error);
+        ft->forget();
+        IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_REASON_AUTH_LEAVE);
+        ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+        return;
+    }
+    ft->moves++;
+    ni->ni_flags |= IEEE80211_NODE_TXRXPROT;
+    ni->ni_rsn_supp_state = RNSA_SUPP_PTKDONE;
+    ni->ni_port_valid = 1;
+    ni->ni_assoc_fail = 0;
+    ic->ic_rsngroupcipher = ni->ni_rsngroupcipher;
+    XYLog("%s: moved by fast transition\n", __FUNCTION__);
+    ieee80211_set_link_state(ic, LINK_STATE_UP);
+}
+
 /*
  * Process Message 1 of the 4-Way Handshake (sent by Authenticator).
  */
@@ -360,8 +450,13 @@ ieee80211_recv_4way_msg1(struct ieee80211com *ic,
     arc4random_buf(ic->ic_nonce, EAPOL_KEY_NONCE_LEN);
     
     /* TPTK = CalcPTK(PMK, ANonce, SNonce) */
-    ieee80211_derive_ptk((enum ieee80211_akm)ni->ni_rsnakms, ni->ni_pmk, ni->ni_macaddr,
-                         ic->ic_myaddr, ni->ni_nonce, ic->ic_nonce, &tptk);
+    if (!ieee80211_sta_derive_ptk(ic, ni, ni->ni_nonce, &tptk))
+        return;
+    if (ni->ni_rsnakms == IEEE80211_AKM_FT_PSK) {
+        /* Message 2 names the key. */
+        memcpy(ni->ni_pmkid, ic->ic_ft.keys.r1Name, IEEE80211_PMKID_LEN);
+        ni->ni_flags |= IEEE80211_NODE_PMKID;
+    }
     
     /* We are now expecting a new pairwise key. */
     ni->ni_flags |= IEEE80211_NODE_RSN_NEW_PTK;
@@ -500,8 +595,8 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
         return;
     }
     /* TPTK = CalcPTK(PMK, ANonce, SNonce) */
-    ieee80211_derive_ptk((enum ieee80211_akm)ni->ni_rsnakms, ni->ni_pmk, ni->ni_macaddr,
-                         ic->ic_myaddr, key->nonce, ic->ic_nonce, &tptk);
+    if (!ieee80211_sta_derive_ptk(ic, ni, key->nonce, &tptk))
+        return;
     
     info = BE_READ_2(key->info);
     
@@ -629,6 +724,23 @@ ieee80211_recv_4way_msg3(struct ieee80211com *ic,
      * Check that first WPA/RSN IE is identical to the one received in
      * the beacon or probe response frame.
      */
+    if (ni->ni_rsnakms == IEEE80211_AKM_FT_PSK) {
+        /* With the name of the key added, and the MD and FT elements of the association. */
+        ItlFt::State *ft = &ic->ic_ft;
+        const u_int8_t *data = (const u_int8_t *)&key[1];
+        const size_t length = BE_READ_2(key->paylen);
+        const ItlFt::Element mde = ItlFt::find(data, length, ItlFt::kMobilityDomain),
+            fte = ItlFt::find(data, length, ItlFt::kFastTransition);
+        ItlFt::Fast fast;
+        if (ni->ni_rsnie == NULL ||
+            !ItlFt::sameButName({ rsnie1, (size_t)rsnie1[1] + 2 }, { ni->ni_rsnie, (size_t)ni->ni_rsnie[1] + 2 }, ft->keys.r1Name) ||
+            mde.size != ItlFt::kMdeSize || memcmp(mde.data, ft->echo, mde.size) != 0 || !ItlFt::readFast(fte, &fast) ||
+            fast.r0.length != ft->holder.length || memcmp(fast.r0.id, ft->holder.id, fast.r0.length) != 0 ||
+            !fast.hasR1 || memcmp(fast.r1, ft->r1, sizeof(fast.r1)) != 0) {
+            reason = IEEE80211_REASON_RSN_DIFFERENT_IE;
+            goto deauth;
+        }
+    } else
     if (ni->ni_rsnie == NULL || rsnie1[1] != ni->ni_rsnie[1] ||
         memcmp(rsnie1, ni->ni_rsnie, 2 + rsnie1[1]) != 0) {
         reason = IEEE80211_REASON_RSN_DIFFERENT_IE;

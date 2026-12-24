@@ -356,6 +356,8 @@ ieee80211_send_4way_msg2(struct ieee80211com *ic, struct ieee80211_node *ni,
         pktlen = 2 + IEEE80211_WPAIE_MAXLEN;
     else {
         pktlen = 2 + IEEE80211_RSNIE_MAXLEN;
+        if (ni->ni_rsnakms == IEEE80211_AKM_FT_PSK)
+            pktlen += ic->ic_ft.echoSize;
         /* WPA3 must echo the RSNXE in message 2 as well. */
         if (ieee80211_node_allow_wpa3(ic, ni) &&
             ni->ni_sae.sae_state == SAE_STATE_ACCEPTED)
@@ -389,6 +391,11 @@ ieee80211_send_4way_msg2(struct ieee80211com *ic, struct ieee80211_node *ni,
         if (ieee80211_node_allow_wpa3(ic, ni) &&
             ni->ni_sae.sae_state == SAE_STATE_ACCEPTED)
             frm = ieee80211_add_rsnxe_h2e(frm);
+        if (ni->ni_rsnakms == IEEE80211_AKM_FT_PSK) {
+            /* The MD and FT elements of the association response */
+            memcpy(frm, ic->ic_ft.echo, ic->ic_ft.echoSize);
+            frm += ic->ic_ft.echoSize;
+        }
     }
     size_t l = frm - (u_int8_t *)key;
     mbuf_pkthdr_setlen(m, l);

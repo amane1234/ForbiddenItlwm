@@ -1780,7 +1780,7 @@ static_assert(sizeof(struct ieee80211_rsnparams) == sizeof(struct itl_rsn_params
               offsetof(struct ieee80211_rsnparams, rsn_npmkids) == offsetof(struct itl_rsn_params, rsn_npmkids) &&
               offsetof(struct ieee80211_rsnparams, rsn_pmkids) == offsetof(struct itl_rsn_params, rsn_pmkids) &&
               sizeof(enum ieee80211_cipher) == 4 && sizeof(enum ieee80211_akm) == 4 &&
-              IEEE80211_CIPHER_CCMP == 0x08 && IEEE80211_CIPHER_BIP == 0x20 && IEEE80211_AKM_SAE == 0x10 &&
+              IEEE80211_CIPHER_CCMP == 0x08 && IEEE80211_CIPHER_BIP == 0x20 && IEEE80211_AKM_SAE == 0x10 && IEEE80211_AKM_FT_PSK == 0x20 &&
               IEEE80211_STATUS_IE_INVALID == 40 && IEEE80211_STATUS_BAD_GROUP_CIPHER == 41 &&
               IEEE80211_STATUS_BAD_PAIRWISE_CIPHER == 42 && IEEE80211_STATUS_RSN_IE_VER_UNSUP == 44 &&
               IEEE80211_PMKID_LEN == 16, "ieee80211_rsnparams layout (itl_core ABI)");
@@ -1845,6 +1845,8 @@ ieee80211_parse_rsn_akm(const u_int8_t selector[4])
                 return IEEE80211_AKM_8021X;
             case 2:    /* PSK */
                 return IEEE80211_AKM_PSK;
+            case 4:    /* fast transition with a PSK */
+                return IEEE80211_AKM_FT_PSK;
             case 5:    /* IEEE 802.1X with SHA256 KDF */
                 return IEEE80211_AKM_SHA256_8021X;
             case 6:    /* PSK with SHA256 KDF */
@@ -2186,6 +2188,8 @@ ieee80211_recv_csa(struct ieee80211com *ic, const u_int8_t *csa, const u_int8_t 
 	(*ic->ic_chanswitch)(ic, c, count, mode);
 }
 
+static void ieee80211_set_peer_limit(struct ieee80211com *, const ItlPeerLimit::Limit *);
+
 void
 ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
                           struct ieee80211_node *rni, struct ieee80211_rxinfo *rxi, int isprobe)
@@ -2518,6 +2522,13 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
         is_new = 0;
     
     ni->ni_chan = &ic->ic_channels[chan];
+    if (ic->ic_ft.enabled) {
+        const size_t fixed = sizeof(struct ieee80211_frame) + 12;
+        ItlFt::Domain domain = {};
+        if (mbuf_len(m) > fixed)
+            ItlFt::readDomain(mtod(m, const u_int8_t *) + fixed, mbuf_len(m) - fixed, &domain);
+        memcpy(ni->ni_mde, domain.mde, sizeof(ni->ni_mde));
+    }
     
     if (htcaps)
         ieee80211_setup_htcaps(ni, htcaps + 2, htcaps[1]);
@@ -2544,6 +2555,13 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
         ic->ic_state == IEEE80211_S_RUN &&
         ni->ni_state == IEEE80211_STA_BSS) {
         int updateprot = 0;
+        /* Timestamp, beacon interval and capabilities, then the elements. */
+        const size_t fixed = sizeof(struct ieee80211_frame) + 12;
+        ItlPeerLimit::Limit limit = ic->ic_bss->ni_limit;
+        if (ic->ic_update_peer_limit != NULL && (ic->ic_bss->ni_flags & IEEE80211_NODE_VHT) &&
+            IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_bssid) && mbuf_len(m) > fixed &&
+            ItlPeerLimit::element(mtod(m, const u_int8_t *) + fixed, mbuf_len(m) - fixed, &limit))
+            ieee80211_set_peer_limit(ic, &limit);
         /*
          * Check if protection mode has changed since last beacon.
          */
@@ -2968,6 +2986,14 @@ ieee80211_recv_auth(struct ieee80211com *ic, mbuf_t m,
     if (algo == IEEE80211_AUTH_ALG_SAE) {
         ieee80211_auth_sae(ic, wh, frm, mbuf_len(m) - sizeof(*wh) - 6,
             ni, rxi, seq, status);
+        return;
+    }
+    if (algo == ItlFt::kAuthAlgorithm && ic->ic_ft.enabled) {
+        ieee80211_auth_ft(ic, frm, mbuf_len(m) - sizeof(*wh) - 6, ni, seq, status);
+        return;
+    }
+    if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_ft.fast) {
+        ic->ic_stats.is_rx_bad_auth++;
         return;
     }
     if (ic->ic_opmode == IEEE80211_M_STA && ic->ic_bss != NULL &&
@@ -3515,6 +3541,32 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
         ic->ic_stats.is_rx_assoc_norate++;
         return;
     }
+    if ((ic->ic_flags & IEEE80211_F_RSNON) && ni->ni_rsnakms == IEEE80211_AKM_FT_PSK) {
+        /* 802.11r: the keys of a move, or at a first association who holds the ones for later moves (ItlFt.hpp) */
+        const size_t fixed = sizeof(*wh) + 6;
+        const u_int8_t *elements = mtod(m, const u_int8_t *) + fixed;
+        ItlFt::State *ft = &ic->ic_ft;
+        ItlFt::Domain domain;
+        const bool fast = ft->fast;
+        memcpy(domain.mde, ni->ni_mde, sizeof(domain.mde));
+        if (ni != ic->ic_bss)
+            return;
+        if (fast ? !ft->reassociated(elements, mbuf_len(m) - fixed, ni->ni_bssid,
+                                     ieee80211_cipher_keylen(ni->ni_rsngroupcipher), (ni->ni_flags & IEEE80211_NODE_MFP) != 0) :
+            !ft->associated(elements, mbuf_len(m) - fixed, domain, ni->ni_essid, ni->ni_esslen, ic->ic_myaddr)) {
+            XYLog("%s: the answer to a%s association doesn't fit 802.11r\n", __FUNCTION__, fast ? " fast" : " first");
+            ft->refusals++;
+            if (!fast) {
+                /* Not a network it works with: the password without 802.11r from here on. */
+                ft->enabled = false;
+                ic->ic_rsnakms &= ~IEEE80211_AKM_FT_PSK;
+            }
+            ft->forget();
+            IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_DEAUTH, IEEE80211_REASON_AUTH_LEAVE);
+            ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+            return;
+        }
+    }
     ni->ni_capinfo = capinfo;
     ni->ni_associd = associd;
     if (edcaie != NULL || wmmie != NULL) {
@@ -3562,6 +3614,7 @@ ieee80211_recv_assoc_resp(struct ieee80211com *ic, mbuf_t m,
         ieee80211_setmode(ic, ieee80211_chan2mode(ic, ni->ni_chan));
     
     ieee80211_sta_set_rx_nss(ic, ni);
+    memset(&ni->ni_limit, 0, sizeof(ni->ni_limit));
     /*
      * Reset the erp state (mostly the slot time) now that
      * our operating mode has been nailed down.
@@ -4291,6 +4344,37 @@ ieee80211_recv_sa_query_resp(struct ieee80211com *ic, mbuf_t m,
 }
 #endif
 
+/* The access point takes a narrower channel or fewer streams now, or all of them again (ItlPeerLimit.hpp). */
+static void
+ieee80211_set_peer_limit(struct ieee80211com *ic, const ItlPeerLimit::Limit *limit)
+{
+    struct ieee80211_node *ni = ic->ic_bss;
+    
+    if (ni->ni_limit.mhz == limit->mhz && ni->ni_limit.streams == limit->streams)
+        return;
+    XYLog("%s: access point's limit now %u MHz, %u streams (0: none)\n", __FUNCTION__, limit->mhz, limit->streams);
+    ni->ni_limit = *limit;
+    ic->ic_update_peer_limit(ic);
+}
+
+/* True: the action frame was about that. */
+static bool
+ieee80211_recv_peer_limit(struct ieee80211com *ic, mbuf_t m, const struct ieee80211_node *ni)
+{
+    const struct ieee80211_frame *wh = mtod(m, const struct ieee80211_frame *);
+    ItlPeerLimit::Limit limit;
+    
+    if (ic->ic_update_peer_limit == NULL || ic->ic_opmode != IEEE80211_M_STA || ic->ic_state != IEEE80211_S_RUN ||
+        ni != ic->ic_bss || !(ni->ni_flags & IEEE80211_NODE_HT) || mbuf_len(m) < sizeof(*wh) ||
+        !IEEE80211_ADDR_EQ(wh->i_addr2, ni->ni_bssid))
+        return false;
+    limit = ni->ni_limit;
+    if (!ItlPeerLimit::action((const u_int8_t *)&wh[1], mbuf_len(m) - sizeof(*wh), &limit))
+        return false;
+    ieee80211_set_peer_limit(ic, &limit);
+    return true;
+}
+
 /*-
  * Action frame format:
  * [1] Category
@@ -4303,6 +4387,8 @@ ieee80211_recv_action(struct ieee80211com *ic, mbuf_t m,
     if (mbuf_len(m) > sizeof(struct ieee80211_frame) &&
         ieee80211_roam_action(ic, mtod(m, const u_int8_t *) + sizeof(struct ieee80211_frame),
                               mbuf_len(m) - sizeof(struct ieee80211_frame), ni))
+        return;
+    if (ieee80211_recv_peer_limit(ic, m, ni))
         return;
 #if defined(ITL_RUST)
     switch (itl_action_kind(ieee80211_frame_body(m, sizeof(struct ieee80211_frame)))) {

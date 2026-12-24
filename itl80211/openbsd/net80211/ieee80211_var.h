@@ -75,6 +75,7 @@
 #include <net80211/ieee80211_node.h>
 #include <net80211/ieee80211_proto.h>
 #include <ItlRoam.hpp>
+#include <ItlFt.hpp>
 
 #include <IOKit/IOLib.h>
 
@@ -448,6 +449,9 @@ struct ieee80211com {
 	int			(*ic_bgscan_start)(struct ieee80211com *);
     /* The channel width has changed (20<->2040) */
     void            (*ic_update_chw)(struct ieee80211com *);
+    /* The AP takes a narrower channel or fewer streams now, or again all of them (ni_limit). NULL: not followed */
+    void            (*ic_update_peer_limit)(struct ieee80211com *);
+    bool            ic_wmm_off;         /* -itlwmnowmm: every packet as best effort */
     /* The BSS announced a channel switch to the channel (count beacons ahead, mode 1: stop sending), or withdrew it (NULL). */
     void            (*ic_chanswitch)(struct ieee80211com *, struct ieee80211_channel *, int count, int mode);
     int             ic_csa_pending;     /* ic_chanswitch was given a channel that was not withdrawn */
@@ -621,6 +625,7 @@ struct ieee80211com {
      * driver can report how each ended to IO80211 (ItlInfraReport.hpp, event 80). */
     uint32_t ic_roam_starts;
     uint8_t ic_roam_target[IEEE80211_ADDR_LEN];
+    ItlFt::State ic_ft;     /* -itlwmft, 802.11r */
     ItlRoam::State ic_roam; /* -itlwmroam, 802.11k and 802.11v (ieee80211_node.c) */
 };
 #define	ic_if		ic_ac.ac_if

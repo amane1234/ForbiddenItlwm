@@ -23,6 +23,7 @@ pub const AKM_PSK: u32 = 0x02;
 pub const AKM_SHA256_8021X: u32 = 0x04;
 pub const AKM_SHA256_PSK: u32 = 0x08;
 pub const AKM_SAE: u32 = 0x10;
+pub const AKM_FT_PSK: u32 = 0x20;
 
 // IEEE80211_STATUS_* (ieee80211.h)
 pub const STATUS_SUCCESS: i32 = 0;
@@ -93,6 +94,7 @@ pub fn akm(&[a, b, c, suite]: &[u8; 4]) -> u32 {
         match suite {
             1 => return AKM_8021X,
             2 => return AKM_PSK,
+            4 => return AKM_FT_PSK,
             5 => return AKM_SHA256_8021X,
             6 => return AKM_SHA256_PSK,
             8 => return AKM_SAE,

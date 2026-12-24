@@ -634,6 +634,7 @@ struct iwx_softc {
 	struct iwx_tx_ring txq[IWX_MAX_TVQM_QUEUES];
 	struct iwx_rx_ring rxq;
 	ItlQueueMask<IWX_MAX_TVQM_QUEUES> qfullmsk;
+    bool sc_chw_changed;        /* chan_ctxt_task: the channel width too, not only the rates */
     struct iwx_tx_ring sc_tvqm_ring;
     int first_data_qid;
 

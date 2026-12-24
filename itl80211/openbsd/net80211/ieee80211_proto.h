@@ -197,6 +197,8 @@ extern  void ieee80211_vht_negotiate(struct ieee80211com *,
 extern int ieee80211_he_supported(struct ieee80211com *, struct ieee80211_node *);
 extern  void ieee80211_he_negotiate(struct ieee80211com *,
     struct ieee80211_node *);
+extern	void ieee80211_auth_ft(struct ieee80211com *, const u_int8_t *, size_t, struct ieee80211_node *, u_int16_t, u_int16_t);
+extern	void ieee80211_ft_install(struct ieee80211com *, struct ieee80211_node *);
 extern  void ieee80211_sta_set_rx_nss(struct ieee80211com *, struct ieee80211_node *);
 extern	void ieee80211_tx_ba_timeout(void *);
 extern	void ieee80211_rx_ba_timeout(void *);

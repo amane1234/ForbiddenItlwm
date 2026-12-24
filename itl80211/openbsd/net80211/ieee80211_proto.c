@@ -1530,6 +1530,35 @@ discard:
 	ic->ic_stats.is_rx_bad_auth++;
 }
 
+/* The answer to the first frame of a fast transition (ItlFt.hpp). `body`: the elements. */
+void
+ieee80211_auth_ft(struct ieee80211com *ic, const u_int8_t *body, size_t length, struct ieee80211_node *ni, u_int16_t seq,
+    u_int16_t status)
+{
+	ItlFt::State *ft = &ic->ic_ft;
+
+	if (ic->ic_opmode != IEEE80211_M_STA || ic->ic_state != IEEE80211_S_AUTH || ni != ic->ic_bss || !ft->fast ||
+	    seq != IEEE80211_AUTH_OPEN_RESPONSE) {
+		ic->ic_stats.is_rx_bad_auth++;
+		return;
+	}
+	ni->ni_flags &= ~IEEE80211_NODE_TXRXPROT;
+	ni->ni_port_valid = 0;
+	ni->ni_replaycnt_ok = 0;
+	(*ic->ic_delete_key)(ic, ni, &ni->ni_pairwise_key);
+	if (status != IEEE80211_STATUS_SUCCESS || !ft->answered(body, length, ic->ic_psk, ni->ni_bssid)) {
+		/* It doesn't know the key, usually. The whole handshake with the same access point then. */
+		XYLog("%s: fast transition refused (status %u), joining the usual way\n", __FUNCTION__, status);
+		ft->refusals++;
+		ft->end();
+		ni->ni_flags &= ~IEEE80211_NODE_PMKID;
+		IEEE80211_SEND_MGMT(ic, ni, IEEE80211_FC0_SUBTYPE_AUTH, IEEE80211_AUTH_OPEN_REQUEST);
+		return;
+	}
+	memcpy(ni->ni_pmkid, ft->keys.r1Name, IEEE80211_PMKID_LEN);
+	ieee80211_new_state(ic, IEEE80211_S_ASSOC, IEEE80211_FC0_SUBTYPE_AUTH);
+}
+
 void
 ieee80211_auth_open(struct ieee80211com *ic, const struct ieee80211_frame *wh,
     struct ieee80211_node *ni, struct ieee80211_rxinfo *rxi, u_int16_t seq,
@@ -1938,8 +1967,8 @@ justcleanup:
 				    ieee80211_state_name[nstate]);
 			break;
 		case IEEE80211_S_AUTH:
-			IEEE80211_SEND_MGMT(ic, ni,
-			    IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 0);
+			IEEE80211_SEND_MGMT(ic, ni, ic->ic_ft.fast ?
+			    IEEE80211_FC0_SUBTYPE_REASSOC_REQ : IEEE80211_FC0_SUBTYPE_ASSOC_REQ, 0);
 			break;
 		case IEEE80211_S_RUN:
 			ieee80211_stop_ampdu_tx(ic, ni, mgt);
@@ -1997,6 +2026,8 @@ justcleanup:
                     (ni->ni_flags & IEEE80211_NODE_HE) ?
                     " HE enabled" : "");
 			}
+            if (ic->ic_ft.ready)
+                ieee80211_ft_install(ic, ni);
 #if defined(AIRPORT_WCL)
             if (ieee80211_wcl_run_raises_link(ic, ni)) {
 #elif defined(USE_APPLE_SUPPLICANT)

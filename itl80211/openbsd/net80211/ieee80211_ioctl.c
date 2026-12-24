@@ -235,6 +235,7 @@ ieee80211_disable_rsn(struct ieee80211com *ic)
 	explicit_bzero(ic->ic_sae_pwe, sizeof(ic->ic_sae_pwe));
 	ic->ic_sae_pt_valid = 0;
 	ic->ic_sae_pwe_valid = 0;
+	ic->ic_ft.forget();
 	ic->ic_xflags &= ~IEEE80211_F_SAE_PWE;
 	ic->ic_rsnprotos = 0;
 	ic->ic_rsnakms = 0;
@@ -364,6 +365,8 @@ ieee80211_ioctl_setwpaparms(struct ieee80211com *ic,
 		ic->ic_rsnakms |= IEEE80211_AKM_SAE;
 	if (ic->ic_rsnakms == 0)	/* set to default (PSK) */
 		ic->ic_rsnakms = IEEE80211_AKM_PSK;
+	if ((ic->ic_rsnakms & IEEE80211_AKM_PSK) && ic->ic_ft.enabled)
+		ic->ic_rsnakms |= IEEE80211_AKM_FT_PSK;
 
 	if (wpa->i_groupcipher == IEEE80211_WPA_CIPHER_WEP40)
 		ic->ic_rsngroupcipher = IEEE80211_CIPHER_WEP40;

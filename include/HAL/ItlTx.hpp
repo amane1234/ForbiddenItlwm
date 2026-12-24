@@ -44,6 +44,8 @@ struct ItlQueueMask {
         }
     }
 
+    bool isSet(unsigned qid) const { return qid < QueueCount && (bits[qid / 32] >> (qid % 32) & 1); }
+
     bool empty() const { return count == 0; }
 };
 
