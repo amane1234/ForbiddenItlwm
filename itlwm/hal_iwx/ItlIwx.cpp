@@ -9634,6 +9634,14 @@ void itlSarSetBios(const uint8_t sub[2][5])
     memcpy(itlSarSub, sub, sizeof(itlSarSub));
     itlSarValid = true;
 }
+// Its corrections per region (ACPI WGDS).
+static bool itlSarGeoValid;
+static ItlSar::Geo itlSarGeo;
+void itlSarSetGeo(const ItlSar::Geo &geo)
+{
+    itlSarGeo = geo;
+    itlSarGeoValid = true;
+}
 
 // TX_REDUCED_POWER_API_S_VER_5 with its common part and per-band part, as Linux's struct iwl_dev_tx_power_cmd_v3_v8.
 struct iwx_sar_cmd_v5 {
@@ -9680,7 +9688,22 @@ iwx_send_sar_cmd(struct iwx_softc *sc)
         XYLog("%s: BIOS transmit power limits sent (1/8 dBm, chain A %u %u %u %u %u, chain B %u %u %u %u %u)\n", DEVNAME(sc),
               itlSarSub[0][0], itlSarSub[0][1], itlSarSub[0][2], itlSarSub[0][3], itlSarSub[0][4],
               itlSarSub[1][0], itlSarSub[1][1], itlSarSub[1][2], itlSarSub[1][3], itlSarSub[1][4]);
-    return err;
+    if (err || !itlSarGeoValid)
+        return err;
+    // As iwl_mvm_up(): the corrections per region only after the limits they belong to.
+    uint8_t table[ItlSar::kGeoCommandMax];
+    const uint8_t geoVersion = iwx_lookup_cmd_ver(sc, IWX_PHY_OPS_GROUP, IWX_PER_CHAIN_LIMIT_OFFSET_CMD);
+    const size_t length = ItlSar::geoCommand(geoVersion, itlSarGeo, table);
+    if (length == 0) {
+        XYLog("%s: the BIOS has power corrections per region but this firmware's command (version %u) is not one known\n",
+              DEVNAME(sc), geoVersion);
+        return 0;
+    }
+    const int geoErr = iwx_send_cmd_pdu(sc, IWX_WIDE_ID(IWX_PHY_OPS_GROUP, IWX_PER_CHAIN_LIMIT_OFFSET_CMD), 0,
+                                        uint16_t(length), table);
+    XYLog("%s: BIOS power corrections for %u regions (revision %u): %s (error %d)\n", DEVNAME(sc), itlSarGeo.count,
+          itlSarGeo.revision, geoErr ? "not sent" : "sent", geoErr);
+    return geoErr;
 }
 // The card's TX FIFO sizes (SHARED_MEM_CFG), which limit an A-MSDU as in iwlwifi: [LMAC][FIFO]. 0 = not known.
 static uint32_t itlTxFifoSize[2][15];
@@ -28512,6 +28535,7 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_MLD_SEC_KEY):
             case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_RLC_CONFIG_CMD):
             case IWX_REDUCE_TX_POWER_CMD:
+            case IWX_WIDE_ID(IWX_PHY_OPS_GROUP, IWX_PER_CHAIN_LIMIT_OFFSET_CMD):
             case IWX_SCD_QUEUE_CFG: {
                 size_t pkt_len;
                 
@@ -30414,9 +30438,10 @@ iwx_preinit(struct iwx_softc *sc)
         }
         if (!FirmwareStart::tryAgain(err, tries, false)) {
             // -itlwmfw77 on a card that doesn't start with it: back to the firmware that is known to work.
-            if (err && !strcmp(sc->sc_fwname, "iwlwifi-cc-a0-77.ucode")) {
+            const char *older = err ? IwxFw77::counterpart(sc->sc_fwname, false) : NULL;
+            if (older) {
                 XYLog("%s: %s doesn't start, using version 68\n", DEVNAME(sc), sc->sc_fwname);
-                sc->sc_fwname = "iwlwifi-cc-a0-68.ucode";
+                sc->sc_fwname = older;
                 sc->sc_fw.fw_status = IWX_FW_STATUS_NONE;
                 tries = 0;
                 continue;
@@ -30677,10 +30702,11 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
           sc->sc_hw_rev, sc->sc_hw_rf_id, sc->sc_cfg->fwname);
     sc->sc_fwname = sc->sc_cfg->fwname;
     {
-        // -itlwmfw77: the firmware Linux and OpenBSD run on the AX200 now, instead of 68 (iwx_fw77.h).
+        // -itlwmfw77: the firmware Linux runs on the AX200 and AX201 now, instead of 68 (iwx_fw77.h).
         uint32_t dummy = 0;
-        if (PE_parse_boot_argn("-itlwmfw77", &dummy, sizeof(dummy)) && !strcmp(sc->sc_fwname, "iwlwifi-cc-a0-68.ucode"))
-            sc->sc_fwname = "iwlwifi-cc-a0-77.ucode";
+        const char *newer = IwxFw77::counterpart(sc->sc_fwname, true);
+        if (newer && PE_parse_boot_argn("-itlwmfw77", &dummy, sizeof(dummy)))
+            sc->sc_fwname = newer;
     }
     sc->sc_device_family = sc->sc_cfg->device_family;
     sc->sc_integrated = sc->sc_cfg_params->integrated;

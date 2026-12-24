@@ -33,9 +33,9 @@ Also unchecked: that the firmware's channel switch notifications have the layout
 4. **Channel switch gaps** (`ieee80211_recv_csa`, `iwx_chanswitch`): mode 1 (the access point asks stations to stop sending) is not honoured; an ERROR notification only drops the switch, where iwlwifi disconnects (`ieee80211_channel_switch_disconnect`); 40 and 160 MHz BSSes, the Wide Bandwidth Channel Switch element, the Channel Switch Wrapper and Extended CSA are left to the rescan; 6 GHz is not handled.
 5. **Check that a held-back beacon never hides a CSA.** The beacon filter passes a beacon when its content changed, which should include the new element; confirm on a card (P0), and if it doesn't, switch the filter off for the announcement the way the power management is.
 
-## P2: what the AX200 would gain
+## P2: what the AX200 and AX201 would gain
 
-1. **Transmit power limits from the BIOS.** iwlwifi reads SAR, geographic SAR and PPAG tables (ACPI methods WRDS, EWRD, WGDS, PPAG) and sends them to the firmware; this driver sends none (only WRDD, the country, is read). The card runs at the firmware's default power, which on some laptops is above or below what the maker allows. Needs ACPI access from the kext and a card to check against, and a wrong table can exceed a regulatory limit: do this one slowly.
+1. **Transmit power limits from the BIOS.** WRDS (the limits) and WGDS (corrections per region) are sent on the AX200, AX201 and AX101 (`-itlwmnosar` turns them off), not checked on a card: compare the signal the router sees with and without. Missing: the version 6 command of the AX210 family, the Sonoma and Ventura builds, EWRD (tables for a sensor macOS doesn't have) and PPAG (more antenna gain in the EU and China; a wrong table can exceed a regulatory limit).
 2. **A-MSDU for the router's station.** Done (`-itlwmnoamsdu` turns it off), not run on a card. To measure: upload speed with and without it, and `ITLBssAmsduTx`.
 3. **Firmware 77** (`-itlwmfw77`) needs a card: joining, rekeying after an hour, roaming, AirDrop. It becomes the default only after that.
 4. **Moving between access points** (`-itlwmroam`) needs a network with two access points: whether Sequoia and Tahoe take a second LinkStatus with another BSSID as a move, whether the address in the Wi-Fi menu follows, and AirDrop during a move.

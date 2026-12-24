@@ -32,6 +32,11 @@ def versions(name):
 
 
 old, new = versions("iwlwifi-cc-a0-68.ucode"), versions("iwlwifi-cc-a0-77.ucode")
+# The AX201 of Comet Lake boards: other files, the same commands in the same versions
+assert versions("iwlwifi-QuZ-a0-hr-b0-68.ucode") == old and versions("iwlwifi-QuZ-a0-hr-b0-77.ucode") == new
+assert old[4, 0x05] == new[4, 0x05] == 4   # the power corrections per region (ItlSar.hpp)
+for name in re.findall(r'"(iwlwifi-[\w-]+\.ucode)"', (root / "itlwm/hal_iwx/iwx_fw77.h").read_text()):
+    assert (root / "itlwm/firmware" / name).exists(), name
 # What the driver sends, and that both files take it in a version the driver has. (group, command): versions
 known = {(1, 0x18): {12}, (1, 0x1c): {9}, (1, 0x28): {5}, (1, 0x2b): {2}, (1, 0x08): {3, 4}, (1, 0x0c): {5}, (1, 0x0d): {14, 15},
          (1, 0x9f): {5}, (1, 0x77): {6}, (1, 0x9b): {6}, (5, 0x07): {2}, (5, 0x0f): {3, 4}, (3, 0x05): {1}, (5, 0x08): {2}}
@@ -54,7 +59,8 @@ for match in re.finditer(r"iwx_send_cmd_pdu(?:_status)?\(sc,\s*(?:" + identifier
     sent.update(n for n in re.findall(r"IWX_\w+", text) if not n.endswith("_GROUP"))
 sent = {n for n in sent if not n.startswith(("IWX_FW_", "IWX_TE_", "IWX_INVALID", "IWX_STA_", "IWX_MGMT"))} | \
     ({"IWX_STA_HE_CTXT_CMD"})
-assert {"IWX_MLD_SEC_KEY", "IWX_RLC_CONFIG_CMD", "IWX_PHY_CONTEXT_CMD", "IWX_MAC_CONTEXT_CMD", "IWX_REDUCE_TX_POWER_CMD"} | answered <= sent, sent
+assert {"IWX_MLD_SEC_KEY", "IWX_RLC_CONFIG_CMD", "IWX_PHY_CONTEXT_CMD", "IWX_MAC_CONTEXT_CMD", "IWX_REDUCE_TX_POWER_CMD",
+        "IWX_PER_CHAIN_LIMIT_OFFSET_CMD"} | answered <= sent, sent
 assert sent <= cases, ("commands without a case for their answer", sorted(sent - cases))
 assert all(n in copied for n in answered), "answers that are read but not copied"
 
@@ -260,6 +266,10 @@ static ieee80211_key key(unsigned id, bool group) {
 }
 
 int main() {
+    assert(!strcmp(IwxFw77::counterpart("iwlwifi-QuZ-a0-hr-b0-68.ucode", true), "iwlwifi-QuZ-a0-hr-b0-77.ucode"));
+    assert(!strcmp(IwxFw77::counterpart("iwlwifi-cc-a0-77.ucode", false), "iwlwifi-cc-a0-68.ucode"));
+    assert(!IwxFw77::counterpart("iwlwifi-cc-a0-68.ucode", false) && !IwxFw77::counterpart("iwlwifi-so-a0-gf-a0-68.ucode", true) &&
+           !IwxFw77::counterpart(nullptr, true));
     uint32_t status;
     ieee80211_node ni;
     boot(true);

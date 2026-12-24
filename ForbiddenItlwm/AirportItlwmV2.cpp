@@ -13,6 +13,7 @@
 #endif
 #include <AWDLElection.hpp>
 #include <ItlInfraReport.hpp>
+#include <ItlSar.hpp>
 #include "AutoUnlockRanging.hpp"
 
 // Build marker shown as ItlwmAWDLInterfaceBuild; tools/build.py sets it per macOS target.
@@ -4510,6 +4511,36 @@ static void itlMccProbeReadBios(IOPCIDevice *pci)
 // the table four revisions long (2 chains x 5 sub-bands, 2 x 11, 4 x 11, 4 x 12), one byte per value, in 1/8 dBm.
 // Only the first two chains' first five sub-bands go to the firmware, as Linux's version 5 command takes them.
 extern void itlSarSetBios(const uint8_t sub[2][5]);
+extern void itlSarSetGeo(const ItlSar::Geo &geo);
+// WGDS, the corrections of these limits per region: (revision, (domain 7, numbers...)). Returns its revision, -1 none.
+static int itlSarReadGeo(IOACPIPlatformDevice *acpi)
+{
+    OSObject *value = nullptr;
+    if (acpi->evaluateObject("WGDS", &value) != kIOReturnSuccess || !value)
+        return -1;
+    int found = -1;
+    auto *data = OSDynamicCast(OSArray, value);
+    auto *revision = data && data->getCount() >= 2 ? OSDynamicCast(OSNumber, data->getObject(0)) : nullptr;
+    for (unsigned i = 1; revision && i < data->getCount() && found < 0; i++) {
+        auto *entry = OSDynamicCast(OSArray, data->getObject(i));
+        uint64_t numbers[2 + 8 * 4 * 3];
+        const unsigned count = entry ? entry->getCount() : 0;
+        bool ok = count >= 2 && count <= sizeof(numbers) / sizeof(numbers[0]);
+        for (unsigned n = 0; ok && n < count; n++) {
+            auto *number = OSDynamicCast(OSNumber, entry->getObject(n));
+            ok = number != nullptr;
+            if (ok)
+                numbers[n] = number->unsigned64BitValue();
+        }
+        ItlSar::Geo geo;
+        if (ok && ItlSar::parseGeo(revision->unsigned64BitValue(), numbers, count, &geo)) {
+            itlSarSetGeo(geo);
+            found = geo.revision;
+        }
+    }
+    value->release();
+    return found;
+}
 static void itlSarReadBios(IOPCIDevice *pci)
 {
     int dummy;
@@ -4551,8 +4582,14 @@ static void itlSarReadBios(IOPCIDevice *pci)
                         if (chain < 2 && band < 5)
                             sub[chain][band] = uint8_t(number->unsigned64BitValue());
                     }
-                if (ok)
+                if (ok) {
                     itlSarSetBios(sub);
+                    const int geo = itlSarReadGeo(acpi);
+                    char text[96];
+                    snprintf(text, sizeof(text), "limits (WRDS revision %u), corrections per region (WGDS) %s%d", layout.rev,
+                             geo < 0 ? "none: " : "revision ", geo);
+                    pci->setProperty("ItlwmBiosPower", text);
+                }
             }
             break;
         }

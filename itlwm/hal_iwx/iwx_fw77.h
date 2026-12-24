@@ -1,4 +1,5 @@
-// The commands that firmware 77 has in place of older ones (iwlwifi-cc-a0-77, -itlwmfw77). The driver, AirDrop's code
+// The commands that firmware 77 has in place of older ones (-itlwmfw77: the AX200's iwlwifi-cc-a0-77, and
+// iwlwifi-QuZ-a0-hr-b0-77 of the AX201 on Comet Lake boards, which names the same versions). The driver, AirDrop's code
 // included, fills in the old commands; iwx_send_cmd(), iwx_send_cmd_pdu() and iwx_send_cmd_pdu_status() turn them into
 // these when the firmware names a version for the new one. Firmware 68 names none of them, so nothing changes there.
 //
@@ -16,6 +17,19 @@
 #include "iwx_mld_data.h"
 
 namespace IwxFw77 {
+
+// The cards with a firmware 77 in the driver: from its name to 68's and back, null for the others.
+inline const char *counterpart(const char *name, bool newer)
+{
+    static const char *const files[][2] = {
+        {"iwlwifi-cc-a0-68.ucode", "iwlwifi-cc-a0-77.ucode"},
+        {"iwlwifi-QuZ-a0-hr-b0-68.ucode", "iwlwifi-QuZ-a0-hr-b0-77.ucode"},
+    };
+    for (const auto &file : files)
+        if (name && !__builtin_strcmp(name, file[newer ? 0 : 1]))
+            return file[newer ? 1 : 0];
+    return nullptr;
+}
 
 // What the firmware holds for each station and has to be told to give up before the station goes. A command waits in the
 // command gate, and AirDrop may remove the peer meanwhile: so a queue or session counts from the moment it is asked for

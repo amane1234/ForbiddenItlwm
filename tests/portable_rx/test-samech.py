@@ -139,10 +139,11 @@ import hashlib
 # Firmware 77 (-itlwmfw77): its queue, Block Ack session, key and antenna commands join the command responses, and so
 # does REDUCE_TX_POWER_CMD, which was sent but never completed; statistics notifications of version 15 on, another
 # structure, are not read for the noise (added lines only).
+# The BIOS's power corrections per region (PER_CHAIN_LIMIT_OFFSET_CMD) join the command responses (one added case).
 import re
 a=s.index('iwx_rx_pkt(struct');b=s.index("\nvoid ItlIwx::",a)
 wcl_dispatch=re.sub(r'#ifndef AIRPORT_WCL\n.*?#endif\n','',s[a:b],flags=re.S)
-assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='81fb2f8fdb989c6639c2cdf5d6300596efd490cf856ead90e8580dadf03096b6'
+assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='74cc6e4ce697d15e54a0fcd1b4218cb7bcc8eb008eab9fb22d0c601e84a43e1d'
 # iwx_rx_mpdu_mq: the next release adds only a read-only per-antenna signal tap (ITLAWDLChainRssi) after the RSSI,
 # and a read-only count of A-MSDU subframes with AWDL's BSSID inside the existing A-MSDU branch (ITLAWDLAmsduRx).
 # -itlrxdiag adds read-only counts of the frames already dropped as too short or failing hardware decryption.

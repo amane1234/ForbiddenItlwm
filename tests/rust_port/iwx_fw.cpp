@@ -252,9 +252,11 @@ int main(int, char **argv) {
         check(image, IWX_DEVICE_FAMILY_22000, name, 0);
         assert(ported::driver.com.sc_fw.fw_status == IWX_FW_STATUS_DONE);
     }
-    // The AX200's newer one (-itlwmfw77), which has records the driver doesn't know
-    check(load(firmware + "cc-a0-77.ucode"), IWX_DEVICE_FAMILY_22000, "cc-a0-77", 0);
-    assert(ported::driver.com.sc_fw.fw_status == IWX_FW_STATUS_DONE && ported::driver.com.n_cmd_versions == 192);
+    // The AX200's and AX201's newer ones (-itlwmfw77), which have records the driver doesn't know
+    for (const char *name : {"cc-a0-77", "QuZ-a0-hr-b0-77"}) {
+        check(load(firmware + name + ".ucode"), IWX_DEVICE_FAMILY_22000, name, 0);
+        assert(ported::driver.com.sc_fw.fw_status == IWX_FW_STATUS_DONE && ported::driver.com.n_cmd_versions == 192);
+    }
     // Every section of the PNVM files, for the card that it is for
     size_t sections = 0;
     static const char *const pnvms[] = {"so-a0-gf-a0", "so-a0-gf4-a0", "ty-a0-gf-a0"};
@@ -295,7 +297,7 @@ int main(int, char **argv) {
         ported::run(image, IWX_DEVICE_FAMILY_22000);
         assert(ported::driver.com.sc_fw.fw_status == IWX_FW_STATUS_NONE);
     }
-    printf("iwx_fw: 13 firmware files, %zu PNVM sections, %llu images (%zu accepted) and PNVM files (%zu loaded), the same as the C "
+    printf("iwx_fw: 14 firmware files, %zu PNVM sections, %llu images (%zu accepted) and PNVM files (%zu loaded), the same as the C "
            "(not compared: %zu images with a negative number, %zu files with a short SKU)\n",
            sections, (unsigned long long)images, gPassed, gLoaded, gSkipped, gShortSku);
 }
