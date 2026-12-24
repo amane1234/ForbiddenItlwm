@@ -27,6 +27,7 @@
 - AirDrop without a router, opt-in with `-itlawdlunassoc`; Continuity Camera options `-itlawdlrtgate` and `-itlawdlrtnoch6`.
 - `ITLStationTx` counts how uploads leave for the router.
 - **BTLEAdvFixup:** a running device search is ended before a classic Bluetooth connection (headphones that needed several clicks).
+- `tw` and `tr` in `tools/compat/awdl_timeline.sh` show the width and rate AirDrop frames were sent at, from the card's block-ack reports. They came from the firmware's rate notices, which could still say 20 MHz while frames went out at 80.
 - Not ported: Meteor Lake (MLD) support, A-MSDU to the router (`-itlwmamsdutx`), AirDrop on the older iwm cards.
 
 ## 0.7.0-beta.4

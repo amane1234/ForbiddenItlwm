@@ -8579,9 +8579,10 @@ static void awdlSlotDiagPublish()
 static bool awdlSchedKeepalive;   // -itlschedkeepalive, see awdlPeerOnOurChannel
 static uint64_t awdlKeepaliveLastPresentUS;
 static uint32_t awdlSync149Sent, awdlSync149Present, awdlKeepaliveSends;
-// The firmware's rate-control choices for AWDL peer stations (TLC update notifications), for the timeline and
-// ITLAWDLPeerTlc: which width and rate the card picked for the peer, and how often it changed its mind.
-static uint32_t awdlTlcUpdates, awdlTlcPublished, awdlTlcTo80, awdlTlcFrom80, awdlTlcLastRate, awdlTlcSlot0Rate;
+// The firmware's rate-control update notifications for AWDL peer stations, for ITLAWDLPeerTlc and the timeline's tlc
+// count. They don't follow every change: the last one can say 20 MHz while the block-ack reports show 80, so the
+// timeline's tw and tr come from those reports (awdlCoexBaTxLastRate) instead.
+static uint32_t awdlTlcUpdates, awdlTlcPublished, awdlTlcTo80, awdlTlcFrom80, awdlTlcLastRate;
 static uint8_t awdlTlcLastSta = 0xff;
 static uint32_t awdlTlcWidthMHz(uint32_t rate)
 {
@@ -8622,7 +8623,7 @@ static void awdlTimelineFormat(const ItlAWDL::StallTimeline::Entry *const *entri
                       e.delta[T::kSync], e.delta[T::kSyncPresent], e.delta[T::kKeepalive], e.delta[T::kAf149],
                       e.delta[T::kAf6], e.delta[T::kRx80], e.delta[T::kTlcUpdates],
                       e.state[T::kBaTxState], e.state[T::kQueued], e.state[T::kAggQueued], e.state[T::kPlanSlots], e.state[T::kPlanVersion], e.state[T::kPeer],
-                      e.state[T::kTlcWidth], e.state[T::kTlcRate]);
+                      e.state[T::kSentWidth], e.state[T::kSentRate]);
     }
 }
 
@@ -8653,6 +8654,10 @@ static void awdlTimelineSample(struct iwx_softc *sc)
             for (unsigned i = 0; i < 16; ++i)
                 planSlots += awdlCoexChannel && plan[i] == awdlCoexChannel ? 1 : 0;
     }
+    // The rate of the newest block-ack report, only for a second that had one.
+    static uint32_t ratedNotifs;
+    const uint32_t sentRate = awdlCoexBaTxNotifs != ratedNotifs ? awdlCoexBaTxLastRate : 0;
+    ratedNotifs = awdlCoexBaTxNotifs;
     const uint32_t states[T::kStates] = {
         uint32_t(awdlPeer.txState),
         awdlCoexQueue >= 0 ? uint32_t(sc->txq[awdlCoexQueue].queued) : 0,
@@ -8660,8 +8665,8 @@ static void awdlTimelineSample(struct iwx_softc *sc)
         version & 0xffff,
         awdlPeer.added ? 1U : 0U,
         awdlPeer.txQueue >= 0 && awdlPeer.txQueue < int(nitems(sc->txq)) ? uint32_t(sc->txq[awdlPeer.txQueue].queued) : 0,
-        awdlTlcWidthMHz(awdlTlcSlot0Rate),
-        awdlTlcRateCode(awdlTlcSlot0Rate),
+        awdlTlcWidthMHz(sentRate),
+        awdlTlcRateCode(sentRate),
     };
     auto *root = IORegistryEntry::getRegistryRoot();
     const T::Entry *list[T::kCaptureLen];
@@ -8690,7 +8695,7 @@ static void awdlTimelineSample(struct iwx_softc *sc)
         awdlTlcPublished = awdlTlcUpdates;
         const uint32_t rate = awdlTlcLastRate;
         char t[160];
-        snprintf(t, sizeof(t), "updates %u, to 80 MHz %u, from 80 MHz %u; last station %u width %u rate %u (0x%x)",
+        snprintf(t, sizeof(t), "updates %u, to 80 MHz %u, from 80 MHz %u; last notified: station %u width %u rate %u (0x%x)",
                  awdlTlcUpdates, awdlTlcTo80, awdlTlcFrom80, awdlTlcLastSta, awdlTlcWidthMHz(rate), awdlTlcRateCode(rate), rate);
         root->setProperty("ITLAWDLPeerTlc", t);
     }
@@ -11532,8 +11537,6 @@ awdlCoexBaRemovePeer(struct iwx_softc *sc, ItlAWDL::PeerSlot &awdlPeer)
         return 0;
     const int gen = sc->sc_generation;
     awdlPeer.added = false;
-    if (&awdlPeer == &awdlPeers[0])
-        awdlTlcSlot0Rate = 0;
     awdlPeer.accepted = false;
     awdlPeer.queueAllocPending = false;
     awdlPeer.pause.paused = false;
@@ -12949,7 +12952,6 @@ awdlCoexBaHandle(struct iwx_softc *sc)
     awdlPeerSlotsUsable = ItlAWDL::usablePeerSlots(awdlCoexMultiPeer, unsigned(sc->sc_capa_num_stations));
     if (awdlCoexBaGen != gen) {
         awdlCoexBaGen = gen;
-        awdlTlcSlot0Rate = 0;
         for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots; ++i) {
             ItlAWDL::PeerSlot &awdlPeer = awdlPeers[i];
             awdlPeer.station = ItlAWDL::stationForSlot(i);
@@ -21492,7 +21494,7 @@ iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
     uint8_t notifver;
     uint32_t format;
 
-    // An AWDL peer station's rate, kept for the timeline. The rate itself stays the firmware's business.
+    // An AWDL peer station's rate, kept for ITLAWDLPeerTlc. The rate itself stays the firmware's business.
     if (notif->sta_id != IWX_STATION_ID && (le32toh(notif->flags) & IWX_TLC_NOTIF_FLAG_RATE)) {
         uint32_t rate = le32toh(notif->rate);
         const uint8_t ver = iwx_lookup_notif_ver(sc, IWX_DATA_PATH_GROUP, IWX_TLC_MNG_UPDATE_NOTIF);
@@ -21505,8 +21507,6 @@ iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
         ++awdlTlcUpdates;
         awdlTlcLastRate = rate;
         awdlTlcLastSta = uint8_t(notif->sta_id);
-        if (awdlPeers[0].added && awdlPeers[0].station == notif->sta_id)
-            awdlTlcSlot0Rate = rate;
     }
     // -itlawdlamsdutx: an AWDL peer station's A-MSDU limits, kept per slot. The AMSDU bit is handled apart from the
     // RATE bit (an update may carry either); the station's rate itself stays the firmware's business, as before.
@@ -24808,7 +24808,6 @@ awdlCoexListenerBody(struct iwx_softc *sc, bool add)
         // Every slot's station went with it. (This also stands in for awdlCoexBaHandle's own generation reset,
         // which then doesn't run, so each slot's station number is set here too.)
         awdlCoexBaGen = sc->sc_generation;
-        awdlTlcSlot0Rate = 0;
         for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots; ++i) {
             ItlAWDL::PeerSlot &awdlPeer = awdlPeers[i];
             awdlPeer.station = ItlAWDL::stationForSlot(i);

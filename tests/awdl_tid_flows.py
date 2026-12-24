@@ -85,7 +85,6 @@ static int awdlCoexQueue = 1, awdlCoexGeneration = 7, awdlCoexBaFailedGen = -1, 
 static bool awdlCoexAdded = true, awdlCoexBaSendingAgg, awdlUnassoc, awdlSlotDiag, awdlCoexBaFilterOff;
 static uint32_t awdlCoexToken = 5, awdlCoexBaTxSubmitErrors, awdlCoexDataTx, awdlPeerSlotRemoves;
 static unsigned awdlCoexRateStep;
-static uint32_t awdlTlcSlot0Rate;   // the fork still resets it with the peers
 static uint32_t awdlCoexRateWindowOK, awdlCoexRateWindowFailed;
 static uint16_t awdlCoexBaSequence;
 static uint8_t awdlCoexAddr[6] = {2, 9, 9, 9, 9, 9};
