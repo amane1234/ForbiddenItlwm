@@ -34,6 +34,7 @@
 - **Calls and video go first again.** The packet's class was mixed up on the way to the card: voice left as ordinary traffic and video as background. `-itlwmnowmm` sends everything alike. Background transfers have a send queue of their own, and a full one doesn't hold up the rest.
 - **Faster scans that get out of the way:** channels without any energy are left early (`-itlwmnoebs`), and the time a scan is away follows the traffic (`-itlwmnotcm`).
 - **Low latency mode during calls:** the firmware is told when more than 100 voice or video packets went by in 10 seconds (`-itlwmnotcm`).
+- **While Bluetooth is busy on 2.4 GHz**, management, group and handshake frames leave by the antenna it doesn't use (`-itlwmnobtcoex` turns it off).
 - **A join has priority over Bluetooth** until the keys are in, and TWT, which the MLD commands of firmware 77 left out, is on with them too.
 - **All of Linux's Wi-Fi 6 capabilities:** several traffic classes in one transmission, shorter padding, Intel's element for beamforming feedback, random access uploads (UORA). On radar channels the narrowest uploads are off while an access point there doesn't say it copes with them. `-itlwmhebasic` goes back.
 - **Wi-Fi 4 routers** may send longer A-MSDUs and use STBC both ways.

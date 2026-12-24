@@ -1,5 +1,6 @@
 // ItlBtCoex.hpp: what the driver does about a busy Bluetooth, against iwlwifi's rules.
 #include <ItlBtCoex.hpp>
+#include <initializer_list>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -120,5 +121,15 @@ int main()
             assert(g.tripped());
         }
     }
-    puts("bt_coex: notification, SM power save, transmit power, channel table and acknowledgement passed");
+    // The antenna: the Wi-Fi one from "high traffic" on, on 2.4 GHz, with both antennas
+    for (uint32_t activity = kOff; activity <= kVeryHighTraffic; ++activity)
+        for (int band = 0; band < 2; ++band)
+            for (uint8_t valid : {1, 2, 3, 7})
+                for (uint8_t usual : {1, 2}) {
+                    Notif n = {};
+                    n.activity = activity;
+                    const bool avoid = band && activity >= kHighTraffic && (valid & 3) == 3;
+                    assert(txAntenna(n, band != 0, valid, usual) == (avoid ? 2 : usual));
+                }
+    puts("bt_coex: notification, SM power save, transmit power, channel table, antenna and acknowledgement passed");
 }

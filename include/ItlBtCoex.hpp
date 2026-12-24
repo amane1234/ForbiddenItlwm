@@ -59,6 +59,15 @@ inline Smps withPowerSave(Smps bluetooth, bool powerSave)
     return bluetooth == Smps::Off && powerSave ? Smps::Dynamic : bluetooth;
 }
 
+// The antenna for a frame whose rate the driver picks (management, group and handshake frames), by iwlwifi's
+// iwl_mvm_get_tx_ant(): on 2.4 GHz, while Bluetooth is busy, the one that is for Wi-Fi only. That is B on all of these cards
+// (non_shared_ant). `valid` and the result are bit masks; a card with one antenna has no choice.
+constexpr uint8_t kWifiOnlyAntenna = 2;
+inline uint8_t txAntenna(const Notif &n, bool on2GHz, uint8_t valid, uint8_t usual)
+{
+    return on2GHz && n.activity >= kHighTraffic && (valid & 3) == 3 ? kWifiOnlyAntenna : usual;
+}
+
 // Receive chains of the station's PHY context while idle and while receiving, from the two it has.
 inline void chainsFor(Smps mode, uint8_t &idle, uint8_t &active)
 {

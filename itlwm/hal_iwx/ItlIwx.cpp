@@ -18229,9 +18229,15 @@ iwx_get_tx_ant(struct iwx_softc *sc, struct ieee80211_node *ni,
                                const struct iwx_rate *rinfo, int type, struct ieee80211_frame *wh)
 {
     // Linux (iwl_mvm_get_tx_ant): a station's data frames use its own antenna, everything else the management one.
-    if (ic_is_sta_data(sc, ni, type))
-        return ((1 << ((struct iwx_node *)ni)->in_tx_ant) << IWX_RATE_MCS_ANT_POS);
-    return ((1 << sc->sc_mgmt_last_antenna_idx) << IWX_RATE_MCS_ANT_POS);
+    const uint8_t usual = uint8_t(1 << (ic_is_sta_data(sc, ni, type) ? ((struct iwx_node *)ni)->in_tx_ant :
+                                        sc->sc_mgmt_last_antenna_idx));
+    // On 2.4 GHz not the one Bluetooth is using. Only for the access point's frames: AirDrop's have their own channel.
+    const struct ieee80211com *ic = &sc->sc_ic;
+    const bool on2GHz = itlBtCoexFlag && !btCoexGuard.tripped() && !awdlCoexSending && ic->ic_opmode == IEEE80211_M_STA &&
+        ni != NULL && ni == ic->ic_bss && ni->ni_chan != NULL && ni->ni_chan != IEEE80211_CHAN_ANYC &&
+        IEEE80211_IS_CHAN_2GHZ(ni->ni_chan) &&
+        ItlAWDL::btCoexModeFor(awdlBtCoexRequest, IWX_BT_COEX_NW) == IWX_BT_COEX_NW;     // not with a mode forced for tests
+    return uint32_t(ItlBtCoex::txAntenna(btCoexNotif, on2GHz, iwx_fw_valid_tx_ant(sc), usual)) << IWX_RATE_MCS_ANT_POS;
 }
 
 void ItlIwx::
