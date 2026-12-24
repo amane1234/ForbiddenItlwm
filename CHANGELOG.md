@@ -19,6 +19,7 @@
 - **Longer receive groups:** up to 256 frames at a time from a Wi-Fi 6 router instead of 64, and frames of up to 11454 bytes instead of 3895. `-itlwmrxba64` goes back.
 - **Lower ping during uploads:** at most 12 ms of packets wait in the card, instead of up to 2.5 MB. `itlwm_txlimit=N` sets another limit, 0 turns it off.
 - **Firmware 77 for the AX200**, opt-in with `-itlwmfw77`: the version Linux and OpenBSD use now. Everything else stays on 68.
+- **Moving between access points**, opt-in with `-itlwmroam`: 802.11v requests to move are followed and answered, 802.11k neighbor lists shorten the search, and on Sequoia and Tahoe the driver moves by itself, which it didn't before because macOS names one access point per join. 802.11r isn't part of it.
 
 **Fixes ported from upstream 0.8.0-alpha.2** (not tested on hardware here)
 - **Wi-Fi missing after some boots:** the card's firmware now gets 3 seconds to start instead of 1, and a failed first start is tried twice more. `ItlwmFirmwareStartFailures` and `ItlwmFirmwareStartError` on the PCI device show a failed try.

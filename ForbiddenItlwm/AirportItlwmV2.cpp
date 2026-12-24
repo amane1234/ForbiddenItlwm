@@ -4141,6 +4141,15 @@ void AirportItlwm::reportRoam()
     uint64_t uptime, ns;
     clock_get_uptime(&uptime);
     absolutetime_to_nanoseconds(uptime, &ns);
+    static uint32_t shown;
+    const ItlRoam::State &help = ic->ic_roam;
+    if (help.enabled && shown != help.requests + help.reports + help.moves) {
+        shown = help.requests + help.reports + help.moves;
+        char line[96];
+        snprintf(line, sizeof(line), "requests to move %u, neighbor reports %u, moves %u", help.requests, help.reports,
+                 help.moves);
+        setProperty("ITLRoamHelp", line);
+    }
     uint32_t status = 0;
     if (!itlRoam.update(ic->ic_roam_starts, ic->ic_roam_target, running, ni ? ni->ni_bssid : nullptr, searching,
                         ns / 1000, &status))

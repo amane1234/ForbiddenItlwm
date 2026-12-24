@@ -74,6 +74,7 @@
 #include <net80211/ieee80211_ioctl.h>		/* for ieee80211_stats */
 #include <net80211/ieee80211_node.h>
 #include <net80211/ieee80211_proto.h>
+#include <ItlRoam.hpp>
 
 #include <IOKit/IOLib.h>
 
@@ -620,6 +621,7 @@ struct ieee80211com {
      * driver can report how each ended to IO80211 (ItlInfraReport.hpp, event 80). */
     uint32_t ic_roam_starts;
     uint8_t ic_roam_target[IEEE80211_ADDR_LEN];
+    ItlRoam::State ic_roam; /* -itlwmroam, 802.11k and 802.11v (ieee80211_node.c) */
 };
 #define	ic_if		ic_ac.ac_if
 #define	ic_softc	ic_if.if_softc
@@ -729,6 +731,7 @@ struct ieee80211_ess {
 #define IEEE80211_EVT_COUNTRY_CODE_UPDATE       3
 #define IEEE80211_EVT_SCAN_DONE                 4
 #define IEEE80211_EVT_RFKILL_CHANGED 9
+#define IEEE80211_EVT_ROAMED 10 /* moved to another access point without a link change */
 #ifdef AIRPORT_WCL
 #define IEEE80211_EVT_BEACON 5
 #define IEEE80211_EVT_DRIVER_READY 6

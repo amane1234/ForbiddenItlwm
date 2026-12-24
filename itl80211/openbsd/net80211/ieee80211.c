@@ -108,6 +108,7 @@ ieee80211_begin_bgscan(struct _ifnet *ifp)
         return;
     }
     
+    ieee80211_roam_prepare(ic);
     if (ic->ic_bgscan_start != NULL && ic->ic_bgscan_start(ic) == 0) {
         /*
          * Free the nodes table to ensure we get an up-to-date view
@@ -148,6 +149,7 @@ ieee80211_begin_cache_bgscan(struct _ifnet *ifp)
         ieee80211_free_allnodes(ic, 0);
     }
     ic->ic_last_cache_scan_ts = tv.tv_sec;
+    ic->ic_roam.narrow = false;
     
     if (ic->ic_bgscan_start != NULL && ic->ic_bgscan_start(ic) == 0) {
         ic->ic_flags |= IEEE80211_F_BGSCAN;
@@ -903,6 +905,12 @@ ieee80211_watchdog(struct _ifnet *ifp)
 {
     struct ieee80211com *ic = (struct ieee80211com *)ifp;
     
+    /* A move macOS doesn't know about has 8 seconds; then the link is reported as lost, and macOS joins again. */
+    if (ic->ic_roam.holdLink && ++ic->ic_roam.held > 8) {
+        XYLog("%s: the move to another access point failed\n", ifp->if_xname);
+        ieee80211_new_state(ic, IEEE80211_S_SCAN, -1);
+        goto done;
+    }
     if (ic->ic_mgt_timer && --ic->ic_mgt_timer == 0) {
         if (ic->ic_opmode == IEEE80211_M_STA &&
             (ic->ic_state == IEEE80211_S_AUTH ||

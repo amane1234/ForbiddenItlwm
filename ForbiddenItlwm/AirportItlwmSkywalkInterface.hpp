@@ -519,6 +519,7 @@ private:
     unsigned wclScanResultCount = 0;
     IOTimerEventSource *joinTimer;
     uint8_t joinBSSID[6];
+    bool roamUnreported = false;   // -itlwmroam: on a new access point, whose first beacon tells macOS
     bool scanPending;
     bool scanCompleted;
     bool scanSkipCompletion;

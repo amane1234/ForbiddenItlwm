@@ -1342,14 +1342,16 @@ ieee80211_add_vhtcaps(uint8_t *frm, struct ieee80211com *ic)
     return frm;
 }
 
-/* Extended Capabilities (9.4.2.26) of ten octets: only bit 77, TWT Requester Support (octet 9, bit 5). */
+/* Extended Capabilities (9.4.2.26) of ten octets: bit 77, TWT Requester Support (octet 9, bit 5), and bit 19, BSS
+ * Transition (octet 2, bit 3). */
 uint8_t *
-ieee80211_add_twt_xcaps(uint8_t *frm)
+ieee80211_add_xcaps(uint8_t *frm, bool twt, bool transition)
 {
     *frm++ = IEEE80211_ELEMID_XCAPS;
     *frm++ = IEEE80211_TWT_XCAPS_LEN;
     memset(frm, 0, IEEE80211_TWT_XCAPS_LEN);
-    frm[9] = 0x20;
+    frm[9] = twt ? 0x20 : 0;
+    frm[2] = transition ? 0x08 : 0;
     return frm + IEEE80211_TWT_XCAPS_LEN;
 }
 
@@ -1783,7 +1785,8 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 	    ((ic->ic_flags & IEEE80211_F_HTON) ? sizeof(struct ieee80211_ie_htcap) + sizeof(struct ieee80211_wme_info) : 0) +
         (vht_on ? sizeof(struct ieee80211_ie_vhtcap) + 2 : 0) +
         ((ic->ic_flags & IEEE80211_F_HEON) ? (sizeof(struct ieee80211_he_cap_elem) + 2 + 1 + sizeof(struct ieee80211_he_mcs_nss_supp) + IEEE80211_HE_PPE_THRES_MAX_LEN) : 0)
-        + ((ic->ic_flags & IEEE80211_F_HEON) ? 2 + IEEE80211_TWT_XCAPS_LEN : 0)
+        + (((ic->ic_flags & IEEE80211_F_HEON) || ic->ic_roam.enabled) ? 2 + IEEE80211_TWT_XCAPS_LEN : 0)
+        + (ic->ic_roam.enabled ? 2 + 5 : 0)
         + 9
 	);
 	if (m == NULL)
@@ -1798,6 +1801,9 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 		capinfo |= IEEE80211_CAPINFO_SHORT_PREAMBLE;
 	if (ic->ic_caps & IEEE80211_C_SHSLOT)
 		capinfo |= IEEE80211_CAPINFO_SHORT_SLOTTIME;
+	const bool neighborReports = ic->ic_roam.enabled && ni->ni_neighbor_reports;
+	if (neighborReports)
+		capinfo |= IEEE80211_CAPINFO_RADIO_MEASUREMENT;
 	LE_WRITE_2(frm, capinfo); frm += 2;
 	LE_WRITE_2(frm, ic->ic_lintval); frm += 2;
 	if (type == IEEE80211_FC0_SUBTYPE_REASSOC_REQ) {
@@ -1828,6 +1834,12 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 		frm = ieee80211_add_rsnxe_h2e(frm);
 	if (ni->ni_flags & IEEE80211_NODE_QOS)
 		frm = ieee80211_add_qos_capability(frm, ic);
+	if (neighborReports) {
+		/* RM Enabled Capabilities: neighbor reports, none of the measurements */
+		static const u_int8_t rm[7] = { ItlRoam::kElementRmCapabilities, 5, 0x02, 0, 0, 0, 0 };
+		memcpy(frm, rm, sizeof(rm));
+		frm += sizeof(rm);
+	}
 	if ((ic->ic_flags & IEEE80211_F_RSNON) &&
 		(ni->ni_rsnprotos & IEEE80211_PROTO_WPA)) {
 #ifdef USE_APPLE_SUPPLICANT
@@ -1849,8 +1861,9 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
      * TWT requester (unless -itlwmnotwt): the Extended Capabilities element with bit 77 set, to match the TWT Requester
      * Support bit in the HE capabilities. Only then: an association request without TWT carries no such element.
      */
-    if (ni->ni_he_requested && (ic->ic_he_cap_elem.mac_cap_info[0] & IEEE80211_HE_MAC_CAP0_TWT_REQ))
-        frm = ieee80211_add_twt_xcaps(frm);
+    const bool twt = ni->ni_he_requested && (ic->ic_he_cap_elem.mac_cap_info[0] & IEEE80211_HE_MAC_CAP0_TWT_REQ);
+    if (twt || ic->ic_roam.enabled)
+        frm = ieee80211_add_xcaps(frm, twt, ic->ic_roam.enabled);
     
     if (vht_on)
         frm = ieee80211_add_vhtcaps(frm, ic);
@@ -2213,6 +2226,20 @@ ieee80211_get_action(struct ieee80211com *ic, struct ieee80211_node *ni,
 			break;
 		}
 		break;
+	case IEEE80211_CATEG_WNM:
+	case IEEE80211_CATEG_RADIO_MSRMNT: {
+		const bool answer = categ == IEEE80211_CATEG_WNM && action == ItlRoam::kTransitionResponse;
+		if ((answer || (categ == IEEE80211_CATEG_RADIO_MSRMNT && action == ItlRoam::kNeighborRequest)) &&
+		    (m = ieee80211_getmgmt(MBUF_DONTWAIT, MT_DATA, ItlRoam::kResponseSize)) != NULL) {
+			u_int8_t *frm = mtod(m, u_int8_t *);
+			const size_t length = answer ?
+			    ItlRoam::response(frm, ic->ic_roam.request.token, arg, ic->ic_roam.target) :
+			    ItlRoam::neighborRequest(frm, arg);
+			mbuf_pkthdr_setlen(m, length);
+			mbuf_setlen(m, length);
+		}
+		break;
+	}
 	case IEEE80211_CATEG_HT:
 		if (action == IEEE80211_ACTION_SM_PWRSAVE &&
 		    (m = ieee80211_getmgmt(MBUF_DONTWAIT, MT_DATA, 3)) != NULL) {

@@ -1117,6 +1117,7 @@ void AirportItlwmSkywalkInterface::handleWCLLink(bool up)
     if (wclStopping)
         return;
     portAuthorized = up;
+    roamUnreported = false;
     // The link status that was held back until the four way handshake was
     // done is reported now. The first beacon is reported as well, because
     // the beacon branch skipped it while the notification was held back.
@@ -1161,7 +1162,8 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
     // Firmware initialization runs on systq, outside the native PostOffice gate.
     // Serialize only lifecycle notifications; never run synchronous WCL ioctls here.
     if ((code == IEEE80211_EVT_DRIVER_RESET_BEGIN || code == IEEE80211_EVT_DRIVER_READY ||
-         code == IEEE80211_EVT_DRIVER_STOPPED || code == IEEE80211_EVT_RFKILL_CHANGED) && !instance->getWorkQueue()->inGate()) {
+         code == IEEE80211_EVT_DRIVER_STOPPED || code == IEEE80211_EVT_RFKILL_CHANGED ||
+         code == IEEE80211_EVT_ROAMED) && !instance->getWorkQueue()->inGate()) {
         _fCommandGate->runAction(wclCommand, this, reinterpret_cast<void *>(12),
                                 reinterpret_cast<void *>(uintptr_t(code)));
         return;
@@ -1170,6 +1172,20 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
     switch (code) {
         case IEEE80211_EVT_COUNTRY_CODE_UPDATE:
             deferWCLCountryUpdate();
+            break;
+        case IEEE80211_EVT_ROAMED:
+            // -itlwmroam: the driver moved to another access point of the network while macOS kept its link. The
+            // address is the new one's from here on; the link status that makes the framework run setCurrentBSS
+            // waits for its first beacon, because the framework asks for the BSS information right away.
+            if (!portAuthorized || !ic->ic_bss)
+                break;
+            memcpy(joinBSSID, ic->ic_bss->ni_bssid, sizeof(joinBSSID));
+            setCurrentApAddress(reinterpret_cast<ether_addr *>(joinBSSID));
+            wclBssValid = false;
+            wclAssociatedBeacons = 0;
+            bzero(wclBeaconInfo, sizeof(wclBeaconInfo));
+            roamUnreported = true;
+            updateWCLLinkQuality(true);
             break;
         case IEEE80211_EVT_RFKILL_CHANGED: {
             // -itlwmrfkillpower: the hardware RF-kill switch changed. Announce a power change, so macOS
@@ -1296,6 +1312,15 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                 if (scanPending)
                     ++wclScanStats.beaconsWhilePending;
                 publishWCLBeacon(beacon->node, beacon->ies, beacon->length);
+            }
+            if (roamUnreported && wclBssValid && portAuthorized &&
+                IEEE80211_ADDR_EQ(beacon->node->ni_bssid, joinBSSID)) {
+                roamUnreported = false;
+                AirportWCL::LinkStatusEvent link = {};
+                memcpy(link.bssid, joinBSSID, sizeof(link.bssid));
+                link.up = 1;
+                link.reason = 255;
+                wclPost(AirportWCL::LinkStatus, &link, sizeof(link), true);
             }
             // A join request does not always name the BSSID of the network it
             // wants. The beacon of the network carries it, so it is taken

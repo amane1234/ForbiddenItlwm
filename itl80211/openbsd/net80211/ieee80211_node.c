@@ -1098,6 +1098,7 @@ ieee80211_match_bss(struct ieee80211com *ic, struct ieee80211_node *ni,
          memcmp(ni->ni_essid, ic->ic_des_essid, ic->ic_des_esslen) != 0))
         fail |= IEEE80211_NODE_ASSOCFAIL_ESSID;
     if ((ic->ic_flags & IEEE80211_F_DESBSSID) &&
+        !(bgscan && ieee80211_roam_ready(ic)) &&
         !IEEE80211_ADDR_EQ(ic->ic_des_bssid, ni->ni_bssid))
         fail |= IEEE80211_NODE_ASSOCFAIL_BSSID;
     
@@ -1245,6 +1246,13 @@ ieee80211_node_switch_bss(struct ieee80211com *ic, struct ieee80211_node *ni)
     ieee80211_node_newstate(curbs, IEEE80211_STA_CACHE);
     IEEE80211_ADDR_COPY(ic->ic_roam_target, selbs->ni_macaddr);
     ic->ic_roam_starts++;
+    ic->ic_roam.moves++;
+    if (ic->ic_roam.enabled && (ic->ic_flags & IEEE80211_F_DESBSSID))
+        IEEE80211_ADDR_COPY(ic->ic_des_bssid, selbs->ni_bssid);
+#ifdef AIRPORT_WCL
+    ic->ic_roam.held = 0;
+    ic->ic_roam.holdLink = ic->ic_roam.enabled && ic->ic_if.if_link_state == LINK_STATE_UP;
+#endif
     ieee80211_node_join_bss(ic, selbs); /* frees arg and ic->ic_bss */
 }
 
@@ -1457,6 +1465,127 @@ ieee80211_node_choose_bss(struct ieee80211com *ic, int bgscan,
 }
 
 /*
+ * Moving with the access points' help (-itlwmroam, ItlRoam.hpp). Only within a network with a password: the keys of
+ * one with 802.1X come from macOS, for the access point it joined.
+ */
+int
+ieee80211_roam_ready(struct ieee80211com *ic)
+{
+    const struct ieee80211_node *ni = ic->ic_bss;
+    
+    return ic->ic_roam.enabled && ic->ic_opmode == IEEE80211_M_STA && ic->ic_state == IEEE80211_S_RUN &&
+        (ic->ic_flags & IEEE80211_F_RSNON) && ni != NULL && ni->ni_port_valid &&
+        (ni->ni_rsnakms & (IEEE80211_AKM_PSK | IEEE80211_AKM_SHA256_PSK | IEEE80211_AKM_SAE));
+}
+
+/* Before a search: only the channels the network named, if it named any, and the one in use. */
+void
+ieee80211_roam_prepare(struct ieee80211com *ic)
+{
+    ItlRoam::State *roam = &ic->ic_roam;
+    
+    roam->narrow = false;
+    if (!ieee80211_roam_ready(ic))
+        return;
+    for (int i = 0; i < nitems(roam->channels); i++)
+        roam->narrow |= roam->channels[i] != 0 && !roam->full;
+    roam->full = false;
+    if (roam->narrow)
+        roam->add(ieee80211_chan2ieee(ic, ic->ic_bss->ni_chan));
+}
+
+static void
+ieee80211_roam_answer(struct ieee80211com *ic, const struct ieee80211_node *target)
+{
+    ItlRoam::State *roam = &ic->ic_roam;
+    
+    if (!roam->asked)
+        return;
+    roam->asked = false;
+    if (target != NULL)
+        IEEE80211_ADDR_COPY(roam->target, target->ni_bssid);
+    IEEE80211_SEND_ACTION(ic, ic->ic_bss, IEEE80211_CATEG_WNM, ItlRoam::kTransitionResponse,
+                          target != NULL ? ItlRoam::kAccept : ItlRoam::kNoCandidates);
+}
+
+static struct ieee80211_node *
+ieee80211_roam_select(struct ieee80211com *ic, const struct ieee80211_node *curbs)
+{
+    const ItlRoam::Request *request = ic->ic_roam.asked ? &ic->ic_roam.request : NULL;
+    struct ieee80211_node *ni, *best = NULL;
+    unsigned preference, bestPreference = 0;
+    
+    RB_FOREACH(ni, ieee80211_tree, &ic->ic_tree) {
+        if (ni == curbs || ni->ni_fails || ieee80211_match_bss(ic, ni, 1) != 0)
+            continue;
+        /* never to weaker protection than now */
+        if (!(ni->ni_rsnakms & ic->ic_bss->ni_rsnakms) || !(ni->ni_rsnciphers & ic->ic_bss->ni_rsnciphers) ||
+            ((ic->ic_bss->ni_flags & IEEE80211_NODE_MFP) && !(ni->ni_rsncaps & IEEE80211_RSNCAP_MFPC)))
+            continue;
+        preference = ItlRoam::preference(request, ni->ni_bssid);
+        if (preference == 0 || !ItlRoam::worthIt(request, ic->ic_bss->ni_rssi, ni->ni_rssi))
+            continue;
+        if (best == NULL || ItlRoam::before(preference, ni->ni_rssi, bestPreference, best->ni_rssi)) {
+            best = ni;
+            bestPreference = preference;
+        }
+    }
+    return best;
+}
+
+/* An action frame of our access point. Returns 1 for the ones that are about moving. */
+int
+ieee80211_roam_action(struct ieee80211com *ic, const u_int8_t *body, size_t length, struct ieee80211_node *ni)
+{
+    ItlRoam::State *roam = &ic->ic_roam;
+    ItlRoam::Request request;
+    struct timeval now;
+    unsigned count, i;
+    
+    if (!roam->enabled || ni != ic->ic_bss || !ieee80211_roam_ready(ic))
+        return 0;
+    if (ItlRoam::parseReport(body, length, roam->token, roam->request.candidates, &count)) {
+        for (i = 0; !roam->asked && i < count; i++)
+            roam->add(roam->request.candidates[i].channel);
+        roam->reports++;
+        return 1;
+    }
+    if (!ItlRoam::parseRequest(body, length, &request))
+        return 0;
+    roam->requests++;
+    if (roam->asked)
+        return 1;
+    roam->request = request;
+    roam->asked = true;
+    microtime(&now);
+    /* One search in 10 seconds, unless the access point is about to disconnect us. */
+    if (!request.leaving && roam->searched != 0 && now.tv_sec - roam->searched < 10) {
+        ieee80211_roam_answer(ic, NULL);
+        return 1;
+    }
+    roam->searched = now.tv_sec;
+    for (i = 0; i < request.count; i++)
+        roam->add(request.candidates[i].channel);
+    timeout_del(&ic->ic_bgscan_timeout);
+    timeout_add_msec(&ic->ic_bgscan_timeout, 10);
+    return 1;
+}
+
+/* With a new access point, its keys in place: forget the old one's neighbors and ask for the new one's. */
+void
+ieee80211_roam_linked(struct ieee80211com *ic)
+{
+    ItlRoam::State *roam = &ic->ic_roam;
+    
+    roam->newAccessPoint();
+    if (!ieee80211_roam_ready(ic) || !ic->ic_bss->ni_neighbor_reports)
+        return;
+    if (++roam->token == 0)
+        roam->token = 1;
+    IEEE80211_SEND_ACTION(ic, ic->ic_bss, IEEE80211_CATEG_RADIO_MSRMNT, ItlRoam::kNeighborRequest, roam->token);
+}
+
+/*
  * Complete a scan of potential channels.
  */
 void
@@ -1519,6 +1648,10 @@ ieee80211_end_scan(struct _ifnet *ifp)
     if (ni == NULL) {
         DPRINTF(("no scan candidate\n"));
     notfound:
+        if (bgscan && ic->ic_roam.enabled) {
+            ic->ic_flags &= ~IEEE80211_F_BGSCAN;
+            ieee80211_roam_answer(ic, NULL);
+        }
         
 #ifndef IEEE80211_STA_ONLY
         if (ic->ic_opmode == IEEE80211_M_IBSS &&
@@ -1564,6 +1697,18 @@ ieee80211_end_scan(struct _ifnet *ifp)
         if (!roamscan) {
             ic->ic_flags &= ~IEEE80211_F_BGSCAN;
             return;
+        }
+        
+        if (ieee80211_roam_ready(ic) && curbs != NULL) {
+            selbs = ieee80211_roam_select(ic, curbs);
+            if (selbs == NULL && ic->ic_roam.narrow) {
+                /* Nothing on the channels the access point named: all of them next time. */
+                ic->ic_roam.full = true;
+            } else
+                ieee80211_roam_answer(ic, selbs);
+            ic->ic_roam.narrow = false;
+            if (selbs == NULL)
+                selbs = curbs;
         }
         
         /* AP disappeared? Should not happen. */

@@ -26,7 +26,7 @@ struct ieee80211_node {
     Sae ni_sae;
     // what the elements set, up to ni_rates
     uint16_t ni_htcaps; uint8_t ni_ampdu_param, ni_rxmcs[10]; uint16_t ni_max_rxrate; uint8_t ni_tx_mcs_set;
-    uint16_t ni_htxcaps; uint32_t ni_txbfcaps; uint8_t ni_aselcaps, ni_primary_chan, ni_htop0; uint16_t ni_htop1, ni_htop2;
+    uint8_t ni_neighbor_reports; uint16_t ni_htxcaps; uint32_t ni_txbfcaps; uint8_t ni_aselcaps, ni_primary_chan, ni_htop0; uint16_t ni_htop1, ni_htop2;
     uint8_t ni_basic_mcs[16]; uint32_t ni_vhtcaps; uint8_t ni_vht_peer_max_mpdu; uint16_t ni_vht_basicmcs; ieee80211_vht_mcs_info ni_vht_mcsinfo;
     uint8_t ni_vht_chan1, ni_vht_chan2, ni_vht_chanwidth; ieee80211_he_cap_elem ni_he_cap_elem;
     ieee80211_he_mcs_nss_supp ni_he_mcs_nss_supp; uint8_t ni_ppe_thres[IEEE80211_HE_PPE_THRES_MAX_LEN];
@@ -37,6 +37,7 @@ struct ieee80211com {
     Stats ic_stats;
     int ic_opmode, ic_state;
     uint32_t ic_flags, ic_xflags, ic_userflags, ic_caps, ic_vhtcaps, ic_tid_noack;
+    ItlRoam::State ic_roam;
     uint16_t ic_rx_ba_max, ic_htcaps, ic_vht_rx_mcs_map, ic_vht_tx_mcs_map, ic_deauth_reason, ic_assoc_status;
     ieee80211_node *ic_bss;
     uint8_t ic_myaddr[6];
@@ -114,3 +115,5 @@ MESSAGE(ieee80211_recv_rsn_group_msg1, 6)
 MESSAGE(ieee80211_recv_group_msg2, 7)
 MESSAGE(ieee80211_recv_eapol_key_req, 8)
 #undef MESSAGE
+// tests/roam_driver.py has the frames about moving
+static int ieee80211_roam_action(ieee80211com *, const u_int8_t *, size_t, ieee80211_node *) { return 0; }

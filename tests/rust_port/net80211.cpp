@@ -35,6 +35,7 @@ static void run(const Input &in) {
     ic->ic_vhtcaps = r.next() | (r.chance(40) ? ~0u : 0);
     ic->ic_htcaps = r.next() | (r.chance(40) ? 0xffff : 0);
     ic->ic_vht_rx_mcs_map = r.next(); ic->ic_vht_tx_mcs_map = r.next();
+    ic->ic_roam.enabled = r.chance(50);
     ic->ic_rx_ba_max = r.chance(50) ? 256 : r.chance(50) ? 64 : 0;   // a driver that reorders longer windows itself
     ic->ic_tid_noack = r.chance(10) ? r.next() & 0xffff : 0;
     ic->ic_edca_updtcount = r.below(16);
@@ -227,6 +228,7 @@ static uint32_t le32dec(const void *p) { uint32_t v; memcpy(&v, p, 4); return v;
 static mbuf_t m_dup_pkt(mbuf_t, int, int) { return nullptr; }
 #include <arpa/inet.h>
 #include <EAPOLKeyLength.hpp>
+#include <ItlRoam.hpp>
 #define SIDE original
 #include "net80211.cpp"
 #undef SIDE

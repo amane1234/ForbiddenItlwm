@@ -38,12 +38,15 @@ Also unchecked: that the firmware's channel switch notifications have the layout
 1. **Transmit power limits from the BIOS.** iwlwifi reads SAR, geographic SAR and PPAG tables (ACPI methods WRDS, EWRD, WGDS, PPAG) and sends them to the firmware; this driver sends none (only WRDD, the country, is read). The card runs at the firmware's default power, which on some laptops is above or below what the maker allows. Needs ACPI access from the kext and a card to check against, and a wrong table can exceed a regulatory limit: do this one slowly.
 2. **A-MSDU for the router's station.** Done (`-itlwmnoamsdu` turns it off), not run on a card. To measure: upload speed with and without it, and `ITLBssAmsduTx`.
 3. **Firmware 77** (`-itlwmfw77`) needs a card: joining, rekeying after an hour, roaming, AirDrop. It becomes the default only after that.
-4. **TWT completeness.** Read the access point's Extended Capabilities element (responder bit 78) instead of only its HE capabilities; protected and broadcast TWT; check how the firmware answers when the access point refuses.
-5. **TLC details.** `max_tx_op` (the access point's TXOP limit; 0 now), HE LDPC clause compared with iwlwifi's. (Static SMPS on HT is done, as iwlwifi: `ItlTlcRates.hpp`.)
-6. **uAPSD** (iwlwifi leaves it off for a station by default; it needs the association request to announce it and the misbehaving-AP notification handled): only as an experimental flag.
-7. **A random MAC address for scans** (privacy). Check first whether macOS asks for it.
-8. **Firmware restart.** The crash dump exists (`iwx_nic_error`); follow the path after it (does the interface come back and reassociate without a reboot?) and fix what doesn't.
-9. **WoWLAN and fast wake** (keeping the firmware across sleep). Large, and sleep is disabled on the project's hackintosh: only with a tester who sleeps.
+4. **Moving between access points** (`-itlwmroam`) needs a network with two access points: whether Sequoia and Tahoe take a second LinkStatus with another BSSID as a move, whether the address in the Wi-Fi menu follows, and AirDrop during a move.
+5. **802.11r (fast transition)** isn't there. It needs the FT key hierarchy, the mobility domain elements in the association and the four-way handshake, and FT authentication. With a password it saves only the four-way handshake, a few frames, because the driver has the PMK; the gain is with 802.1X, where macOS would have to hand over the second half of the MSK.
+6. **RLC_CONFIG with firmware 68.** Linux sends the receive antennas with this command whenever the firmware has version 2 of it, 68 included; the driver does so only with 77 and otherwise relies on PHY_CONTEXT version 3.
+7. **TWT completeness.** Read the access point's Extended Capabilities element (responder bit 78) instead of only its HE capabilities; protected and broadcast TWT; check how the firmware answers when the access point refuses.
+8. **TLC details.** `max_tx_op` (the access point's TXOP limit; 0 now), HE LDPC clause compared with iwlwifi's. (Static SMPS on HT is done, as iwlwifi: `ItlTlcRates.hpp`.)
+9. **uAPSD** (iwlwifi leaves it off for a station by default; it needs the association request to announce it and the misbehaving-AP notification handled): only as an experimental flag.
+10. **A random MAC address for scans** (privacy). Check first whether macOS asks for it.
+11. **Firmware restart.** The crash dump exists (`iwx_nic_error`); follow the path after it (does the interface come back and reassociate without a reboot?) and fix what doesn't.
+12. **WoWLAN and fast wake** (keeping the firmware across sleep). Large, and sleep is disabled on the project's hackintosh: only with a tester who sleeps.
 
 ## P3: other builds and cards
 

@@ -19380,6 +19380,14 @@ iwx_umac_scan_fill_channels(struct iwx_softc *sc,
             continue;
         if (firstChannel && (pass == 0) != (ieee80211_chan2ieee(ic, c) == firstChannel))
             continue;
+        // A search for a better access point covers the channels the network named (-itlwmroam).
+#ifdef AIRPORT_WCL
+        const bool systemScan = ic->ic_wcl_scan_requested;
+#else
+        const bool systemScan = nativeScan.pending;
+#endif
+        if (bgscan && ic->ic_roam.narrow && !systemScan && !ic->ic_roam.knows(ieee80211_chan2ieee(ic, c)))
+            continue;
 #ifdef AIRPORT_WCL
         if (!AirportWCL::scanChannelSelected(ic->ic_wcl_scan_channels,
                 ic->ic_wcl_scan_requested && ic->ic_wcl_scan_restricted,
@@ -30729,6 +30737,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         timeout_set(&rfkillPollTimer, rfkillPollTimeout, sc);
         rfkillReportPower = PE_parse_boot_argn("-itlwmrfkillpower", &dummy, sizeof(dummy));
         bssAmsduTx = !PE_parse_boot_argn("-itlwmnoamsdu", &dummy, sizeof(dummy));
+        ic->ic_roam.enabled = PE_parse_boot_argn("-itlwmroam", &dummy, sizeof(dummy));
         if (bssAmsduTx) {
             if (OSSerializer *live = OSSerializer::forTarget(nullptr, bssAmsduTxSerialize)) {
                 IORegistryEntry::getRegistryRoot()->setProperty("ITLBssAmsduTx", live);

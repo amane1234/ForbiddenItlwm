@@ -449,6 +449,7 @@ struct ieee80211_node {
 	uint16_t		ni_max_rxrate;	/* in Mb/s, 0 <= rate <= 1023 */
 	uint8_t			ni_tx_mcs_set;
 	uint16_t		ni_htxcaps;// extended_ht_cap_info
+	uint8_t			ni_neighbor_reports; /* answers 802.11k neighbor report requests */
 	uint32_t		ni_txbfcaps;
 	uint8_t			ni_aselcaps;// antenna_selection_info
 
@@ -760,6 +761,10 @@ void ieee80211_node_leave(struct ieee80211com *,
 int ieee80211_match_bss(struct ieee80211com *, struct ieee80211_node *, int);
 struct ieee80211_node *ieee80211_node_choose_bss(struct ieee80211com *, int,
 		struct ieee80211_node **);
+int ieee80211_roam_ready(struct ieee80211com *);
+void ieee80211_roam_prepare(struct ieee80211com *);
+int ieee80211_roam_action(struct ieee80211com *, const u_int8_t *, size_t, struct ieee80211_node *);
+void ieee80211_roam_linked(struct ieee80211com *);
 void ieee80211_node_join_bss(struct ieee80211com *, struct ieee80211_node *, int force_reauth = 0);
 int ieee80211_node_allow_wpa3(struct ieee80211com *,
 		const struct ieee80211_node *);

@@ -1732,6 +1732,8 @@ ieee80211_newstate(struct ieee80211com *ic, enum ieee80211_state nstate,
 		    ieee80211_state_name[ostate], ieee80211_state_name[nstate]);
 	ic->ic_state = nstate;			/* state transition */
 	ni = ic->ic_bss;			/* NB: no reference held */
+	if (nstate <= IEEE80211_S_SCAN)
+		ic->ic_roam.holdLink = false;	/* the move failed */
 	ieee80211_set_link_state(ic, LINK_STATE_DOWN);
 	ic->ic_xflags &= ~IEEE80211_F_TX_MGMT_ONLY;
 	switch (nstate) {
@@ -2037,6 +2039,15 @@ ieee80211_set_link_state(struct ieee80211com *ic, int nstate)
         (ic->ic_flags & IEEE80211_F_RSNON) &&
         nstate == LINK_STATE_UP && ic->ic_state != IEEE80211_S_RUN)
         return;
+    /* While the Mac moves to another access point macOS keeps its link; then it hears of the new one. */
+    if (ic->ic_roam.holdLink) {
+        if (nstate != LINK_STATE_UP)
+            return;
+        ic->ic_roam.holdLink = false;
+        if (ic->ic_event_handler)
+            (*ic->ic_event_handler)(ic, IEEE80211_EVT_ROAMED, NULL);
+        ieee80211_roam_linked(ic);
+    }
 #endif
     
 	switch (ic->ic_opmode) {
@@ -2058,6 +2069,7 @@ ieee80211_set_link_state(struct ieee80211com *ic, int nstate)
         if (link_state == LINK_STATE_UP) {
             XYLog("%s LINK_STATE_IS_UP\n", __FUNCTION__);
             ifp->controller->setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, ifp->controller->getCurrentMedium());
+            ieee80211_roam_linked(ic);
         } else {
             XYLog("%s LINK_STATE_IS_DOWN\n", __FUNCTION__);
             ifp->controller->setLinkStatus(kIONetworkLinkValid);

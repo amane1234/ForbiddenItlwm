@@ -491,13 +491,21 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
         
         if (ic->ic_state == IEEE80211_S_RUN && ic->ic_bgscan_start) {
             /* Cancel or start background scan based on RSSI. */
-            if ((*ic->ic_node_checkrssi)(ic, ni))
+            if (ic->ic_roam.asked) {
+                /* The access point asked us to move: search whatever the RSSI. */
+                if (!timeout_pending(&ic->ic_bgscan_timeout) &&
+                    (ic->ic_flags & IEEE80211_F_BGSCAN) == 0)
+                    timeout_add_msec(&ic->ic_bgscan_timeout, 500);
+            } else if ((*ic->ic_node_checkrssi)(ic, ni))
                 timeout_del(&ic->ic_bgscan_timeout);
             else if (!timeout_pending(&ic->ic_bgscan_timeout) &&
-                     (ic->ic_flags & IEEE80211_F_BGSCAN) == 0 &&
-                     (ic->ic_flags & IEEE80211_F_DESBSSID) == 0)
-                timeout_add_msec(&ic->ic_bgscan_timeout,
-                                 500 * (ic->ic_bgscan_fail + 1));
+                     (ic->ic_flags & IEEE80211_F_BGSCAN) == 0) {
+                const int wait = 500 * (ic->ic_bgscan_fail + 1);
+                if ((ic->ic_flags & IEEE80211_F_DESBSSID) == 0)
+                    timeout_add_msec(&ic->ic_bgscan_timeout, wait);
+                else if (ieee80211_roam_ready(ic))   /* macOS named the access point (-itlwmroam) */
+                    timeout_add_msec(&ic->ic_bgscan_timeout, wait < 10000 ? 10000 : wait);
+            }
         }
     }
     
@@ -2788,6 +2796,9 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
     ni->ni_intval = bintval;
     ni->ni_capinfo = capinfo;
     ni->ni_erp = erp;
+    if (ic->ic_roam.enabled)
+        ni->ni_neighbor_reports = ItlRoam::reportsNeighbors((const uint8_t *)&wh[1] + 12,
+                                                            efrm - ((const uint8_t *)&wh[1] + 12));
     /* NB: must be after ni_chan is setup */
     ieee80211_setup_rates(ic, ni, rates, xrates, IEEE80211_F_DOSORT);
 #ifdef AIRPORT_WCL
@@ -3628,6 +3639,8 @@ ieee80211_recv_deauth(struct ieee80211com *ic, mbuf_t m,
 
     XYLog("Deauth received, reason %d\n", reason);
     ic->ic_deauth_reason = reason;
+    if (ni == ic->ic_bss)
+        ic->ic_roam.holdLink = false;
     if (ic->ic_event_handler) {
         (*ic->ic_event_handler)(ic, IEEE80211_EVT_STA_DEAUTH, NULL);
     }
@@ -4287,6 +4300,10 @@ void
 ieee80211_recv_action(struct ieee80211com *ic, mbuf_t m,
                       struct ieee80211_node *ni)
 {
+    if (mbuf_len(m) > sizeof(struct ieee80211_frame) &&
+        ieee80211_roam_action(ic, mtod(m, const u_int8_t *) + sizeof(struct ieee80211_frame),
+                              mbuf_len(m) - sizeof(struct ieee80211_frame), ni))
+        return;
 #if defined(ITL_RUST)
     switch (itl_action_kind(ieee80211_frame_body(m, sizeof(struct ieee80211_frame)))) {
         case ITL_ACTION_ADDBA_REQUEST:
