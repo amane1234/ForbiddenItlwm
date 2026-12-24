@@ -1311,16 +1311,20 @@ ieee80211_add_vhtcaps(uint8_t *frm, struct ieee80211com *ic)
 }
 
 /* Extended Capabilities (9.4.2.26) of ten octets: bit 77, TWT Requester Support (octet 9, bit 5), and bit 19, BSS
- * Transition (octet 2, bit 3), and bit 62, Operating Mode Notification (octet 7, bit 6: ItlPeerLimit.hpp). */
+ * Transition (octet 2, bit 3), and bit 62, Operating Mode Notification (octet 7, bit 6: ItlPeerLimit.hpp).
+ * `linux_bits`: as mac80211 with iwlwifi, bit 2, Extended Channel Switching, and bits 63 and 64, at most 8 packets in an
+ * A-MSDU. */
 uint8_t *
-ieee80211_add_xcaps(uint8_t *frm, bool twt, bool transition, bool opmode)
+ieee80211_add_xcaps(uint8_t *frm, bool twt, bool transition, bool opmode, bool linux_bits)
 {
     *frm++ = IEEE80211_ELEMID_XCAPS;
     *frm++ = IEEE80211_TWT_XCAPS_LEN;
     memset(frm, 0, IEEE80211_TWT_XCAPS_LEN);
     frm[9] = twt ? 0x20 : 0;
     frm[2] = transition ? 0x08 : 0;
-    frm[7] = opmode ? 0x40 : 0;
+    frm[7] = (opmode ? 0x40 : 0) | (linux_bits ? 0x80 : 0);
+    frm[8] = linux_bits ? 0x01 : 0;
+    frm[0] = linux_bits ? 0x04 : 0;
     return frm + IEEE80211_TWT_XCAPS_LEN;
 }
 
@@ -1771,9 +1775,10 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
 	    ((ic->ic_flags & IEEE80211_F_HTON) ? sizeof(struct ieee80211_ie_htcap) + sizeof(struct ieee80211_wme_info) : 0) +
         (vht_on ? sizeof(struct ieee80211_ie_vhtcap) + 2 : 0) +
         ((ic->ic_flags & IEEE80211_F_HEON) ? (sizeof(struct ieee80211_he_cap_elem) + 2 + 1 + sizeof(struct ieee80211_he_mcs_nss_supp) + IEEE80211_HE_PPE_THRES_MAX_LEN) : 0)
-        + (((ic->ic_flags & IEEE80211_F_HEON) || ic->ic_roam.enabled || vht_on) ? 2 + IEEE80211_TWT_XCAPS_LEN : 0)
+        + (((ic->ic_flags & IEEE80211_F_HEON) || ic->ic_roam.enabled || ic->ic_linux_ies || vht_on) ? 2 + IEEE80211_TWT_XCAPS_LEN : 0)
         + (ic->ic_roam.enabled ? 2 + 5 : 0)
         + (ni->ni_rsnakms == IEEE80211_AKM_FT_PSK ? ItlFt::kMaxRequest : 0)
+        + 8
         + 9
 	);
 	if (m == NULL)
@@ -1868,14 +1873,21 @@ ieee80211_get_assoc_req(struct ieee80211com *ic, struct ieee80211_node *ni,
      */
     const bool twt = ni->ni_he_requested && (ic->ic_he_cap_elem.mac_cap_info[0] & IEEE80211_HE_MAC_CAP0_TWT_REQ);
     const bool opmode = vht_on && ic->ic_update_peer_limit != NULL;
-    if (twt || ic->ic_roam.enabled || opmode)
-        frm = ieee80211_add_xcaps(frm, twt, ic->ic_roam.enabled, opmode);
+    const bool linux_bits = ic->ic_linux_ies && (ic->ic_flags & IEEE80211_F_HTON);
+    if (twt || ic->ic_roam.enabled || opmode || linux_bits)
+        frm = ieee80211_add_xcaps(frm, twt, ic->ic_roam.enabled, opmode, linux_bits);
     
     if (vht_on)
         frm = ieee80211_add_vhtcaps(frm, ic);
     
     if (ni->ni_he_requested)
         frm = ieee80211_add_hecaps(frm, ic);
+    if (ni->ni_he_requested && ic->ic_he_intel) {
+        /* As iwlwifi with this radio (iwl_vendor_caps): improved beamforming feedback */
+        static const u_int8_t intel[8] = { IEEE80211_ELEMID_VENDOR, 6, 0x00, 0x17, 0x35, 0x08, 0x01, 0x00 };
+        memcpy(frm, intel, sizeof(intel));
+        frm += sizeof(intel);
+    }
     /*
      * Append the Apple Device IE (OUI 00:17:f2, type 0x0a, TLV 0x00 len 1 val 0x04),
      * matching WCLWnmAgent::addAppleDeviceIE. iOS Personal Hotspot in hidden Instant

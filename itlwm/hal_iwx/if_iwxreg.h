@@ -1393,6 +1393,7 @@ enum iwx_msix_ivar_for_cause {
 #define IWX_UCODE_TLV_CAPA_CDB_SUPPORT            40
 #define IWX_UCODE_TLV_CAPA_TLC_OFFLOAD                  43
 #define IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA                44
+#define IWX_UCODE_TLV_CAPA_COEX_HIGH_PRIO        61
 #define IWX_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS        48
 #define IWX_UCODE_TLV_CAPA_CS_MODIFY                49
 #define IWX_UCODE_TLV_CAPA_SET_LTR_GEN2             50
@@ -2985,9 +2986,11 @@ struct iwx_he_sta_context_cmd {
 #define IWX_HE_PARTIAL_BSS_COLOR   (1U << 6)
 #define IWX_HE_32BIT_BA_BITMAP     (1U << 7)
 #define IWX_HE_PACKET_EXT          (1U << 8)
+#define IWX_HE_TRIG_RND_ALLOC      (1U << 9)
 #define IWX_HE_ACK_ENABLED         (1U << 11)
 #define IWX_HE_MU_EDCA_CW          (1U << 12)
 #define IWX_HE_NIC_NOT_ACK_ENABLED (1U << 13)
+#define IWX_HE_RU_2MHZ_BLOCK       (1U << 14)
 /* Common PHY, MAC and Bindings definitions */
 
 #define IWX_MAX_MACS_IN_BINDING    (3)
@@ -4658,8 +4661,7 @@ struct iwx_mac_data_sta {
     uint32_t dtim_interval;
     /*
      * The same word is data_policy (iwx_mac_data_policy) in the firmware's STA_MAC_DATA_API_S_VER_2 and what Linux's
-     * iwlwifi sends there; OpenBSD's driver, which this one comes from, writes 2^32 / dtim_interval into it (kept
-     * for a station that is not HE).
+     * iwlwifi sends there; OpenBSD's driver, which this one comes from, writes 2^32 / dtim_interval into it.
      */
     union {
         uint32_t dtim_reciprocal;
@@ -4672,6 +4674,7 @@ struct iwx_mac_data_sta {
 
 /* iwx_mac_data_sta.data_policy bits (enum iwl_mac_data_policy). */
 #define IWX_MAC_DATA_POLICY_TWT_SUPPORTED    (1 << 0)
+#define IWX_MAC_DATA_POLICY_COEX_HIGH_PRIO   (1 << 5)
 
 /**
  * struct iwx_mac_data_go - configuration data for P2P GO MAC context

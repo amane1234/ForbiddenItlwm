@@ -17,7 +17,8 @@ enum ieee80211_cipher {
 };
 enum ieee80211_akm {
     IEEE80211_AKM_NONE = 0x00000000, IEEE80211_AKM_8021X = 0x00000001, IEEE80211_AKM_PSK = 0x00000002,
-    IEEE80211_AKM_SHA256_8021X = 0x00000004, IEEE80211_AKM_SHA256_PSK = 0x00000008, IEEE80211_AKM_SAE = 0x00000010
+    IEEE80211_AKM_SHA256_8021X = 0x00000004, IEEE80211_AKM_SHA256_PSK = 0x00000008, IEEE80211_AKM_SAE = 0x00000010,
+    IEEE80211_AKM_FT_PSK = 0x00000020
 };
 enum {
     IEEE80211_STATUS_SUCCESS = 0, IEEE80211_STATUS_IE_INVALID = 40, IEEE80211_STATUS_BAD_GROUP_CIPHER = 41,
@@ -98,6 +99,8 @@ ieee80211_parse_rsn_akm(const u_int8_t selector[4])
                 return IEEE80211_AKM_PSK;
             case 5:    /* IEEE 802.1X with SHA256 KDF */
                 return IEEE80211_AKM_SHA256_8021X;
+            case 4:    /* FT with PSK */
+                return IEEE80211_AKM_FT_PSK;
             case 6:    /* PSK with SHA256 KDF */
                 return IEEE80211_AKM_SHA256_PSK;
             case 8:    /* SAE (WPA3-Personal) */

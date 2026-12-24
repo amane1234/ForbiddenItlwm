@@ -36,6 +36,7 @@ program = r"""
 #include <vector>
 #include "iwx_fw77.h"
 #include "iwx_mld_awdl.h"
+#include <ItlTlcRates.hpp>
 #include <ItlAmpdu.hpp>
 #define nitems(a) int(sizeof(a) / sizeof((a)[0]))
 #define isset(a, i) ((a)[(i) / 8] & 1 << (i) % 8)
@@ -102,6 +103,13 @@ enum { THREAD_AWAKENED, THREAD_TIMED_OUT, THREAD_UNINT, kSecondScale };
 #define IWX_HE_BSS_COLOR_DIS 1
 #define IWX_HE_MU_EDCA_CW 2
 #define IWX_HE_ACK_ENABLED 4
+#define IWX_HE_RU_2MHZ_BLOCK 0x4000
+#define IWX_MAC_DATA_POLICY_TWT_SUPPORTED 1
+#define IWX_MAC_DATA_POLICY_COEX_HIGH_PRIO 32
+#define IEEE80211_HE_MAC_CAP0_TWT_REQ 2
+#define IEEE80211_HE_MAC_CAP0_TWT_RES 4
+#define IEEE80211_F_RSNON 0x200000
+#define IEEE80211_NODE_QOS 16
 #define IWX_PHY_BAND_5 0
 #define IWX_PHY_VHT_CHANNEL_MODE20 0
 #define IWX_FLAG_MAC_ACTIVE 1
@@ -127,10 +135,10 @@ enum { THREAD_AWAKENED, THREAD_TIMED_OUT, THREAD_UNINT, kSecondScale };
 struct ieee80211_channel { int number; };
 struct RateSet { uint8_t rs_rates[8], rs_nrates; };
 struct ieee80211_node {
-    uint32_t ni_flags = 0, ni_vhtcaps = 7u << 23; uint16_t ni_associd = 0, ni_intval = 100; uint8_t ni_dtimperiod = 0, ni_rx_nss = 2, ni_ampdu_param = 3;
+    uint32_t ni_flags = 0, ni_vhtcaps = 7u << 23; uint16_t ni_associd = 0, ni_intval = 100; uint8_t ni_dtimperiod = 0, ni_rx_nss = 2, ni_ampdu_param = 3, ni_uora = 0; uint32_t ni_htcaps = 3 << 2;
     int ni_port_valid = 0, ni_chw = 0; RateSet ni_rates = {{0x8c, 0x98, 0xb0}, 3}; struct { uint8_t mac_cap_info[6]; } ni_he_cap_elem = {}; uint8_t ni_macaddr[6] = {6, 0, 0, 0, 0, 1};
 };
-struct ieee80211com { int ic_opmode = IEEE80211_M_STA; uint8_t ic_myaddr[6] = {2, 0, 0, 0, 0, 9}; ieee80211_node *ic_bss; };
+struct ieee80211com { int ic_opmode = IEEE80211_M_STA; uint32_t ic_flags = IEEE80211_F_RSNON; struct { uint8_t mac_cap_info[6] = {2}; } ic_he_cap_elem; uint8_t ic_myaddr[6] = {2, 0, 0, 0, 0, 9}; ieee80211_node *ic_bss; };
 struct iwx_phy_ctxt { uint32_t id; ieee80211_channel *channel; };
 struct iwx_node { ieee80211_node in_ni; uint32_t in_id = 0, in_color = 0; iwx_phy_ctxt *in_phyctxt = nullptr; uint8_t in_macaddr[6] = {6, 0, 0, 0, 0, 1}, in_tx_ant = 0; };
 struct Ac { uint16_t cw_min, cw_max; uint8_t aifsn, fifos_mask; uint16_t edca_txop; };
@@ -170,6 +178,8 @@ struct Firmware {
     struct Link { bool there, active; uint32_t mac, phy, bi, dtim; uint8_t addr[6]; };
     struct Station { uint32_t link; uint8_t addr[6]; uint32_t aid; bool paused; };
     std::map<uint32_t, std::vector<uint8_t>> macs;
+    std::map<uint32_t, uint32_t> policy;
+    iwx_mld_sta_v1 station = {}; uint32_t linkFlags = 0;    // the last commands for the router
     std::map<uint32_t, Link> links;
     std::map<uint32_t, Station> stations;
     std::set<std::pair<unsigned, unsigned>> queues, sessions;
@@ -193,6 +203,7 @@ struct Firmware {
             if (c.action == 2 && links.count(c.id_and_color) && links[c.id_and_color].active)
                 assert(!memcmp(macs[c.id_and_color].data(), c.local_addr, 6));
             macs[c.id_and_color].assign(c.local_addr, c.local_addr + 6);
+            policy[c.id_and_color] = c.client.data_policy;
             assert(!(c.filter_flags & 1));
             break;
         }
@@ -213,6 +224,7 @@ struct Firmware {
                 assert(phys.count(c.phy_id) && !memcmp(c.local_addr, macs[c.mac_id].data(), 6));
                 if (!l.active) assert(c.modify_mask & IWX_MLD_MODIFY_QOS);
             }
+            if (c.link_id == 0) linkFlags = c.flags;
             l.active = c.active; l.phy = c.phy_id; memcpy(l.addr, c.local_addr, 6);
             if (c.modify_mask & IWX_MLD_MODIFY_BEACON) { l.bi = c.bi; l.dtim = c.dtim; }
             break;
@@ -222,6 +234,7 @@ struct Firmware {
             auto &c = *reinterpret_cast<const iwx_mld_sta_v1 *>(d);
             assert(links.count(c.link_id) && links[c.link_id].active);
             if (stations.count(c.sta_id)) assert(stations[c.sta_id].link == c.link_id && !memcmp(stations[c.sta_id].addr, c.peer_link, 6));
+            if (c.sta_id == 0) station = c;
             stations[c.sta_id].link = c.link_id; stations[c.sta_id].aid = c.assoc_id; memcpy(stations[c.sta_id].addr, c.peer_link, 6);
             break;
         }
@@ -281,6 +294,8 @@ struct ItlIwx {
     int phyContext(iwx_softc *sc, iwx_phy_ctxt *ctxt, uint32_t action);
 };
 static void iwx_build_he_sta(const ieee80211_node *, iwx_he_sta_context_cmd *he) { memset(he, 0, sizeof(*he)); he->bss_color = 7; }
+static bool narrowBlock, itlCoexHighSent;
+static void iwx_he_extras(iwx_softc *, const ieee80211_node *, iwx_he_sta_context_cmd *he) { if (narrowBlock) he->flags |= IWX_HE_RU_2MHZ_BLOCK; }
 // STATICS
 // FUNCTIONS
 int ItlIwx::phyContext(iwx_softc *sc, iwx_phy_ctxt *ctxt, uint32_t action)
@@ -372,6 +387,19 @@ int main() {
     assert(fw.links[0].active && fw.links[0].phy == 0 && fw.links[0].addr[5] == 0x44 && fw.links[0].bi == 0);
     OK(run());
     assert(fw.links[0].bi == 100 && fw.links[0].dtim == 300 && fw.stations[0].aid == 1);   // the association ID without its two top bits
+    // TWT only with a router that knows it; priority over Bluetooth until the keys are in, where the firmware has that
+    ieee80211_node &ni = bss.in_ni;
+    assert(fw.policy[0] == 0 && fw.station.sp_length == 0 && !fw.station.mimo_protection && !fw.linkFlags);
+    ni.ni_he_cap_elem.mac_cap_info[0] = 4; ni.ni_flags |= IEEE80211_NODE_QOS; ni.ni_htcaps = 1 << 2; ni.ni_uora = 0x2a; narrowBlock = true;
+    sc.sc_enabled_capa[IWX_UCODE_TLV_CAPA_COEX_HIGH_PRIO / 8] |= 1 << IWX_UCODE_TLV_CAPA_COEX_HIGH_PRIO % 8;
+    OK(driver.iwx_mld_mac_cmd(&sc, &bss, 2, 1)); assert(fw.policy[0] == 0x21 && itlCoexHighSent);
+    ni.ni_port_valid = 1;
+    OK(driver.iwx_mld_mac_cmd(&sc, &bss, 2, 1)); assert(fw.policy[0] == 1 && !itlCoexHighSent);
+    OK(driver.iwx_mld_mac_cmd(&sc, &bss, 2, 0)); assert(fw.policy[0] == 0);
+    OK(driver.iwx_mld_link_cmd(&sc, &bss, 2)); assert(fw.linkFlags == 4);
+    OK(driver.iwx_mld_sta_cmd(&sc, &bss, 1));
+    assert(fw.station.sp_length == 128 && !fw.station.uapsd && fw.station.mimo_protection == 1 && fw.station.trig_alloc == 1);
+    narrowBlock = false;
     OK(driver.iwx_mld_scan_link(&sc, 1));                       // a background scan adds nothing
     OK(queue(0, 0)); OK(session(0, 0, true, &status)); assert(status & IWX_ADD_STA_BAID_VALID_MASK);
 
@@ -434,7 +462,7 @@ int main() {
 """
 reg = (root / "itlwm/hal_iwx/if_iwxreg.h").read_text()
 constants = "\n".join(re.findall(r"^#define IWX_(?:MLD_\w+_CMD|MAC_CONF_GROUP|DATA_PATH_GROUP|LONG_GROUP|UCODE_TLV_CAPA_(?:MLD_API_SUPPORT|"
-                                 r"STA_EXP_MFP_SUPPORT|DYNAMIC_QUOTA|SESSION_PROT_CMD))\s.*$", reg, re.M))
+                                 r"STA_EXP_MFP_SUPPORT|DYNAMIC_QUOTA|COEX_HIGH_PRIO|SESSION_PROT_CMD))\s.*$", reg, re.M))
 members = ["iwx_mld_send_mac", "iwx_mld_mac_cmd", "iwx_mld_link_cmd", "iwx_mld_link_release", "iwx_mld_sta_cmd", "iwx_mld_scan_link",
            "awdlMldLock", "awdlMldUnlock", "awdlMldSend", "awdlMldCommand", "awdlMldBssidStep", "iwx_fw_queue_remove",
            "iwx_fw_station_release", "iwx_send_cmd_pdu", "iwx_send_cmd_pdu_status"]
@@ -443,7 +471,7 @@ prototypes = "\n    ".join(re.search(r"^ +(?:int|void) +" + n + r"\([^;]*\);", (
 send = function("iwx_send_cmd")
 translation = send[send.index("    if (hcmd->id == IWX_SCD_QUEUE_CFG &&"):send.index("    struct iwx_tx_ring *ring")]
 api = function("iwx_data_path_cmd", r"static bool\n") + function("iwx_mld_api", r"static bool\n")
-helpers = source[source.index("// What a PHY context is tuned to, as a link needs to know it."):source.index("// One of the older context and station commands, from AWDL's code.")]
+helpers = function("iwx_data_policy", r"static uint32_t\n") + source[source.index("// What a PHY context is tuned to, as a link needs to know it."):source.index("// One of the older context and station commands, from AWDL's code.")]
 start = source.index("static ItlAmpdu::Limits iwx_ampdu_limits(")
 helpers += source[start:source.index("\n}\n", start) + 3]
 order = [n for n in members if n not in ("iwx_send_cmd_pdu", "iwx_send_cmd_pdu_status")]

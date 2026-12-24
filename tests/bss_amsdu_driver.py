@@ -32,7 +32,7 @@ start_fn = extract_fn("IOReturn ItlIwx::\n_iwx_start_task(")
 assert "if (bssAmsduTx && isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_CSUM_SUPPORT))" in rs_init_fn
 assert 'bssAmsduTx = !PE_parse_boot_argn("-itlwmnoamsdu"' in iwx_cpp   # on by default in this fork
 assert "if (bssAmsduTx && notif->sta_id == IWX_STATION_ID" in rs_update_fn
-assert "bssAmsduBig = bssAmsduTx && stationId == IWX_STATION_ID && tid != IWX_MGMT_TID;" in tvqm_fn
+assert "bssAmsduBig = bssAmsduTx && stationId == IWX_STATION_ID && tid == ItlQos::kBestEffort;" in tvqm_fn
 assert "bigMapsFit(sc->sc_dmat->freeBytes(), uint32_t(ring->ring_count))" in tvqm_fn
 assert "const bool staAmsdu = monitorQueue < 0" in tx_fn and "awdlAmsduFrame || staAmsdu" in tx_fn
 assert "bssAmsduTx ? that->iwx_encap_amsdu(sc, ifp, m, &ni, &nsubf) :" in start_fn

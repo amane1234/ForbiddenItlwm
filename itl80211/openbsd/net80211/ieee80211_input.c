@@ -2096,9 +2096,9 @@ ieee80211_update_he_params(struct ieee80211com *ic, struct ieee80211_node *ni,
  * Channel Switch Announcement in a beacon of the BSS we are associated to (11.9.8): the driver is told when the access
  * point is going to move to another channel, so that it can follow it (ic_chanswitch). Only the cases whose PHY
  * configuration is known from what the beacon says are passed on: the 20 MHz primary channel of a BSS that is 20 MHz
- * wide, and an 80 MHz BSS moving to a channel of a standard 80 MHz group, with nothing in the beacon that says the width
- * or the secondary channel changes with it (Secondary Channel Offset, Wide Bandwidth Channel Switch, Channel Switch
- * Wrapper, Extended Channel Switch Announcement). In every other case the driver is not told, and the missed beacons
+ * wide, and an 80 MHz BSS moving to a channel of a standard 80 MHz group, unless the elements beside the announcement
+ * (Secondary Channel Offset, Wide Bandwidth Channel Switch, Channel Switch Wrapper) say that it gets narrower or moves to
+ * another group, or the Extended Channel Switch Announcement names another channel. In every other case the driver is not told, and the missed beacons
  * after the switch take us through the usual rescan.
  */
 static void
@@ -2111,7 +2111,8 @@ ieee80211_recv_csa(struct ieee80211com *ic, const u_int8_t *csa, const u_int8_t 
 	struct itl_csa found;
 #else
 	const u_int8_t *p;
-	int other = 0;
+	int other = 0, offset = 0, extended = -1;
+	u_int8_t wide = 0, center = 0;
 #endif
 
 	if (ic->ic_chanswitch == NULL || cur == IEEE80211_CHAN_ANYC)
@@ -2135,15 +2136,29 @@ ieee80211_recv_csa(struct ieee80211com *ic, const u_int8_t *csa, const u_int8_t 
 	mode = found.mode;
 	nchan = found.channel;
 	count = found.count;
+	const u_int8_t wide = found.wide, center = found.center;
 #else
 	for (p = ies; p + 2 <= efrm && p + 2 + p[1] <= efrm; p += 2 + p[1]) {
 		switch (p[0]) {
 		case IEEE80211_ELEMID_XCSA:		/* Extended Channel Switch Announcement */
-		case 62:				/* Secondary Channel Offset */
-		case 194:				/* Wide Bandwidth Channel Switch */
-		case 196:				/* Channel Switch Wrapper */
+			extended = p[1] >= 3 ? p[4] : -1;
 			other = 1;
 			break;
+		case 62:				/* Secondary Channel Offset */
+			other = offset = 1;
+			break;
+		case 194:				/* Wide Bandwidth Channel Switch */
+		case 196: {				/* Channel Switch Wrapper */
+			const u_int8_t *q = p[0] == 194 ? p : p + 2, *const eq = p + 2 + p[1];
+			for (; q + 2 <= eq && q + 2 + q[1] <= eq; q += 2 + q[1]) {
+				if (q[0] != 194)
+					continue;
+				wide = q[1] < 3 || q[2] > 3 ? 0 : q[2] == 0 ? 1 : 2;
+				center = wide == 2 ? q[3] : 0;
+			}
+			other = 1;
+			break;
+		}
 		}
 	}
 	if (csa == NULL) {
@@ -2157,7 +2172,10 @@ ieee80211_recv_csa(struct ieee80211com *ic, const u_int8_t *csa, const u_int8_t 
 	mode = csa[2];
 	nchan = csa[3];
 	count = csa[4];
-	if (other || mode > 1 || count < IEEE80211_CSA_COUNT_MIN)
+	/* A secondary channel without a word about 80 MHz: 40 MHz or less. */
+	if (wide == 0 && offset)
+		wide = 1;
+	if ((extended >= 0 && extended != nchan) || mode > 1 || count < IEEE80211_CSA_COUNT_MIN)
 		return;
 #if IEEE80211_CHAN_MAX < 255
 	if (nchan > IEEE80211_CHAN_MAX)
@@ -2180,6 +2198,9 @@ ieee80211_recv_csa(struct ieee80211com *ic, const u_int8_t *csa, const u_int8_t 
 		i = (int)c->ic_freq - (int)c->ic_center_freq1;
 		if (c->ic_center_freq1 == 0 || (i != -30 && i != -10 && i != 10 && i != 30))
 			return;
+		/* It says that the channel gets narrower, or another group. */
+		if (wide == 1 || (wide == 2 && ((int)c->ic_center_freq1 - 5000) / 5 != center))
+			return;
 		break;
 	default:
 		return;
@@ -2189,6 +2210,21 @@ ieee80211_recv_csa(struct ieee80211com *ic, const u_int8_t *csa, const u_int8_t 
 }
 
 static void ieee80211_set_peer_limit(struct ieee80211com *, const ItlPeerLimit::Limit *);
+
+/* Two things iwlwifi tells the firmware about a Wi-Fi 6 access point (UORA) and its neighbours (bit 79 of the extended
+ * capabilities), from a beacon's elements. */
+static void
+ieee80211_setup_he_extras(struct ieee80211_node *ni, const u_int8_t *frm, const u_int8_t *efrm)
+{
+    ni->ni_uora = 0;
+    ni->ni_narrow_ru = false;
+    for (; frm + 2 <= efrm && frm + 2 + frm[1] <= efrm; frm += 2 + frm[1]) {
+        if (frm[0] == IEEE80211_ELEMID_EXTENSION && frm[1] >= 2 && frm[2] == IEEE80211_ELEMID_EXT_UORA)
+            ni->ni_uora = frm[3];
+        else if (frm[0] == IEEE80211_ELEMID_XCAPS && frm[1] >= 10)
+            ni->ni_narrow_ru = (frm[2 + 9] & 0x80) != 0;
+    }
+}
 
 void
 ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
@@ -2529,6 +2565,9 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
             ItlFt::readDomain(mtod(m, const u_int8_t *) + fixed, mbuf_len(m) - fixed, &domain);
         memcpy(ni->ni_mde, domain.mde, sizeof(ni->ni_mde));
     }
+    if (ic->ic_linux_ies)
+        ieee80211_setup_he_extras(ni, mtod(m, const u_int8_t *) + sizeof(struct ieee80211_frame) + 12,
+                                  mtod(m, const u_int8_t *) + mbuf_len(m));
     
     if (htcaps)
         ieee80211_setup_htcaps(ni, htcaps + 2, htcaps[1]);
@@ -4375,6 +4414,36 @@ ieee80211_recv_peer_limit(struct ieee80211com *ic, mbuf_t m, const struct ieee80
     return true;
 }
 
+/* A channel switch announced in an action frame of its own, as mac80211 takes it: Spectrum Management's, or the public one
+ * (not when management frames are protected, which this one isn't). True: it was one. */
+static bool
+ieee80211_recv_csa_action(struct ieee80211com *ic, mbuf_t m, const struct ieee80211_node *ni)
+{
+    const struct ieee80211_frame *wh = mtod(m, const struct ieee80211_frame *);
+    const u_int8_t *body = (const u_int8_t *)&wh[1], *efrm = mtod(m, const u_int8_t *) + mbuf_len(m), *frm;
+    
+    if (ic->ic_opmode != IEEE80211_M_STA || ic->ic_state != IEEE80211_S_RUN || ni != ic->ic_bss ||
+        mbuf_len(m) < sizeof(*wh) + 2 || !IEEE80211_ADDR_EQ(wh->i_addr2, ni->ni_bssid))
+        return false;
+    if (body[0] == IEEE80211_CATEG_SPECTRUM && body[1] == 4) {
+        for (frm = body + 2; frm + 2 <= efrm && frm + 2 + frm[1] <= efrm; frm += 2 + frm[1])
+            if (frm[0] == IEEE80211_ELEMID_CSA && frm[1] >= 3) {
+                ieee80211_recv_csa(ic, frm, body + 2, efrm);
+                break;
+            }
+        return true;
+    }
+    if (body[0] == IEEE80211_CATEG_PUB && body[1] == 4) {
+        if (efrm - body >= 6 && !(ni->ni_flags & IEEE80211_NODE_MFP)) {
+            /* mode, operating class, channel, count */
+            const u_int8_t csa[5] = { IEEE80211_ELEMID_CSA, 3, body[2], body[4], body[5] };
+            ieee80211_recv_csa(ic, csa, body + 6, efrm);
+        }
+        return true;
+    }
+    return false;
+}
+
 /*-
  * Action frame format:
  * [1] Category
@@ -4388,7 +4457,7 @@ ieee80211_recv_action(struct ieee80211com *ic, mbuf_t m,
         ieee80211_roam_action(ic, mtod(m, const u_int8_t *) + sizeof(struct ieee80211_frame),
                               mbuf_len(m) - sizeof(struct ieee80211_frame), ni))
         return;
-    if (ieee80211_recv_peer_limit(ic, m, ni))
+    if (ieee80211_recv_peer_limit(ic, m, ni) || ieee80211_recv_csa_action(ic, m, ni))
         return;
 #if defined(ITL_RUST)
     switch (itl_action_kind(ieee80211_frame_body(m, sizeof(struct ieee80211_frame)))) {

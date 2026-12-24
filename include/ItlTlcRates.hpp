@@ -20,6 +20,8 @@ inline bool htStaticSmps(uint32_t htcaps)
     return ((htcaps >> 2) & 3) == 0;
 }
 
+inline bool htDynamicSmps(uint32_t htcaps, bool ht) { return ht && ((htcaps >> 2) & 3) == 1; }
+
 // Whether two-stream HT rates may be offered to the access point.
 inline bool htTwoStreams(uint32_t htcaps, unsigned rxNss)
 {

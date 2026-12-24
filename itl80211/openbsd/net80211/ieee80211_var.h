@@ -451,6 +451,8 @@ struct ieee80211com {
     void            (*ic_update_chw)(struct ieee80211com *);
     /* The AP takes a narrower channel or fewer streams now, or again all of them (ni_limit). NULL: not followed */
     void            (*ic_update_peer_limit)(struct ieee80211com *);
+    bool            ic_linux_ies;       /* the elements iwlwifi and mac80211 add to an association request */
+    bool            ic_he_intel;        /* and Intel's own for Wi-Fi 6 */
     bool            ic_wmm_off;         /* -itlwmnowmm: every packet as best effort */
     /* The BSS announced a channel switch to the channel (count beacons ahead, mode 1: stop sending), or withdrew it (NULL). */
     void            (*ic_chanswitch)(struct ieee80211com *, struct ieee80211_channel *, int count, int mode);

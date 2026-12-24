@@ -92,6 +92,9 @@ pub struct Csa {
     pub channel: u8,
     pub count: u8,
     pub mode: u8,
+    /// 0: no word about the new width, 1: at most 40 MHz, 2: at least 80 MHz, `center` its 80 MHz group's
+    pub wide: u8,
+    pub center: u8,
 }
 const CSA_COUNT_MIN: u8 = 2;
 
@@ -178,15 +181,41 @@ fn edca(element: &[u8], wmm: bool) -> Option<Edca> {
 }
 
 /// The part of ieee80211_recv_csa() that reads the beacon: `elements` are all of its elements, `csa` is the announcement
-/// or empty. A switch is only followed when nothing else in the beacon says that the width changes with it.
+/// among them (or empty). As mac80211's ieee80211_parse_ch_switch_ie() for the widths used here.
 fn csa(elements: &[u8], csa: &[u8], is_2ghz: bool) -> Result<Csa, u32> {
     let mut left = elements;
-    let mut other = false;
+    let (mut other, mut offset) = (false, false);
+    let mut extended = None;
+    let (mut wide, mut center) = (0, 0);
     while let Some((&[id, length], rest)) = left.split_first_chunk() {
-        let Some(next) = rest.get(usize::from(length)..) else { break };
-        // Extended Channel Switch Announcement, Secondary Channel Offset, Wide Bandwidth Channel Switch, Channel Switch
-        // Wrapper
-        other |= matches!(id, 60 | 62 | 194 | 196);
+        let length = usize::from(length);
+        let (Some(body), Some(next)) = (rest.get(..length), rest.get(length..)) else { break };
+        match id {
+            // Extended Channel Switch Announcement, Secondary Channel Offset, Wide Bandwidth Channel Switch, Channel Switch
+            // Wrapper (the wide one among its elements)
+            60 => {
+                other = true;
+                extended = body.get(2).copied();
+            }
+            62 => (other, offset) = (true, true),
+            194 => {
+                other = true;
+                (wide, center) = csa_width(body);
+            }
+            196 => {
+                other = true;
+                let mut inner = body;
+                while let Some((&[id, length], rest)) = inner.split_first_chunk() {
+                    let length = usize::from(length);
+                    let (Some(body), Some(next)) = (rest.get(..length), rest.get(length..)) else { break };
+                    if id == 194 {
+                        (wide, center) = csa_width(body);
+                    }
+                    inner = next;
+                }
+            }
+            _ => {}
+        }
         left = next;
     }
     if csa.is_empty() {
@@ -194,10 +223,21 @@ fn csa(elements: &[u8], csa: &[u8], is_2ghz: bool) -> Result<Csa, u32> {
     }
     let Some(&[_, _, mode, channel, count]) = csa.first_chunk() else { return Err(CSA_IGNORE) };
     let in_band = if is_2ghz { (1..=14).contains(&channel) } else { (36..=177).contains(&channel) };
-    if other || mode > 1 || count < CSA_COUNT_MIN || !in_band {
+    if extended.is_some_and(|e| e != channel) || mode > 1 || count < CSA_COUNT_MIN || !in_band {
         return Err(CSA_IGNORE);
     }
-    Ok(Csa { channel, count, mode })
+    // A secondary channel without a word about 80 MHz: 40 MHz or less.
+    let wide = if wide == 0 && offset { 1 } else { wide };
+    Ok(Csa { channel, count, mode, wide, center })
+}
+
+/// A Wide Bandwidth Channel Switch element's body: Csa::wide and Csa::center
+fn csa_width(body: &[u8]) -> (u8, u8) {
+    match *body {
+        [0, _, _, ..] => (1, 0),
+        [1..=3, center, _, ..] => (2, center),
+        _ => (0, 0),
+    }
 }
 
 /// Writes a result that is there. False: the frame is too short.
@@ -331,7 +371,20 @@ mod tests {
     #[test]
     fn channel_switch() {
         let ies = [37, 3, 0, 149, 5, 1, 1, 0x82];
-        assert_eq!(csa(&ies, &ies[..5], false), Ok(Csa { channel: 149, count: 5, mode: 0 }));
+        assert_eq!(csa(&ies, &ies[..5], false), Ok(Csa { channel: 149, count: 5, mode: 0, wide: 0, center: 0 }));
+        // With the extended announcement and the new width, bare and in a wrapper
+        let full = [37, 3, 1, 149, 5, 60, 4, 1, 124, 149, 5, 196, 5, 194, 3, 1, 155, 0];
+        assert_eq!(csa(&full, &full[..5], false), Ok(Csa { channel: 149, count: 5, mode: 1, wide: 2, center: 155 }));
+        let mut narrow = full;
+        narrow[15] = 0;
+        assert_eq!(csa(&narrow, &full[..5], false), Ok(Csa { channel: 149, count: 5, mode: 1, wide: 1, center: 0 }));
+        assert_eq!(csa(&full[13..], &full[..5], false).map(|c| (c.wide, c.center)), Ok((2, 155)));
+        let offset = [37, 3, 0, 149, 5, 62, 1, 1, 194, 3, 1, 155, 0];
+        assert_eq!(csa(&offset, &offset[..5], false).map(|c| (c.wide, c.center)), Ok((2, 155)));
+        assert_eq!(csa(&offset[..8], &offset[..5], false).map(|c| (c.wide, c.center)), Ok((1, 0)));
+        let mut elsewhere = full;
+        elsewhere[9] = 36;
+        assert_eq!(csa(&elsewhere, &full[..5], false), Err(CSA_IGNORE));
         assert_eq!(csa(&ies, &ies[..5], true), Err(CSA_IGNORE));
         assert_eq!(csa(&ies[5..], &[], false), Err(CSA_NONE));
         assert_eq!(csa(&[62, 1, 0], &[], false), Err(CSA_IGNORE));

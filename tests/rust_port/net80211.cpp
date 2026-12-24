@@ -53,6 +53,7 @@ static void run(const Input &in) {
     ic->ic_ampdu_tx_stop = [](ieee80211com *, ieee80211_node *, uint8_t tid) { note({'q', tid}); };
     memcpy(ic->ic_myaddr, ME, 6);
     memcpy(ni->ni_macaddr, PEER, 6);
+    memcpy(ni->ni_bssid, PEER, 6);
     for (int i = 0; i < 256; i++) {
         ieee80211_channel *c = &ic->ic_channels[i];
         c->ic_flags = i <= 14 ? IEEE80211_CHAN_2GHZ : IEEE80211_CHAN_5GHZ;
@@ -228,6 +229,8 @@ static uint32_t le32dec(const void *p) { uint32_t v; memcpy(&v, p, 4); return v;
 static mbuf_t m_dup_pkt(mbuf_t, int, int) { return nullptr; }
 #include <arpa/inet.h>
 #include <EAPOLKeyLength.hpp>
+namespace ItlFt { constexpr uint16_t kAuthAlgorithm = 2; }
+#include <ItlPeerLimit.hpp>
 #include <ItlRoam.hpp>
 #define SIDE original
 #include "net80211.cpp"
@@ -340,7 +343,19 @@ static Input make(uint64_t seed) {
                 } else {
                     fill(r, value, r.below(6));
                     static const uint8_t others[] = {60, 62, 194, 196};
-                    element(b, r.chance(94) ? 1 : others[r.below(4)], value);
+                    const uint8_t id = r.chance(80) ? 1 : others[r.below(4)];
+                    if (id == 196 && r.chance(80)) {
+                        Bytes inner;
+                        fill(r, inner, r.below(6));
+                        if (inner.size() > 1 && r.chance(80)) { inner[0] = r.below(4); inner[1] = 42 + 16 * r.below(9); }
+                        value.clear();
+                        if (r.chance(20)) element(value, 7, inner);
+                        element(value, r.chance(85) ? 194 : 7, inner);
+                        if (r.chance(10)) value.pop_back();
+                    } else if (id == 194 && value.size() > 1 && r.chance(80)) {
+                        value[0] = r.below(4); value[1] = 42 + 16 * r.below(9);
+                    }
+                    element(b, id, value);
                 }
             }
             if (r.chance(10)) add(b, {62, 200, 1});
@@ -418,6 +433,14 @@ static Input make(uint64_t seed) {
                 if (query) add(b, {uint32_t(in.number), uint32_t(in.number >> 8)});
                 else if (r.chance(80)) add(b, {in.token});
                 if (b[25] == 1 && !query && r.chance(70)) add(b, {0, 0}); // status 0
+                if (r.chance(12)) {     // a channel switch: Spectrum Management's, or the public one
+                    const uint32_t channel = r.chance(45) ? r.below(16) : 36 + 4 * r.below(36);
+                    b.resize(24);
+                    if (r.chance(50)) add(b, {0, 4, 37, 3, r.below(2), channel, r.below(6)});
+                    else add(b, {4, 4, r.below(2), r.next(), channel, r.below(6)});
+                    if (r.chance(50)) add(b, {194, 3, r.below(3), 42 + 16 * r.below(9), 0});
+                    break;
+                }
             }
             fill(r, b, r.chance(80) ? 8 + r.below(6) : r.below(14));
     }

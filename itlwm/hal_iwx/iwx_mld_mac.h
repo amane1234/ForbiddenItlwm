@@ -204,7 +204,7 @@ static int iwx_mld_apply_link(const struct iwx_mld_link_v1 &configured,
 
 static inline bool iwx_mld_build_mac(struct iwx_mld_mac_v2 *cmd,
     uint32_t id, uint32_t action, uint32_t mac_type, const uint8_t addr[6],
-    bool associated, uint16_t aid, bool he)
+    bool associated, uint16_t aid, bool he, uint16_t data_policy = 0)
 {
     if (id > 3 || action < 1 || action > 3 || !addr)
         return false;
@@ -221,6 +221,7 @@ static inline bool iwx_mld_build_mac(struct iwx_mld_mac_v2 *cmd,
     iwx_mld_put32(&cmd->nic_not_ack_enabled, 1);
     cmd->client.is_assoc = associated;
     iwx_mld_put16(&cmd->client.assoc_id, aid & 0x3fff);
+    iwx_mld_put16(&cmd->client.data_policy, data_policy);
     return true;
 }
 

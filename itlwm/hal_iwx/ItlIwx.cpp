@@ -201,6 +201,18 @@ static bool itlPsmWanted();
 // Checksums the card fills in and TCP data the driver cuts up when sending (ItlTxOffload.hpp). ITLTxOffload.
 static bool itlTxCsumFlag = true, itlTsoFlag = true;
 static ItlTxOffload::Proof itlTxProof;
+// What Linux does by default beside the features above (the "Linux defaults" in docs/BOOT-FLAGS.md):
+//   -itlwmnoebs     without it a scan listens for energy on a channel first and skips the silent ones (energy based scan)
+//   -itlwmnotcm     without it the driver watches how busy the link is (ItlTraffic.hpp): scans get out of the way of
+//                   traffic, and the firmware is told when a call is running
+static bool itlEbsFlag = true, itlEbsWorked = true, itlTcmFlag = true;
+static ItlTraffic::Monitor itlTraffic;
+static bool itlLowLatencySent, itlLowLatencyRefused;
+static uint32_t itlLowLatencyFaults;
+static uint64_t itlLowLatencyUS;
+static CTimeout *linkTimer;
+static bool itlCoexHighSent;            // the MAC context says that the join has priority over Bluetooth
+static bool itlCsaQuiet;                // the access point asked for silence until it has switched
 static uint32_t itlTxCsumCard, itlTxCsumDriver, itlTsoPackets, itlTsoSegments, itlTxOffloadErrors;
 static ItlAWDL::ListenerRest awdlRest;
 //   -itlwmnotwt   without it, with Wi-Fi 6 (on unless itlwm_he=0), target wake time (Wi-Fi 6 power saving): the association request says the
@@ -5823,6 +5835,8 @@ iwx_mimo_enabled(struct iwx_softc *sc)
        (ic->ic_userflags & IEEE80211_F_NOMIMO) == 0;
 }
 
+static inline uint8_t  iwx_num_of_ant(uint8_t mask);
+
 void ItlIwx::
 iwx_setup_ht_rates(struct iwx_softc *sc)
 {
@@ -5835,8 +5849,11 @@ iwx_setup_ht_rates(struct iwx_softc *sc)
     memset(ic->ic_sup_mcs, 0, sizeof(ic->ic_sup_mcs));
     ic->ic_sup_mcs[0] = 0xff;        /* MCS 0-7 */
     
+    ic->ic_htcaps &= ~IEEE80211_HTCAP_TXSTBC;
     if (!iwx_mimo_enabled(sc))
         return;
+    if (iwx_num_of_ant(iwx_fw_valid_tx_ant(sc)) > 1)
+        ic->ic_htcaps |= IEEE80211_HTCAP_TXSTBC;
     
     rx_ant = iwx_fw_valid_rx_ant(sc);
     if ((rx_ant & IWX_ANT_AB) == IWX_ANT_AB ||
@@ -6119,7 +6136,7 @@ iwx_setup_he_rates(struct iwx_softc *sc)
         return;
     if (!iwx_mimo_enabled(sc))
         rx = tx = 1;
-    /* No OMI, multi-TID or fragmentation, and TWT unless -itlwmnotwt: see ItlHeCaps.hpp. */
+    /* No fragmentation, and TWT unless -itlwmnotwt: see ItlHeCaps.hpp. */
     uint32_t dummy = 0;
     ItlHeCaps::Card card = {};
     card.twoChains = rx > 1 && tx > 1;
@@ -6131,6 +6148,9 @@ iwx_setup_he_rates(struct iwx_softc *sc)
     static_assert(sizeof(ic->ic_he_cap_elem.mac_cap_info) == ItlHeCaps::kMacBytes &&
                   sizeof(ic->ic_he_cap_elem.phy_cap_info) == ItlHeCaps::kPhyBytes, "HE capabilities element");
     ItlHeCaps::fill(card, ic->ic_he_cap_elem.mac_cap_info, ic->ic_he_cap_elem.phy_cap_info);
+    if (!card.basic)
+        memcpy(ic->ic_ppe_thres, ItlHeCaps::thresholds, sizeof(ItlHeCaps::thresholds));
+    ic->ic_he_intel = !card.basic && sc->sc_device_family == IWX_DEVICE_FAMILY_22000;
     ic->ic_he_mcs_nss_supp.rx_mcs_80 = htole16(rx > 1 ? 0xfffa : 0xfffe);
     ic->ic_he_mcs_nss_supp.tx_mcs_80 = htole16(tx > 1 ? 0xfffa : 0xfffe);
     if (sc->sc_nvm.vht160_supported) {
@@ -9617,6 +9637,65 @@ static void ctKillRest(struct iwx_softc *sc)
         timeout_add_msec(&ctKillTimer, 5000);
 }
 
+// While connected, once a second: sending that stopped although packets wait (iwl_txq_stuck_timer()), a call that began or
+// ended (iwl_mvm_tcm_work()), and the end of the priority over Bluetooth that a join has.
+void ItlIwx::
+linkTimeout(void *arg)
+{
+    auto *sc = static_cast<struct iwx_softc *>(arg);
+    ItlIwx *that = container_of(sc, ItlIwx, com);
+    if (!that->getMainWorkLoop()->inGate()) {
+        that->getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *, void *, void *) -> IOReturn {
+                linkTimeout(arg0);
+                return kIOReturnSuccess;
+            }, arg);
+        return;
+    }
+    struct ieee80211com *ic = &sc->sc_ic;
+    if (awdlStopping || (sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL)) ||
+        ic->ic_state != IEEE80211_S_RUN || ic->ic_opmode != IEEE80211_M_STA || ic->ic_bss == NULL)
+        return;
+    const uint64_t now = awdlUptimeUS();
+    if (itlCoexHighSent && ic->ic_bss->ni_port_valid) {
+        itlCoexHighSent = false;
+        that->iwx_add_task(sc, systq, &sc->mac_ctxt_task);
+    }
+    for (unsigned t = 0; t < nitems(sc->sc_stall); t++) {
+        const int qid = t < IWX_MAX_TID_COUNT ? sc->sc_tid_data[t].qid : sc->first_data_qid;
+        const bool valid = qid > 0 && qid != IWX_INVALID_QUEUE && qid < int(nitems(sc->txq));
+        if (!sc->sc_stall[t].stuck(valid && !itlCsaQuiet && sc->txq[qid].queued > 0, valid ? sc->txq[qid].tail : -1))
+            continue;
+        XYLog("%s: queue %d sent nothing for %u s with %d packets waiting, restarting the card\n", DEVNAME(sc), qid,
+              ItlTraffic::Stall::kLimit, sc->txq[qid].queued);
+        itlFwNoteRestart(13);
+        task_add(systq, &sc->init_task);
+        return;
+    }
+    itlTraffic.step(now);
+    if (itlTcmFlag && !itlLowLatencyRefused) {
+        // A firmware fault right after the command: it isn't sent again.
+        if (itlLowLatencyUS && itlFwFaultRestarts != itlLowLatencyFaults && now - itlLowLatencyUS < 20000000ULL) {
+            itlLowLatencyRefused = true;
+            XYLog("%s: a firmware fault after the low latency command, not used any more\n", DEVNAME(sc));
+        } else if (itlTraffic.lowLatency != itlLowLatencySent &&
+                   isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA)) {
+            struct iwx_mac_low_latency_cmd cmd = {};
+            const struct iwx_node *in = (const struct iwx_node *)ic->ic_bss;
+            cmd.mac_id = htole32(in->in_id);
+            cmd.low_latency_rx = cmd.low_latency_tx = itlTraffic.lowLatency;
+            itlLowLatencySent = itlTraffic.lowLatency;
+            itlLowLatencyUS = now;
+            itlLowLatencyFaults = itlFwFaultRestarts;
+            const int err = that->iwx_send_cmd_pdu(sc, iwx_cmd_id(kIwxLowLatencyCmd, IWX_MAC_CONF_GROUP, 0), IWX_CMD_ASYNC,
+                                                   sizeof(cmd), &cmd);
+            XYLog("%s: low latency %s (error %d)\n", DEVNAME(sc), itlTraffic.lowLatency ? "on: voice or video" : "off", err);
+        }
+    }
+    (*ic->ic_if.if_start)(&ic->ic_if);
+    timeout_add_msec(&linkTimer, itlCoexHighSent ? 250 : 1000);
+}
+
 void ItlIwx::
 ctKillTimeout(void *arg)
 {
@@ -10865,6 +10944,7 @@ static void awdlStopTimers()
     timeout_free(&csaTimer);
     timeout_free(&csaPmTimer);
     timeout_free(&btCoexTimer);
+    timeout_free(&linkTimer);
     timeout_free(&rfkillPollTimer);
     timeout_free(&ctKillTimer);
     task_del(systq, &awdlSchedFollowTaskEntry);
@@ -15609,6 +15689,18 @@ iwx_rx_checksum(struct iwx_softc *sc, mbuf_t m, const struct iwx_rx_mpdu_desc *d
     // With WEP and TKIP the driver decrypts, later: any data frame will do.
     if (decrypted || !(ic->ic_flags & IEEE80211_F_RSNON) || ic->ic_bss->ni_rsncipher != IEEE80211_CIPHER_CCMP)
         sc->sc_mld.trial.worked = true;     // the join got all the way (IwxFw77::Trial)
+    if (itlTcmFlag) {
+        // Its time on the air, from the rate; the firmware doesn't say it for received frames.
+        static uint32_t lastRate, lastKbps;
+        const uint32_t rate = le32toh(sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210 ? desc->v3.rate_n_flags :
+                                      desc->v1.rate_n_flags);
+        if (rate != lastRate) {
+            lastRate = rate;
+            lastKbps = ItlTxLimit::rateKbps(rate);
+        }
+        itlTraffic.onAir(lastKbps ? uint32_t(uint64_t(mbuf_len(m)) * 8000 / lastKbps) : 0,
+                         ieee80211_has_qos(wh) ? uint8_t(ieee80211_get_qos(wh) & IEEE80211_QOS_TID) : 0, 1);
+    }
     if (itlTxProof.sent && !itlTxProof.proven) {
         const size_t ip = ieee80211_get_hdrlen(wh) + (decrypted ? IEEE80211_CCMP_HDRLEN : 0) + LLC_SNAPFRAMELEN;
         if (mbuf_len(m) > ip && ItlTxOffload::tcpAnswer((const uint8_t *)wh + ip, mbuf_len(m) - ip))
@@ -16059,8 +16151,11 @@ iwx_rx_tx_cmd_single(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
     if (!coexFrame && !burstFrame && btCoexSmps.inFlight)
         btCoexTxDone(sc, txd, !txfail);
     if (!coexFrame && ic->ic_opmode == IEEE80211_M_STA && txd->type == IEEE80211_FC0_TYPE_DATA)
+    {
         stationTx.single(stationTx.tidOfQueue(tx_resp->tx_queue), !txfail, tx_resp->failure_frame,
                          le32toh(tx_resp->initial_rate));
+        itlTraffic.onAir(le16toh(tx_resp->wireless_media_time), uint8_t(stationTx.tidOfQueue(tx_resp->tx_queue)), 1);
+    }
     
     if (txfail) {
         // Unanswered probes are expected and would flush the startup log.
@@ -16297,6 +16392,7 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
             stationCounted = true;
             stationTx.group(stationTx.tidOfQueue(qid), ba.txed, ba.done, ba.retries,
                             ba.rate);
+            itlTraffic.onAir(ba.airtime, uint8_t(stationTx.tidOfQueue(qid)), ba.done);
             itlTxLimit.sentAt(ItlTxLimit::rateKbps(ba.rate));
         }
         // Only progress on a station queue says the station's transmit path is alive.
@@ -16746,6 +16842,7 @@ iwx_rx_bmiss(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
 }
 
 static void iwx_build_he_sta(const struct ieee80211_node *, struct iwx_he_sta_context_cmd *);
+static void iwx_he_extras(struct iwx_softc *, const struct ieee80211_node *, struct iwx_he_sta_context_cmd *);
 
 // The Wi-Fi station on the MLD commands, from upstream's Meteor Lake support (18d9199): MAC_CONFIG,
 // LINK_CONFIG and STA_CONFIG in place of MAC_CONTEXT, BINDING and ADD_STA, in iwlwifi's order. Queues, Block Ack
@@ -16758,6 +16855,8 @@ iwx_mld_send_mac(struct iwx_softc *sc, uint8_t opcode, uint16_t length, const vo
         XYLog("%s: MLD command %s failed (error %d)\n", DEVNAME(sc), stage, err);
     return err;
 }
+
+static uint32_t iwx_data_policy(struct iwx_softc *, const struct ieee80211_node *, bool);
 
 int ItlIwx::
 iwx_mld_mac_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action, int assoc)
@@ -16785,7 +16884,8 @@ iwx_mld_mac_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action, int 
     const auto ni = &in->in_ni;
     const bool associated = assoc && ni->ni_associd && ni->ni_dtimperiod;
     if (!iwx_mld_build_mac(&cmd, in->in_id, action, IWX_FW_MAC_TYPE_BSS_STA, sc->sc_ic.ic_myaddr, associated,
-                           ni->ni_associd, (ni->ni_flags & IEEE80211_NODE_HE) != 0))
+                           ni->ni_associd, (ni->ni_flags & IEEE80211_NODE_HE) != 0,
+                           uint16_t(iwx_data_policy(sc, ni, associated))))
         return EINVAL;
     int err = iwx_mld_send_mac(sc, IWX_MLD_MAC_CONFIG_CMD, sizeof(cmd), &cmd, "MAC");
     if (!err && action == IWX_FW_CTXT_ACTION_MODIFY && sc->sc_mld.linkActive)
@@ -16842,6 +16942,7 @@ iwx_mld_link_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action)
     if ((ni->ni_flags & IEEE80211_NODE_HE) && ni->ni_associd) {
         struct iwx_he_sta_context_cmd he;
         iwx_build_he_sta(ni, &he);
+        iwx_he_extras(sc, ni, &he);
         cmd.htc_ext = he.htc_trig_based_pkt_ext;
         cmd.ecwmin = he.rand_alloc_ecwmin;
         cmd.ecwmax = he.rand_alloc_ecwmax;
@@ -16849,9 +16950,9 @@ iwx_mld_link_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action)
         cmd.bss_color = he.bss_color;
         memcpy(cmd.trig, he.trig_based_txf, sizeof(cmd.trig));
         uint32_t he_flags = le32toh(he.flags);
-        cmd.flags_mask = htole32(3);
+        cmd.flags_mask = htole32(7);
         cmd.flags = htole32(((he_flags & IWX_HE_BSS_COLOR_DIS) ? 1 : 0) |
-            ((he_flags & IWX_HE_MU_EDCA_CW) ? 2 : 0));
+            ((he_flags & IWX_HE_MU_EDCA_CW) ? 2 : 0) | ((he_flags & IWX_HE_RU_2MHZ_BLOCK) ? 4 : 0));
         cmd.modify_mask = htole32(IWX_MLD_MODIFY_HE);
     }
     int err = iwx_mld_apply_link(cmd, action, ni->ni_associd && ni->ni_dtimperiod,
@@ -16940,7 +17041,13 @@ iwx_mld_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
             memcpy(cmd.pkt_ext[n], he.pkt_ext[n], sizeof(he.pkt_ext[n]));
         cmd.htc = he.htc_flags;
         cmd.ack_enabled = htole32((le32toh(he.flags) & IWX_HE_ACK_ENABLED) != 0);
+        cmd.trig_alloc = htole32(ni->ni_uora != 0);
     }
+    if (ni->ni_flags & IEEE80211_NODE_QOS)
+        cmd.sp_length = htole32(128);
+    // An access point in dynamic SM power save wants a request before it opens its second antenna.
+    if (ItlTlc::htDynamicSmps(ni->ni_htcaps, (ni->ni_flags & IEEE80211_NODE_HT) != 0))
+        cmd.mimo_protection = htole32(1);
     int err = iwx_mld_send_mac(sc, IWX_MLD_STA_CONFIG_CMD, sizeof(cmd), &cmd, "station");
     if (!err) sc->sc_flags |= IWX_FLAG_STA_ACTIVE;
     return err;
@@ -19441,6 +19548,11 @@ static void csaPmChanged(struct iwx_softc *sc, bool active)
     if (itlCsaActive == active)
         return;
     itlCsaActive = active;
+    if (!active && itlCsaQuiet) {
+        itlCsaQuiet = false;
+        if (linkTimer)
+            timeout_add_msec(&linkTimer, 1);    // sending goes on
+    }
     if (csaPmTimer)
         timeout_add_msec(&csaPmTimer, 1);
 }
@@ -19631,7 +19743,7 @@ static void csaReset(struct iwx_softc *sc)
         timeout_del(&csaPmTimer);
     csaChan = NULL;
     csaTimerSwitched = csaStartSeen = false;
-    itlCsaActive = false;
+    itlCsaActive = itlCsaQuiet = false;
     sc->sc_ic.ic_csa_pending = 0;
 }
 
@@ -19732,6 +19844,7 @@ iwx_chanswitch(struct ieee80211com *ic, struct ieee80211_channel *chan, int coun
               delayMs);
     }
     csaChan = chan;
+    itlCsaQuiet = mode == 1;
     csaPmChanged(sc, true);
     timeout_add_msec(&csaTimer, delayMs ? delayMs : 1);
 }
@@ -20035,7 +20148,9 @@ iwx_add_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
     }
     add_sta_cmd.add_modify = update ? 1 : 0;
     add_sta_cmd.station_flags_msk
-    |= htole32(IWX_STA_FLG_FAT_EN_MSK | IWX_STA_FLG_MIMO_EN_MSK);
+    |= htole32(IWX_STA_FLG_FAT_EN_MSK | IWX_STA_FLG_MIMO_EN_MSK | IWX_STA_FLG_RTS_MIMO_PROT);
+    if (ItlTlc::htDynamicSmps(in->in_ni.ni_htcaps, (in->in_ni.ni_flags & IEEE80211_NODE_HT) != 0))
+        add_sta_cmd.station_flags |= htole32(IWX_STA_FLG_RTS_MIMO_PROT);
     add_sta_cmd.tid_disable_tx = htole16(0xffff);
         
     if ((in->in_ni.ni_flags & IEEE80211_NODE_HT) ||
@@ -20381,14 +20496,13 @@ iwx_fill_probe_req(struct iwx_softc *sc, struct iwx_scan_probe_req *preq)
         frm = ieee80211_add_rates(frm, rs);
         if (rs->rs_nrates > IEEE80211_RATE_SIZE)
             frm = ieee80211_add_xrates(frm, rs);
-        preq->band_data[1].len = htole16(frm - pos);
-        remain -= frm - pos;
         if (ic->ic_flags & IEEE80211_F_VHTON) {
-            if (remain < sizeof(struct ieee80211_ie_vhtcap))
+            if (remain < size_t(frm - pos) + sizeof(struct ieee80211_ie_vhtcap))
                 return ENOBUFS;
             frm = ieee80211_add_vhtcaps(frm, ic);
-            remain -= frm - pos;
         }
+        preq->band_data[1].len = htole16(frm - pos);    // it left out the VHT element
+        remain -= frm - pos;
     }
     
     /* Send 11n IEs on both 2GHz and 5GHz bands. */
@@ -20400,6 +20514,8 @@ iwx_fill_probe_req(struct iwx_softc *sc, struct iwx_scan_probe_req *preq)
         frm = ieee80211_add_htcaps(frm, ic);
         /* XXX add WME info? */
     }
+    if ((ic->ic_flags & IEEE80211_F_HEON) && ic->ic_linux_ies && remain >= size_t(frm - pos) + 2 + 1 + 17 + 12 + 25)
+        frm = ieee80211_add_hecaps(frm, ic);
 
     preq->common_data.len = htole16(frm - pos);
     
@@ -20742,6 +20858,10 @@ int ItlIwx::iwx_umac_scan_owned(struct iwx_softc *sc, int bgscan, bool owned)
 {
     if (nativeScan.busy() && !owned) return EBUSY;
 #else
+#ifdef AIRPORT_WCL
+static AirportWCL::ScanTiming iwx_scan_timing(struct iwx_softc *, bool);
+#endif
+
 int ItlIwx::
 iwx_umac_scan(struct iwx_softc *sc, int bgscan)
 {
@@ -20784,13 +20904,14 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
     size_t req_len;
     int err, async = bgscan;
 #ifdef AIRPORT_WCL
-    const auto timing = AirportWCL::scanTiming(ic->ic_wcl_scan_away_time_ms, bgscan,
-        isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_FRAGMENTED_SCAN), itlScanMaxOutTU);
+    const auto timing = iwx_scan_timing(sc, bgscan);
     const uint32_t timeout = htole32(timing.suspendTU);
     const uint32_t maxOut = htole32(timing.maxOutTU);
 #else
-    const uint32_t timeout = bgscan ?  htole32(120) : htole32(0);
-    const uint32_t maxOut = timeout;
+    itlTraffic.step(awdlUptimeUS());
+    const ItlTraffic::ScanTiming linux = ItlTraffic::scanTiming(itlTraffic, false);
+    const uint32_t timeout = bgscan ? htole32(itlTcmFlag ? linux.backTU : 120) : htole32(0);
+    const uint32_t maxOut = bgscan ? htole32(120) : htole32(0);
 #endif
     uint8_t scan_ver = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_SCAN_REQ_UMAC);
     
@@ -20999,6 +21120,36 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
     return err;
 }
 
+// A scan while connected: macOS says how long it may be away, or the traffic does (ItlTraffic.hpp).
+#ifdef AIRPORT_WCL
+static AirportWCL::ScanTiming
+iwx_scan_timing(struct iwx_softc *sc, bool associated)
+{
+    const bool canFragment = isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_FRAGMENTED_SCAN);
+    auto timing = AirportWCL::scanTiming(sc->sc_ic.ic_wcl_scan_away_time_ms, associated, canFragment, itlScanMaxOutTU);
+    if (associated && itlTcmFlag && !timing.fragmented) {
+        itlTraffic.step(awdlUptimeUS());
+        const ItlTraffic::ScanTiming linux = ItlTraffic::scanTiming(itlTraffic, canFragment);
+        timing.suspendTU = linux.backTU;
+        if (linux.fragmented && !itlScanMaxOutTU) {
+            timing.fragmented = true;
+            timing.maxOutTU = linux.outTU;
+        }
+    }
+    return timing;
+}
+#endif
+
+// iwl_mvm_scan_umac_chan_flags_v2(): energy based scan, unless one said that it didn't work here (until the next join).
+static uint32_t
+iwx_scan_ebs_flags(const struct iwx_softc *sc, bool fragmented)
+{
+    if (!itlEbsFlag || !itlEbsWorked || !(sc->sc_capaflags & IWX_UCODE_TLV_FLAGS_EBS_SUPPORT))
+        return 0;
+    return IWX_SCAN_CHANNEL_FLAG_EBS | IWX_SCAN_CHANNEL_FLAG_EBS_ACCURATE | IWX_SCAN_CHANNEL_FLAG_CACHE_ADD |
+        (fragmented ? IWX_SCAN_CHANNEL_FLAG_EBS_FRAG : 0);
+}
+
 int ItlIwx::
 iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
 {
@@ -21026,13 +21177,14 @@ iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
     size_t req_len;
     uint16_t gen_flags = 0;
 #ifdef AIRPORT_WCL
-    const auto timing = AirportWCL::scanTiming(ic->ic_wcl_scan_away_time_ms, bgscan,
-        isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_FRAGMENTED_SCAN), itlScanMaxOutTU);
+    const auto timing = iwx_scan_timing(sc, bgscan);
     const uint32_t timeout = htole32(timing.suspendTU);
     const uint32_t maxOut = htole32(timing.maxOutTU);
 #else
-    const uint32_t timeout = bgscan ?  htole32(120) : htole32(0);
-    const uint32_t maxOut = timeout;
+    itlTraffic.step(awdlUptimeUS());
+    const ItlTraffic::ScanTiming linux = ItlTraffic::scanTiming(itlTraffic, false);
+    const uint32_t timeout = bgscan ? htole32(itlTcmFlag ? linux.backTU : 120) : htole32(0);
+    const uint32_t maxOut = bgscan ? htole32(120) : htole32(0);
 #endif
     struct iwx_scan_general_params_v10 *general_params;
     struct iwx_scan_channel_params_v4 *cp;
@@ -21143,7 +21295,8 @@ iwx_umac_scan_v12(struct iwx_softc *sc, int bgscan)
     
     cp = &req->scan_params.channel_params;
     
-    cp->flags = IWX_SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER;
+    cp->flags = uint8_t(IWX_SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER |
+        iwx_scan_ebs_flags(sc, (gen_flags & IWX_UMAC_SCAN_GEN_FLAGS_V2_FRAGMENTED_LMAC1) != 0));
     cp->count = iwx_umac_scan_fill_channels(sc,
                                             (struct iwx_scan_channel_cfg_umac *)cp->channel_config,
                                             scanActive, bgscan);
@@ -21192,13 +21345,14 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
     struct iwx_scan_general_params_v10 *general_params;
     struct iwx_scan_channel_params_v6 *cp;
 #ifdef AIRPORT_WCL
-    const auto timing = AirportWCL::scanTiming(ic->ic_wcl_scan_away_time_ms, bgscan,
-        isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_FRAGMENTED_SCAN), itlScanMaxOutTU);
+    const auto timing = iwx_scan_timing(sc, bgscan);
     const uint32_t timeout = htole32(timing.suspendTU);
     const uint32_t maxOut = htole32(timing.maxOutTU);
 #else
-    const uint32_t timeout = bgscan ?  htole32(120) : htole32(0);
-    const uint32_t maxOut = timeout;
+    itlTraffic.step(awdlUptimeUS());
+    const ItlTraffic::ScanTiming linux = ItlTraffic::scanTiming(itlTraffic, false);
+    const uint32_t timeout = bgscan ? htole32(itlTcmFlag ? linux.backTU : 120) : htole32(0);
+    const uint32_t maxOut = bgscan ? htole32(120) : htole32(0);
 #endif
     struct iwx_host_cmd hcmd = {
         .id = iwx_cmd_id(IWX_SCAN_REQ_UMAC, IWX_LONG_GROUP, 0),
@@ -21299,7 +21453,8 @@ iwx_umac_scan_v14(struct iwx_softc *sc, int bgscan)
     
     cp = &req->scan_params.channel_params;
     
-    cp->flags = IWX_SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER;
+    cp->flags = uint8_t(IWX_SCAN_CHANNEL_FLAG_ENABLE_CHAN_ORDER |
+        iwx_scan_ebs_flags(sc, (gen_flags & IWX_UMAC_SCAN_GEN_FLAGS_V2_FRAGMENTED_LMAC1) != 0));
     cp->count = iwx_umac_scan_fill_channels(sc,
                                             (struct iwx_scan_channel_cfg_umac *)cp->channel_config,
                                             scanActive, bgscan);
@@ -21657,6 +21812,24 @@ iwx_mac_ctxt_cmd_common(struct iwx_softc *sc, struct iwx_node *in,
 #undef IWX_EXP2
 }
 
+// What the MAC context says about the access point beside the timing: TWT when both sides know it (the access point's HE
+// capabilities carry its responder bit), and priority over Bluetooth until the keys are in, as iwlwifi.
+static uint32_t
+iwx_data_policy(struct iwx_softc *sc, const struct ieee80211_node *ni, bool associated)
+{
+    const struct ieee80211com *ic = &sc->sc_ic;
+    uint32_t policy = 0;
+    if (associated && (ni->ni_flags & IEEE80211_NODE_HE) &&
+        (ic->ic_he_cap_elem.mac_cap_info[0] & IEEE80211_HE_MAC_CAP0_TWT_REQ) &&
+        (ni->ni_he_cap_elem.mac_cap_info[0] & IEEE80211_HE_MAC_CAP0_TWT_RES))
+        policy |= IWX_MAC_DATA_POLICY_TWT_SUPPORTED;
+    itlCoexHighSent = associated && (ic->ic_flags & IEEE80211_F_RSNON) && !ni->ni_port_valid &&
+        isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_COEX_HIGH_PRIO);
+    if (itlCoexHighSent)
+        policy |= IWX_MAC_DATA_POLICY_COEX_HIGH_PRIO;
+    return policy;
+}
+
 void ItlIwx::
 iwx_mac_ctxt_cmd_fill_sta(struct iwx_softc *sc, struct iwx_node *in,
                           struct iwx_mac_data_sta *sta, int assoc)
@@ -21679,18 +21852,9 @@ iwx_mac_ctxt_cmd_fill_sta(struct iwx_softc *sc, struct iwx_node *in,
     sta->listen_interval = htole32(10);
     sta->assoc_id = htole32(ni->ni_associd);
     sta->assoc_beacon_arrive_time = htole32(ni->ni_rstamp);
-    // With HE the word that held the reciprocal is the data policy (see struct iwx_mac_data_sta), as Linux sends it:
-    // zero, or TWT when both sides say so (the AP's HE capabilities carry its responder bit). The reciprocal there
-    // would have set policy bits by chance (TWT, BT coex priority) depending on the DTIM interval.
-    if (ni->ni_flags & IEEE80211_NODE_HE) {
-        uint32_t policy = 0;
-        if (assoc && (sc->sc_ic.ic_he_cap_elem.mac_cap_info[0] & IEEE80211_HE_MAC_CAP0_TWT_REQ) &&
-            (ni->ni_he_cap_elem.mac_cap_info[0] & IEEE80211_HE_MAC_CAP0_TWT_RES)) {
-            policy |= IWX_MAC_DATA_POLICY_TWT_SUPPORTED;
-            XYLog("%s: TWT requester enabled with this access point\n", DEVNAME(sc));
-        }
-        sta->data_policy = htole32(policy);
-    }
+    // The word that held the reciprocal is the data policy (see struct iwx_mac_data_sta), as Linux sends it. The
+    // reciprocal there would set policy bits by chance (TWT, BT coex priority) depending on the DTIM interval.
+    sta->data_policy = htole32(iwx_data_policy(sc, ni, assoc != 0));
 }
 
 int ItlIwx::
@@ -22410,6 +22574,29 @@ iwx_build_he_sta(const struct ieee80211_node *ni, struct iwx_he_sta_context_cmd 
 }
 #endif
 
+// As iwl_mvm_cfg_he_sta(): random access for uploads if the access point offers it (UORA), and on a radar channel none of
+// the narrowest uploads while an access point there doesn't say that it copes with them (its radar detection could trip).
+static void
+iwx_he_extras(struct iwx_softc *sc, const struct ieee80211_node *ni, struct iwx_he_sta_context_cmd *cmd)
+{
+    struct ieee80211com *ic = &sc->sc_ic;
+    uint32_t flags = le32toh(cmd->flags);
+    if (ni->ni_uora) {
+        flags |= IWX_HE_TRIG_RND_ALLOC;
+        cmd->rand_alloc_ecwmin = ni->ni_uora & 7;
+        cmd->rand_alloc_ecwmax = ni->ni_uora >> 3 & 7;
+    }
+    if (ic->ic_linux_ies && ni->ni_chan && ni->ni_chan != IEEE80211_CHAN_ANYC && (ni->ni_chan->ic_flags & IEEE80211_CHAN_DFS)) {
+        bool tolerated = ni->ni_narrow_ru;
+        struct ieee80211_node *other;
+        RB_FOREACH(other, ieee80211_tree, &ic->ic_tree)
+            tolerated &= other->ni_chan != ni->ni_chan || other->ni_narrow_ru;
+        if (!tolerated)
+            flags |= IWX_HE_RU_2MHZ_BLOCK;
+    }
+    cmd->flags = htole32(flags);
+}
+
 int ItlIwx::
 iwx_config_he_sta(struct iwx_softc *sc, struct ieee80211_node *ni)
 {
@@ -22429,6 +22616,9 @@ iwx_config_he_sta(struct iwx_softc *sc, struct ieee80211_node *ni)
     if (ver != 1 && ver != 2)
         return EOPNOTSUPP;
     iwx_build_he_sta(ni, &cmd);
+    if (sc->sc_ic.ic_he_cap_elem.mac_cap_info[1] & IEEE80211_HE_MAC_CAP1_MULTI_TID_AGG_RX_QOS_MASK)
+        cmd.tid_limit = IWX_MAX_TID_COUNT;      // the firmware may put several TIDs into one A-MPDU, as with Linux
+    iwx_he_extras(sc, ni, &cmd);
     int err = iwx_send_cmd_pdu(sc, iwx_cmd_id(IWX_STA_HE_CTXT_CMD, IWX_DATA_PATH_GROUP, 0),
         0, ver == 1 ? 80 : sizeof(cmd), &cmd);
     XYLog("HE context: version=%u color=%u flags=%08x result=%d\n",
@@ -27183,6 +27373,11 @@ out:
                 stationTransition.finish();
                 if (itlBtCoexFlag && btCoexTimer)
                     timeout_add_msec(&btCoexTimer, 1);
+                itlTraffic.reset();
+                itlEbsWorked = true;        // another place, maybe: energy based scans get a new try, as iwlwifi
+                memset(sc->sc_stall, 0, sizeof(sc->sc_stall));
+                if (linkTimer)
+                    timeout_add_msec(&linkTimer, 250);
                 // Probe failure never fails Wi-Fi. A concurrent exit cancels and
                 // waits for this add just like any other listener operation.
                 if (awdlCoexProbe && awdlCoexWant)
@@ -28033,6 +28228,10 @@ iwx_init_hw(struct iwx_softc *sc)
         iwx_toggle_tx_ant(sc, &sc->sc_mgmt_last_antenna_idx);
     }
     
+    (void)iwx_sf_config(sc, IWX_SF_INIT_OFF);      // as iwl_mvm_up(): known from the start, not only after a network
+    itlLowLatencySent = itlCoexHighSent = false;    // a new firmware knows nothing of it
+    itlEbsWorked = true;
+    
     if (sc->sc_tx_with_siso_diversity) {
         err = iwx_send_phy_cfg_cmd(sc);
         if (err) {
@@ -28657,6 +28856,10 @@ _iwx_start_task(OSObject *target, void *arg0, void *arg1, void *arg2, void *arg3
             goto sendit;
         }
         
+        // The access point is about to change its channel and asked for silence until then.
+        if (itlCsaQuiet)
+            break;
+        
         /* why isn't this done per-queue? */
         if (!sc->qfullmsk.empty()) {
             ifq_set_oactive(&ifp->if_snd);
@@ -28773,6 +28976,8 @@ iwx_stop(struct _ifnet *ifp)
     csaReset(sc);
     if (btCoexTimer)
         timeout_del(&btCoexTimer);
+    if (linkTimer)
+        timeout_del(&linkTimer);
     btCoexReset(true);
     KASSERT(sc->task_refs.refs >= 1, "sc->task_refs.refs >= 1");
     //    refcnt_finalize(&sc->task_refs, "iwxstop");
@@ -29585,6 +29790,7 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_WIDE_ID(IWX_LONG_GROUP, IWX_SCAN_CFG_CMD):
             case IWX_WIDE_ID(IWX_LONG_GROUP, IWX_SCAN_REQ_UMAC):
             case IWX_WIDE_ID(IWX_LONG_GROUP, IWX_SCAN_ABORT_UMAC):
+            case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, kIwxLowLatencyCmd):
             case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_SESSION_PROTECTION_CMD):
             case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_CANCEL_CHANNEL_SWITCH_CMD):
             case IWX_REPLY_BEACON_FILTERING_CMD:
@@ -29658,6 +29864,8 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_SCAN_COMPLETE_UMAC: {
                 struct iwx_umac_scan_complete *notif;
                 SYNC_RESP_STRUCT(notif, pkt, struct iwx_umac_scan_complete *);
+                if (IWX_NOTIF_FITS(pkt, struct iwx_umac_scan_complete))
+                    itlEbsWorked &= notif->ebs_status == 0 || notif->ebs_status == 3;   // it worked, or wasn't used
 #ifndef AIRPORT_WCL
                 if (!IWX_NOTIF_FITS(pkt, struct iwx_umac_scan_complete)) break;
                 const uint32_t uid = le32toh(notif->uid);
@@ -31865,6 +32073,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         timeout_set(&csaTimer, csaTimeout, sc);
         timeout_set(&csaPmTimer, csaPmTimeout, sc);
         timeout_set(&btCoexTimer, btCoexTimeout, sc);
+        timeout_set(&linkTimer, linkTimeout, sc);
         itlBtCoexFlag = !PE_parse_boot_argn("-itlwmnobtcoex", &dummy, sizeof(dummy));
         timeout_set(&rfkillPollTimer, rfkillPollTimeout, sc);
         timeout_set(&ctKillTimer, ctKillTimeout, sc);
@@ -31899,6 +32108,10 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         itlRxCsumFlag = !PE_parse_boot_argn("-itlwmnorxcsum", &dummy, sizeof(dummy));
         itlTxCsumFlag = !PE_parse_boot_argn("-itlwmnotxcsum", &dummy, sizeof(dummy));
         itlTsoFlag = itlTxCsumFlag && !PE_parse_boot_argn("-itlwmnotso", &dummy, sizeof(dummy));
+        itlEbsFlag = !PE_parse_boot_argn("-itlwmnoebs", &dummy, sizeof(dummy));
+        itlTcmFlag = !PE_parse_boot_argn("-itlwmnotcm", &dummy, sizeof(dummy));
+        ic->ic_linux_ies = !PE_parse_boot_argn("-itlwmhebasic", &dummy, sizeof(dummy));
+        ic->ic_lintval = 10;    // beacons, as iwlwifi: how long the access point keeps packets for a sleeping station
         ml_init(&sc->sc_tx_held);
         if (OSSerializer *live = OSSerializer::forTarget(nullptr, itlTxOffloadSerialize)) {
             IORegistryEntry::getRegistryRoot()->setProperty("ITLTxOffload", live);
@@ -32263,6 +32476,9 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     (IEEE80211_HTCAP_SMPS_DIS << IEEE80211_HTCAP_SMPS_SHIFT);
     ic->ic_htcaps |= (IEEE80211_HTCAP_CBW20_40 | IEEE80211_HTCAP_SGI40);
     ic->ic_htcaps |= IEEE80211_HTCAP_LDPC;  /* all of the gen2/gen3 cards support LDPC */
+    ic->ic_htcaps |= IEEE80211_HTCAP_DSSSCCK40 | (1 << IEEE80211_HTCAP_RXSTBC_SHIFT);    // as iwl_init_ht_hw_capab()
+    if (itlLongRxWanted())
+        ic->ic_htcaps |= IEEE80211_HTCAP_AMSDU7935;
     ic->ic_htxcaps = 0;
     ic->ic_txbfcaps = 0;
     ic->ic_aselcaps = 0;

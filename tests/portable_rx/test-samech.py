@@ -144,10 +144,11 @@ import hashlib
 # SHARED_MEM_CFG moves from an empty case to the command responses, because its answer (the TX FIFO sizes) is read; and
 # a session-protection notice for another MAC context than the station's is not taken for the station's (one check).
 # The critical temperature notice also starts the 5 s rest (one call, tests/iwx_critical_heat.py).
+# LOW_LATENCY_CMD joins the command responses, and the scan's end notes whether the energy based scan worked (added lines).
 import re
 a=s.index('iwx_rx_pkt(struct');b=s.index("\nvoid ItlIwx::",a)
 wcl_dispatch=re.sub(r'#ifndef AIRPORT_WCL\n.*?#endif\n','',s[a:b],flags=re.S)
-assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='e6d35bd054ccd2b2db373db2762a000c85c71f437afafbf830837076c128bf91'
+assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='247cf2c41f927d547ec29ee1aeafbe05874546a097b7e59a3a214ee02368ff88'
 # iwx_rx_mpdu_mq: the next release adds only a read-only per-antenna signal tap (ITLAWDLChainRssi) after the RSSI,
 # and a read-only count of A-MSDU subframes with AWDL's BSSID inside the existing A-MSDU branch (ITLAWDLAmsduRx).
 # -itlrxdiag adds read-only counts of the frames already dropped as too short or failing hardware decryption.

@@ -27,6 +27,7 @@ program = r"""
 #include <cstring>
 #include <string>
 #include <vector>
+#include <ItlQos.hpp>
 
 #define htole16(x) static_cast<uint16_t>(x)
 #define htole32(x) static_cast<uint32_t>(x)

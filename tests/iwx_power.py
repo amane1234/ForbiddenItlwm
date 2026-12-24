@@ -67,6 +67,8 @@ program = r"""
 #include <ItlRxCsum.hpp>
 #include <ItlStaPower.hpp>
 #include <ItlTxOffload.hpp>
+#include <ItlTxLimit.hpp>
+#include <ItlTraffic.hpp>
 #include <iwx_fw77.h>
 #undef htole16
 #undef htole32
@@ -118,7 +120,9 @@ struct ieee80211_node {
 struct iwx_node { ieee80211_node in_ni; int in_id, in_color; };
 struct ieee80211com { ieee80211_node *ic_bss; int ic_state, ic_opmode, ic_flags; };
 struct iwx_softc { ieee80211com sc_ic; int sc_generation, sc_flags, sc_device_family; struct { IwxFw77::Trial trial; } sc_mld; };
-struct iwx_rx_mpdu_desc { uint16_t l3l4_flags; };
+struct iwx_rx_mpdu_desc { uint16_t l3l4_flags; struct { uint32_t rate_n_flags; } v1, v3; };
+static bool itlTcmFlag = true;
+static ItlTraffic::Monitor itlTraffic;
 static bool ieee80211_has_qos(const ieee80211_frame *wh) { return (wh->i_fc[0] & 0x8c) == 0x88; }
 static size_t ieee80211_get_hdrlen(const ieee80211_frame *wh) { return ((wh->i_fc[1] & 3) == 3 ? 30 : 24) + (ieee80211_has_qos(wh) ? 2 : 0); }
 enum { IEEE80211_F_RSNON = 0x200000, IEEE80211_CIPHER_TKIP = 0x000fac02, IEEE80211_CIPHER_CCMP = 0x000fac04, IEEE80211_CCMP_HDRLEN = 8, LLC_SNAPFRAMELEN = 8 };
@@ -254,6 +258,15 @@ int main() {
     trial.begin(0); node.in_ni.ni_rsncipher = IEEE80211_CIPHER_TKIP; rx(false); assert(trial.worked);
     trial.begin(0); s.sc_ic.ic_flags = 0; rx(false); assert(trial.worked);
     rx(true, true); assert(!itlTxProof.proven);
+    itlTraffic.reset(); itlTcmFlag = false; rx(true); assert(!itlTraffic.airtimeUS && !itlTraffic.priority); itlTcmFlag = true;
+    {   // 1500 bytes for the traffic monitor: voice, at a rate it knows
+        Frame f; f.bytes.assign(1500, 0); f.bytes[0] = 0x88; f.bytes[1] = 2; memcpy(&f.bytes[10], ap, 6); f.bytes[24] = 6;
+        iwx_rx_mpdu_desc desc = {}; desc.v1.rate_n_flags = ofdm;
+        iwx_rx_checksum(sc, &f, &desc, true);
+        const uint32_t kbps = ItlTxLimit::rateKbps(ofdm);
+        assert(itlTraffic.priority == 1 && itlTraffic.airtimeUS == (kbps ? 12000000 / kbps : 0));
+        itlTraffic.reset();
+    }
     itlTxProof.use(1); rx(true); assert(!itlTxProof.proven); itlRxCsumFlag = false; rx(true, true); assert(itlTxProof.proven);
     itlTxProof = {}; itlTxProof.use(1); rx(false, true); assert(itlTxProof.proven); itlRxCsumFlag = true;
 

@@ -5,14 +5,15 @@ struct _ifnet { uint64_t if_ibytes, if_imcasts; int if_flags; const char *if_xna
 // every counter that the code under test touches
 struct Stats {
     uint32_t is_ccmp_replays, is_tkip_replays, is_cmac_replays, is_cmac_icv_errs, is_rx_decap, is_rx_elem_toosmall,
-        is_rx_auth_unsupported, is_rx_deauth, is_rx_disassoc, is_ht_rx_ba_unauth, is_ht_rx_ba_agreements,
+        is_rx_auth_unsupported, is_rx_bad_auth, is_rx_deauth, is_rx_disassoc, is_ht_rx_ba_unauth, is_ht_rx_ba_agreements,
         is_ht_tx_ba_agreements, is_pbac_errs, is_rx_nombuf, is_rx_eapol_key, is_rx_rstoobig;
 };
 struct Sae { int sae_state, sae_h2e; uint8_t sae_token[IEEE80211_SAE_TOKEN_MAX_LEN]; size_t sae_token_len; };
 struct ieee80211_node {
     ieee80211com *ni_ic;
-    uint8_t ni_macaddr[6];
+    uint8_t ni_macaddr[6], ni_bssid[6];
     uint32_t ni_flags;
+    ItlPeerLimit::Limit ni_limit;
     int ni_state, ni_port_valid, ni_chw;
     uint16_t ni_rsncaps, ni_sa_query_trid;
     uint32_t ni_rsnprotos, ni_rsnakms;
@@ -38,6 +39,8 @@ struct ieee80211com {
     int ic_opmode, ic_state;
     uint32_t ic_flags, ic_xflags, ic_userflags, ic_caps, ic_vhtcaps, ic_tid_noack;
     ItlRoam::State ic_roam;
+    struct { bool enabled, fast; } ic_ft;    // off here: tests/ft.py
+    void (*ic_update_peer_limit)(ieee80211com *);
     uint16_t ic_rx_ba_max, ic_htcaps, ic_vht_rx_mcs_map, ic_vht_tx_mcs_map, ic_deauth_reason, ic_assoc_status;
     ieee80211_node *ic_bss;
     uint8_t ic_myaddr[6];
@@ -94,6 +97,8 @@ static void ieee80211_input_ba_gap_timeout(void *) {}
 static void ieee80211_ba_move_window(ieee80211com *, ieee80211_node *, uint8_t tid, uint16_t ssn, mbuf_list *) {
     note({'w', tid, ssn});
 }
+static void ieee80211_auth_ft(ieee80211com *, const uint8_t *, size_t, ieee80211_node *, uint16_t, uint16_t) { note({'F'}); }
+static void ieee80211_set_peer_limit(ieee80211com *, const ItlPeerLimit::Limit *) { note({'L'}); }
 static void if_input(_ifnet *, mbuf_list *) { note({'i'}); }
 static void ieee80211_addba_req_accept(ieee80211com *, ieee80211_node *, uint8_t);
 static void ieee80211_addba_req_refuse(ieee80211com *, ieee80211_node *, uint8_t);

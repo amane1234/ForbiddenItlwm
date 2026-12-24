@@ -16,7 +16,7 @@ namespace ItlAWDL {
 // Restart sites in ItlIwx.cpp (itlFwNoteRestart). Not faults: 2, a planned listener channel move; 6 and 10, the radio
 // switch toggled; 12, the interface coming up again (every join, Wi-Fi toggle and wake). Everything else follows a
 // fault: 1 a TX stall, 3 a failed state change, 4 a command timeout, 5 critical temperature, 7 and 9 a fatal firmware
-// error, 8 and 11 a hardware error.
+// error, 8 and 11 a hardware error, 13 a send queue that completes nothing.
 constexpr bool isFaultRestartSite(unsigned site) {
     return site != 2 && site != 5 && site != 6 && site != 10 && site != 12;   // 5: the card was too hot
 }

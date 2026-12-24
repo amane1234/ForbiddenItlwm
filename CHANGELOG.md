@@ -24,7 +24,20 @@
 - **AX201 on Comet Lake boards:** firmware 77 for it too, with its own firmware file.
 - **AirDrop and Wi-Fi with the MLD commands** on firmware 77, now the default (`-itlwmnomld` turns it off): upstream's Meteor Lake code for AirDrop's contexts and stations, on the AX200 and AX201. After three firmware faults or six failed joins the driver goes back to the older commands.
 - **The BIOS's power corrections per region** (ACPI WGDS) are sent after its transmit power limits, as Linux does. Without them the plain limits applied in every country. `ItlwmBiosPower` on the card's PCI device shows which tables the BIOS has; `-itlwmnosar` turns both off. Tahoe and Sequoia builds.
-- **Moving between access points**, opt-in with `-itlwmroam`: 802.11v requests to move are followed and answered, 802.11k neighbor lists shorten the search, and on Sequoia and Tahoe the driver moves by itself, which it didn't before because macOS names one access point per join. 802.11r isn't part of it.
+- **Moving between access points**, opt-in with `-itlwmroam`: 802.11v requests to move are followed and answered, 802.11k neighbor lists shorten the search, and on Sequoia and Tahoe the driver moves by itself, which it didn't before because macOS names one access point per join. 802.11r is there with `-itlwmft`.
+
+**iwlwifi's other defaults, for the AX200 and AX201** (not tested on hardware; [flags](docs/BOOT-FLAGS.md))
+- **Calls and video go first again.** The packet's class was mixed up on the way to the card: voice left as ordinary traffic and video as background. `-itlwmnowmm` sends everything alike.
+- **Faster scans that get out of the way:** channels without any energy are left early (`-itlwmnoebs`), and the time a scan is away follows the traffic (`-itlwmnotcm`).
+- **Low latency mode during calls:** the firmware is told when more than 100 voice or video packets went by in 10 seconds (`-itlwmnotcm`).
+- **A join has priority over Bluetooth** until the keys are in, and TWT, which the MLD commands of firmware 77 left out, is on with them too.
+- **All of Linux's Wi-Fi 6 capabilities:** several traffic classes in one transmission, shorter padding, Intel's element for beamforming feedback, random access uploads (UORA). On radar channels the narrowest uploads are off while an access point there doesn't say it copes with them. `-itlwmhebasic` goes back.
+- **Wi-Fi 4 routers** may send longer A-MSDUs and use STBC both ways.
+- **Channel switches:** announcements in frames of their own are followed, those that also name the new width too, and the Mac is silent until the switch if the router asks for it.
+- **The router's own limits:** its notices of less channel width or fewer antennas change the rates (`-itlwmnoopmode`), and an access point with a sleeping second antenna is asked before two streams are sent.
+- **A send queue that stops for 10 seconds restarts the card.** Before, traffic on another queue hid it.
+- Management frames no longer wait behind a full data queue, the association request says how long the Mac may sleep (10 beacons, as the firmware was told, not 100), and probe requests say all of the Mac's capabilities at 5 GHz.
+- **802.11r** for networks with a WPA2 password, opt-in with `-itlwmft`.
 
 **Battery and speed from iwlwifi, for the AX200 and AX201** (not tested on hardware; [flags](docs/BOOT-FLAGS.md))
 - **AirDrop's listener rests while nothing uses it.** It kept the radio awake the whole time, so the firmware's power management never came on with AirDrop there, which is the default. Now it goes 30 s after macOS turned AWDL off and comes back when macOS turns it on. `-itlwmnoawdlrest` keeps it there.

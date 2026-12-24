@@ -7,7 +7,7 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-tests-") as directory:
-    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_sequences", "awdl_peer_slots", "awdl_amsdu", "bss_amsdu", "he_caps", "tx_limit", "roam", "sar_geo", "test_mld_mac", "test_mld_awdl", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_rtg_share", "awdl_real_time", "awdl_timeline", "awdl_peer_rssi_log", "awdl_stall_timeline", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_dropped_sessions", "awdl_election", "awdl_build_guard", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "btleadv_swirk", "btleadv_inquiry", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "counted_copy", "scan_cursor", "infra_report", "station_tx_stats", "native_scan", "firmware_start"):
+    for name in ("awdl_requested_configuration", "awdl_protocol", "awdl_frame_builder", "awdl_sync_prefix", "awdl_local_schedule", "awdl_probe_policy", "awdl_data_payload", "awdl_data_frame", "awdl_observation", "awdl_regulatory", "awdl_tx_burst", "awdl_peer_schedule", "awdl_peer_sequences", "awdl_peer_slots", "awdl_amsdu", "bss_amsdu", "he_caps", "tx_limit", "traffic", "roam", "sar_geo", "test_mld_mac", "test_mld_awdl", "awdl_channel_mix", "awdl_airtime", "awdl_rx_dup", "awdl_sched_restart", "awdl_slot_diag", "awdl_frame_dump", "awdl_ba_tx_rules", "awdl_listener_width", "awdl_rtg_share", "awdl_real_time", "awdl_timeline", "awdl_peer_rssi_log", "awdl_stall_timeline", "awdl_chain_rssi", "awdl_session_follow", "awdl_exec_plan", "awdl_peer_cache", "awdl_cache_stations", "awdl_dropped_sessions", "awdl_election", "awdl_build_guard", "btleadv_hci", "btleadv_verify", "btleadv_advlog", "btleadv_kcsymbol", "btleadv_irk", "btleadv_swirk", "btleadv_inquiry", "eapol_key_length", "ptk_derive", "wcl_transition", "wcl_sae", "wcl_scan_ssid", "wcl_hidden_ssid", "wcl_scan_diag", "counted_copy", "scan_cursor", "infra_report", "station_tx_stats", "native_scan", "firmware_start"):
         output = Path(directory) / name
         subprocess.run([
             "xcrun", "clang++", "-std=c++14",
@@ -211,6 +211,7 @@ subprocess.run(["python3", str(root / "tests/iwx_power.py")], check=True)
 subprocess.run(["python3", str(root / "tests/tx_offload.py")], check=True)
 subprocess.run(["python3", str(root / "tests/ft.py")], check=True)
 subprocess.run(["python3", str(root / "tests/net80211_priority.py")], check=True)
+subprocess.run(["python3", str(root / "tests/he_extras.py")], check=True)
 subprocess.run(["python3", str(root / "tests/iwx_critical_heat.py")], check=True)
 subprocess.run(["python3", str(root / "tests/roam_driver.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_tid_flows.py")], check=True)

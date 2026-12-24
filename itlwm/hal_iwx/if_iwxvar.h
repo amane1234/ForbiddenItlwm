@@ -103,6 +103,7 @@
  * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
+#include <ItlTraffic.hpp>
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_amrr.h>
 #include <net80211/ieee80211_mira.h>
@@ -634,6 +635,7 @@ struct iwx_softc {
 	struct iwx_tx_ring txq[IWX_MAX_TVQM_QUEUES];
 	struct iwx_rx_ring rxq;
 	ItlQueueMask<IWX_MAX_TVQM_QUEUES> qfullmsk;
+    ItlTraffic::Stall sc_stall[IWX_MAX_TID_COUNT + 1]; /* the router's send queues; the last is the management one */
     bool sc_chw_changed;        /* chan_ctxt_task: the channel width too, not only the rates */
     struct iwx_tx_ring sc_tvqm_ring;
     int first_data_qid;

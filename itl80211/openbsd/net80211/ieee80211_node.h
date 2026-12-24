@@ -502,6 +502,8 @@ struct ieee80211_node {
     
     uint8_t     ni_rx_nss;
     u_int8_t    ni_mde[5];      /* Mobility Domain element, read only with -itlwmft (ItlFt.hpp) */
+    u_int8_t    ni_uora;        /* UORA parameters: random access windows of a Wi-Fi 6 AP, 0 none */
+    bool        ni_narrow_ru;   /* the AP says that it copes with 26-tone transmissions beside it */
     ItlPeerLimit::Limit ni_limit;   /* what the AP takes for now, less than it announced (ItlPeerLimit.hpp) */
 
 	/* others */

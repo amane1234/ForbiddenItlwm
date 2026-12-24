@@ -69,7 +69,7 @@ struct ieee80211com { ieee80211_state ic_state = IEEE80211_S_RUN;
 struct Ring {};
 struct iwx_softc { ieee80211com sc_ic; int sc_generation = 7, sc_flags = 0;
     ieee80211_state ns_nstate = IEEE80211_S_AUTH; int ns_arg = 0, init_task = 0;
-    int sc_enabled_capa[2] = {}; iwx_phy_ctxt sc_phyctxt[2]; Ring txq[4];
+    int sc_enabled_capa[2] = {}, sc_stall[2] = {}; iwx_phy_ctxt sc_phyctxt[2]; Ring txq[4];
     std::function<void(ieee80211com *, ieee80211_state, int)> sc_newstate; };
 struct iwx_binding_cmd { uint32_t id_and_color, action, phy, macs[4], lmac_id; };
 struct iwx_mac_low_latency_cmd { uint32_t mac_id, low_latency_rx, low_latency_tx; };
@@ -156,6 +156,9 @@ static void csaReset(void *) {}   // no channel switch pending in these tests
 struct ItlIwx;
 static bool btCoexReducedTxp, itlBtCoexFlag;
 static void *btCoexTimer;
+static struct { void reset() {} } itlTraffic;    // tests/traffic.cpp has its rules
+static void *linkTimer;
+static bool itlEbsWorked;
 static int btCoexSetReducedTxp(ItlIwx *, void *, bool) { return 0; }
 static void btCoexReset(bool) {}
 static void timeout_add_msec(void **, int) {}
