@@ -80,6 +80,7 @@ struct iwx_tx_data {
     uint32_t flags = 0;
 };
 struct iwx_tx_ring {
+    uint32_t queued_bytes = 0;
     int qid = 0;
     int ring_count = 0;
     int queued = 0;

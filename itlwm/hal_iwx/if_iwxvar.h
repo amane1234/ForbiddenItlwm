@@ -342,6 +342,7 @@ struct iwx_tx_data {
 #define IWX_TXDATA_FLAG_CMD_PENDING    0x02
 #define IWX_TXDATA_FLAG_CMD_WAITING    0x04
     uint8_t type;
+    uint16_t bytes;     /* counted in the ring's queued_bytes, 0: not a packet for the router */
 };
 
 struct iwx_tx_ring {
@@ -358,6 +359,7 @@ struct iwx_tx_ring {
 	int			queued;
 	int			cur;
 	int			tail;
+	uint32_t		queued_bytes;	/* of the packets for the router (ItlTxLimit.hpp) */
 	uint32_t		map_size;	/* smallest TX buffer of the ring's slots (bytes), 0 = default */
 };
 

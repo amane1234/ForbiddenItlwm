@@ -128,6 +128,7 @@ extern bool itlAWDLDefaults();
 #include <BssAmsdu.hpp>
 #include <ItlSar.hpp>
 #include <ItlHeCaps.hpp>
+#include <ItlTxLimit.hpp>
 #include <net/if_llc.h>
 #include <ItlPnvm.hpp>
 #include <ItlBtCoex.hpp>
@@ -636,6 +637,8 @@ static bool bssAmsduTx;
 static uint32_t bssAmsduTxSent, bssAmsduTxSubframes, bssAmsduTxMaxSubf, bssAmsduTxLastLen,
     bssAmsduTxTlcUpdates, bssAmsduTxTlcSize, bssAmsduTxTlcTids, bssAmsduTxPeerMaxMpdu,
     bssAmsduTxMapSize, bssAmsduTxMapFallback, bssAmsduTxMapBudget;
+// itlwm_txlimit=N: how many milliseconds of packets for the router may wait in the card (ItlTxLimit.hpp). ITLTxLimit.
+static ItlTxLimit::Limit itlTxLimit;
 // The Mac's own sends to the router: sessions, packets per group, resends and rate (ITLStationTx, #191).
 static ItlStationTx::Stats stationTx;
 // The station's receive Block Ack sessions (sc_rx_ba_sessions, mirrored for ITLRxBaSessions): the firmware's
@@ -4078,6 +4081,7 @@ iwx_tx_ring_init(struct iwx_softc *sc, struct iwx_tx_ring *ring, int size)
         high_mark = 2;
     ring->hi_mark = ring->ring_count - high_mark;
     ring->queued = 0;
+    ring->queued_bytes = 0;
     ring->cur = 0;
     ring->tail = 0;
 }
@@ -4238,6 +4242,7 @@ iwx_reset_tx_ring(struct iwx_softc *sc, struct iwx_tx_ring *ring)
     //        ring->desc_dma.size, BUS_DMASYNC_PREWRITE);
     sc->qfullmsk.clear(ring->qid);
     ring->queued = 0;
+    ring->queued_bytes = 0;
     ring->cur = 0;
     ring->tail = 0;
 }
@@ -7337,6 +7342,18 @@ static bool bssAmsduTxSerialize(void *, void *, OSSerialize *serializer)
              bssAmsduTx ? 1U : 0U, bssAmsduTxTlcSize, bssAmsduTxTlcTids, bssAmsduTxTlcUpdates,
              bssAmsduTxPeerMaxMpdu, bssAmsduTxMapSize, bssAmsduTxMapFallback, bssAmsduTxMapBudget,
              bssAmsduTxSent, bssAmsduTxSubframes, bssAmsduTxMaxSubf, bssAmsduTxLastLen);
+    OSString *str = OSString::withCString(buf);
+    if (!str)
+        return false;
+    const bool ok = str->serialize(serializer);
+    str->release();
+    return ok;
+}
+static bool itlTxLimitSerialize(void *, void *, OSSerialize *serializer)
+{
+    char buf[128];
+    snprintf(buf, sizeof(buf), "limit %u ms, rate %u kbit/s, %u bytes per queue, stops %u",
+             itlTxLimit.ms, itlTxLimit.kbps, itlTxLimit.bytes, itlTxLimit.stops);
     OSString *str = OSString::withCString(buf);
     if (!str)
         return false;
@@ -15809,7 +15826,7 @@ iwx_clear_oactive(struct iwx_softc *sc, struct iwx_tx_ring *ring)
     struct ieee80211com *ic = &sc->sc_ic;
     struct _ifnet *ifp = &ic->ic_if;
 
-    if (ring->queued < ring->low_mark) {
+    if (ring->queued < ring->low_mark && itlTxLimit.room(ring->queued_bytes)) {
         sc->qfullmsk.clear(ring->qid);
         if (sc->qfullmsk.empty() && ifq_is_oactive(&ifp->if_snd)) {
             ifq_clr_oactive(&ifp->if_snd);
@@ -15942,6 +15959,7 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
             stationCounted = true;
             stationTx.group(stationTx.tidOfQueue(qid), le16toh(ba_res->txed), le16toh(ba_res->done), ba_res->retry_cnt,
                             le32toh(ba_res->tx_rate));
+            itlTxLimit.sentAt(ItlTxLimit::rateKbps(le32toh(ba_res->tx_rate)));
         }
         // Only progress on a station queue says the station's transmit path is alive.
         if (!awdlBaQueue && !coexQueue &&
@@ -16052,6 +16070,8 @@ iwx_ampdu_txq_advance(struct iwx_softc *sc, struct iwx_tx_ring *ring, int idx)
             iwx_txd_done(sc, txd);
             iwx_clear_tx_desc(sc, ring, ring->tail);
             ring->queued--;
+            ring->queued_bytes -= MIN(ring->queued_bytes, uint32_t(txd->bytes));
+            txd->bytes = 0;
         }
         ring->tail = (ring->tail + 1) % ring->ring_count;
     }
@@ -18059,6 +18079,11 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
     data->m = m;
     data->in = in;
     data->type = type;
+    data->bytes = 0;
+    if (monitorQueue < 0 && type == IEEE80211_FC0_TYPE_DATA) {
+        data->bytes = uint16_t(MIN(totlen, 0xffff));
+        ring->queued_bytes += data->bytes;
+    }
     if (monitorQueue >= 0 && monitorQueue == awdlCoexQueue && idx >= 0 && idx < int(nitems(awdlCoexSlotKind))) {
         awdlCoexSlotKind[idx] = awdlCoexSendingMgmt ? awdlCoexSendingMgmt :
             awdlCoexSendingData ? (IEEE80211_IS_MULTICAST(wh->i_addr1) ? 1 : 2) : 0;
@@ -18153,6 +18178,10 @@ iwx_tx(struct iwx_softc *sc, mbuf_t m, struct ieee80211_node *ni, int ac, int mo
         sc->qfullmsk.set(ring->qid);
         if (monitorQueue < 0)
             ++stationTx.queueFull;
+    } else if (monitorQueue < 0 && itlTxLimit.full(ring->queued_bytes)) {
+        // Enough for the next milliseconds: the rest waits in macOS's queue, which lets short flows pass long ones.
+        sc->qfullmsk.set(ring->qid);
+        ++itlTxLimit.stops;
     }
     
 #ifdef AIRPORT_WCL
@@ -21311,6 +21340,7 @@ static void iwx_bss_amsdu_reset(struct iwx_softc *sc)
     sc->sc_amsdu_tids = 0;
     bssAmsduTxTlcSize = 0;
     bssAmsduTxTlcTids = 0;
+    itlTxLimit.reset();   // and no limit before the first group shows the rate
 }
 
 int ItlIwx::
@@ -30464,6 +30494,15 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         if (bssAmsduTx) {
             if (OSSerializer *live = OSSerializer::forTarget(nullptr, bssAmsduTxSerialize)) {
                 IORegistryEntry::getRegistryRoot()->setProperty("ITLBssAmsduTx", live);
+                live->release();
+            }
+        }
+        {
+            uint32_t ms = 0;
+            const bool given = PE_parse_boot_argn("itlwm_txlimit", &ms, sizeof(ms));
+            itlTxLimit.ms = ItlTxLimit::limitMs(given, ms);
+            if (OSSerializer *live = OSSerializer::forTarget(nullptr, itlTxLimitSerialize)) {
+                IORegistryEntry::getRegistryRoot()->setProperty("ITLTxLimit", live);
                 live->release();
             }
         }
