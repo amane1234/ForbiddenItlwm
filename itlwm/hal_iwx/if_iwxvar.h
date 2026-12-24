@@ -551,13 +551,14 @@ struct iwx_reorder_buf_entry {
  * @tid: tid of the session
  * @baid: baid of the session
  * @timeout: the timeout set in the addba request
- * @entries_per_queue: # of buffers per queue
+ * @entries_per_queue: # of entries, the window of the agreement
  * @last_rx: last rx timestamp, updated only if timeout passed from last update
  * @session_timer: timer to check if BA session expired, runs at 2 * timeout
  * @sc: softc pointer, needed for timer context
  * @reorder_buf: reorder buffer
- * @reorder_buf_data: buffered frames, one entry per sequence number
+ * @entries: buffered frames, one entry per sequence number; allocated with the agreement
  */
+#define IWX_BA_MAX_WINSZ    256    /* IEEE80211_MAX_AMPDU_BUF_HE */
 struct iwx_rxba_data {
     uint8_t sta_id;
     uint8_t tid;
@@ -568,7 +569,7 @@ struct iwx_rxba_data {
     CTimeout *session_timer;
     struct iwx_softc *sc;
     struct iwx_reorder_buffer reorder_buf;
-    struct iwx_reorder_buf_entry entries[IEEE80211_BA_MAX_WINSZ];
+    struct iwx_reorder_buf_entry *entries;
 };
 
 static inline struct iwx_rxba_data *

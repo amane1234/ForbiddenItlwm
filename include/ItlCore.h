@@ -269,7 +269,7 @@ int itl_rx_duplicate(struct itl_rx_duplicates *state, int slot, struct itl_bytes
 // The reordering of received A-MPDUs in hal_iwm and hal_iwx (iwm_rx_reorder(), iwx_rx_reorder() and what they call). The
 // frames stay in C, in one list per slot; these say which slot to empty, and what to do with a frame. struct
 // itl_reorder_buffer is struct iwm_reorder_buffer and struct iwx_reorder_buffer; the drivers check the layout. A slot
-// number is always below 64.
+// number is always below buf_size, and a window of more than 256 takes no frames.
 struct itl_reorder_buffer {
     uint16_t head_sn, num_stored, buf_size, last_amsdu;
     uint8_t last_sub_index;
@@ -312,8 +312,10 @@ uint32_t itl_reorder_place(struct itl_reorder_buffer *buf, const struct itl_reor
 #define ITL_REORDER_RELEASE_STOP_TIMER (-2) // done; stop the timer
 void itl_reorder_release_begin(const struct itl_reorder_buffer *buf, uint16_t nssn, struct itl_reorder_release *out);
 int itl_reorder_release_next(struct itl_reorder_buffer *buf, struct itl_reorder_release *release, uint16_t released);
-// The timer: bit n of `used` and `expired` is for slot n. True: release up to *sn.
-bool itl_reorder_expired(const struct itl_reorder_buffer *buf, uint64_t used, uint64_t expired, uint16_t *sn);
+// The timer: the slots that hold frames, and those whose frames waited too long. True: release up to *sn.
+struct itl_reorder_slots { uint64_t bits[4]; }; // bit n % 64 of word n / 64 is for slot n
+bool itl_reorder_expired(const struct itl_reorder_buffer *buf, const struct itl_reorder_slots *used,
+                         const struct itl_reorder_slots *expired, uint16_t *sn);
 
 // net80211's own Block Ack receive window (ieee80211_input_ba() and what it calls, ieee80211_input.c). struct itl_rx_ba is
 // struct ieee80211_rx_ba, struct itl_rx_ba_slot struct ieee80211_ba_buf, struct itl_rxinfo struct ieee80211_rxinfo;

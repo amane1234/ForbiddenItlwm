@@ -5797,6 +5797,11 @@ iwx_clear_reorder_buffer(struct iwx_softc *sc, struct iwx_rxba_data *rxba)
     timerclear(&rxba->last_rx);
     timeout_del(&rxba->session_timer);
     timeout_free(&rxba->session_timer);
+    if (rxba->entries) {
+        ::free(rxba->entries);
+        rxba->entries = NULL;
+        rxba->entries_per_queue = 0;
+    }
     rxba->baid = IWX_RX_REORDER_DATA_INVALID_BAID;
     // Forget the whole agreement, so a BAID the firmware hands out again (to an AWDL peer, say) never selects it.
     reorder_buf->buf_size = 0;
@@ -5864,16 +5869,16 @@ iwx_reorder_timer_expired(void *arg)
     
 #if defined(ITL_RUST)
     /* Which slots hold frames, and which of them waited too long; reorder.rs finds how far to release. */
-    uint64_t used = 0, late = 0;
-    for (i = 0; i < buf->buf_size && i < IEEE80211_BA_MAX_WINSZ; i++) {
+    struct itl_reorder_slots used = {}, late = {};
+    for (i = 0; i < buf->buf_size && i < IWX_BA_MAX_WINSZ; i++) {
         if (ml_empty(&entries[i].frames))
             continue;
-        used |= 1ULL << i;
+        used.bits[i / 64] |= 1ULL << (i % 64);
         timeradd(&entries[i].reorder_time, &timeout, &expiry);
         if (!timercmp(&now, &expiry, <))
-            late |= 1ULL << i;
+            late.bits[i / 64] |= 1ULL << (i % 64);
     }
-    expired = itl_reorder_expired((const struct itl_reorder_buffer *)buf, used, late, &sn);
+    expired = itl_reorder_expired((const struct itl_reorder_buffer *)buf, &used, &late, &sn);
 #else
     for (i = 0; i < buf->buf_size ; i++) {
         index = (buf->head_sn + i) % buf->buf_size;
@@ -5915,6 +5920,18 @@ iwx_reorder_timer_expired(void *arg)
     splx(s);
 }
 
+// -itlwmrxba64: receive as before, windows of 64 frames and A-MSDUs of up to 3895 bytes. By default as Linux: windows of
+// up to 256 with a Wi-Fi 6 access point, and 11454 bytes, which the card takes apart itself (one packet per descriptor).
+static bool itlLongRxWanted()
+{
+    static int cached = -1;
+    if (cached < 0) {
+        uint32_t dummy = 0;
+        cached = PE_parse_boot_argn("-itlwmrxba64", &dummy, sizeof(dummy)) ? 0 : 1;
+    }
+    return cached == 1;
+}
+
 static inline uint8_t iwx_num_of_ant(uint8_t mask)
 {
     return  !!((mask) & IWX_ANT_A) +
@@ -5954,6 +5971,8 @@ iwx_setup_vht_rates(struct iwx_softc *sc)
         tx_ant = 1;
     }
     
+    if (itlLongRxWanted())
+        ic->ic_vhtcaps |= IEEE80211_VHTCAP_MAX_MPDU_LENGTH_11454;
     ic->ic_vhtcaps |= IEEE80211_VHTCAP_RXLDPC;
     if (tx_ant > 1)
         ic->ic_vhtcaps |= IEEE80211_VHTCAP_TXSTBC;
@@ -5998,6 +6017,7 @@ iwx_setup_he_rates(struct iwx_softc *sc)
     memset(&ic->ic_he_cap_elem, 0, sizeof(ic->ic_he_cap_elem));
     memset(&ic->ic_he_mcs_nss_supp, 0xff, sizeof(ic->ic_he_mcs_nss_supp));
     memset(ic->ic_ppe_thres, 0, sizeof(ic->ic_ppe_thres));
+    ic->ic_rx_ba_max = 0;
     uint8_t version = iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP, IWX_STA_HE_CTXT_CMD);
     /* Preinit builds modecaps before media_init enables HT. Requiring HTON
      * here would omit 11ax from the initial capability table permanently.
@@ -6031,6 +6051,7 @@ iwx_setup_he_rates(struct iwx_softc *sc)
         ic->ic_he_mcs_nss_supp.rx_mcs_160 = ic->ic_he_mcs_nss_supp.rx_mcs_80;
         ic->ic_he_mcs_nss_supp.tx_mcs_160 = ic->ic_he_mcs_nss_supp.tx_mcs_80;
     }
+    ic->ic_rx_ba_max = itlLongRxWanted() ? IWX_BA_MAX_WINSZ : 0;
     ic->ic_flags |= IEEE80211_F_HEON;
     XYLog("HE enabled: context-v%u rx80=%04x tx80=%04x width-bits=%02x beamformee=%u\n",
         version, le16toh(ic->ic_he_mcs_nss_supp.rx_mcs_80),
@@ -6051,6 +6072,7 @@ iwx_sta_rx_agg(struct iwx_softc *sc, struct ieee80211_node *ni, uint8_t tid,
     int err, s, generation = sc->sc_generation;
     uint32_t status;
     struct iwx_rxba_data *rxba = NULL;
+    struct iwx_reorder_buf_entry *entries = NULL;
     uint8_t baid = 0;
     
     s = splnet();
@@ -6059,6 +6081,19 @@ iwx_sta_rx_agg(struct iwx_softc *sc, struct ieee80211_node *ni, uint8_t tid,
         ieee80211_addba_req_refuse(ic, ni, tid);
         splx(s);
         return ENOSPC;
+    }
+    // The reorder slots first: with them missing the firmware isn't asked at all.
+    if (start) {
+        if (winsize > 0 && winsize <= IWX_BA_MAX_WINSZ)
+            entries = (struct iwx_reorder_buf_entry *)malloc(winsize * sizeof(*entries), 1, 1);
+        if (entries == NULL) {
+            ieee80211_addba_req_refuse(ic, ni, tid);
+            splx(s);
+            return ENOMEM;
+        }
+        memset(entries, 0, winsize * sizeof(*entries));
+        for (int i = 0; i < winsize; i++)
+            ml_init(&entries[i].frames);
     }
     
     memset(&cmd, 0, sizeof(cmd));
@@ -6083,10 +6118,12 @@ iwx_sta_rx_agg(struct iwx_softc *sc, struct ieee80211_node *ni, uint8_t tid,
                                   &status);
     
     if (generation != sc->sc_generation) {
+        ::free(entries);
         splx(s);
         return ENXIO;
     }
     if (err || (status & IWX_ADD_STA_STATUS_MASK) != IWX_ADD_STA_SUCCESS) {
+        ::free(entries);
         if (start)
             ieee80211_addba_req_refuse(ic, ni, tid);
         splx(s);
@@ -6096,6 +6133,7 @@ iwx_sta_rx_agg(struct iwx_softc *sc, struct ieee80211_node *ni, uint8_t tid,
     /* Deaggregation is done in hardware. */
     if (start) {
         if (!(status & IWX_ADD_STA_BAID_VALID_MASK)) {
+            ::free(entries);
             ieee80211_addba_req_refuse(ic, ni, tid);
             splx(s);
             return EIO;
@@ -6104,12 +6142,14 @@ iwx_sta_rx_agg(struct iwx_softc *sc, struct ieee80211_node *ni, uint8_t tid,
         IWX_ADD_STA_BAID_SHIFT;
         if (baid == IWX_RX_REORDER_DATA_INVALID_BAID ||
             baid >= nitems(sc->sc_rxba_data)) {
+            ::free(entries);
             ieee80211_addba_req_refuse(ic, ni, tid);
             splx(s);
             return EIO;
         }
         rxba = &sc->sc_rxba_data[baid];
         if (rxba->baid != IWX_RX_REORDER_DATA_INVALID_BAID) {
+            ::free(entries);
             ieee80211_addba_req_refuse(ic, ni, tid);
             splx(s);
             return EIO;
@@ -6118,6 +6158,9 @@ iwx_sta_rx_agg(struct iwx_softc *sc, struct ieee80211_node *ni, uint8_t tid,
         rxba->tid = tid;
         rxba->baid = baid;
         rxba->timeout = timeout_val;
+        ::free(rxba->entries);   // none: iwx_clear_reorder_buffer() gave them back
+        rxba->entries = entries;
+        rxba->entries_per_queue = winsize;
         getmicrouptime(&rxba->last_rx);
         iwx_init_reorder_buffer(&rxba->reorder_buf, ssn,
                                 winsize);
@@ -6345,8 +6388,10 @@ iwx_ba_task(void *arg)
         if (sc->ba_rx.start_tidmask & (1 << tid)) {
             struct ieee80211_rx_ba *ba = &ni->ni_rx_ba[tid];
             XYLog("%s ba_rx_start tid=%d, ssn=%d\n", __FUNCTION__, tid, ba->ba_winstart);
+            // The window that the ADDBA response will offer: with Wi-Fi 6 up to 256 (ic_rx_ba_max), more than net80211's own.
             that->iwx_sta_rx_agg(sc, ni, tid, ba->ba_winstart,
-                                 ba->ba_winsize, ba->ba_timeout_val, 1);
+                                 (ba->ba_params & IEEE80211_ADDBA_BUFSZ_MASK) >> IEEE80211_ADDBA_BUFSZ_SHIFT,
+                                 ba->ba_timeout_val, 1);
             if (generation != sc->sc_generation) {
                 splx(s);
                 return;
@@ -14783,7 +14828,7 @@ static_assert(sizeof(struct iwx_reorder_buffer) == sizeof(struct itl_reorder_buf
               offsetof(struct iwx_reorder_buffer, consec_oldsn_drops) == offsetof(struct itl_reorder_buffer, consec_oldsn_drops) &&
               offsetof(struct iwx_reorder_buffer, consec_oldsn_ampdu_gp2) == offsetof(struct itl_reorder_buffer, consec_oldsn_ampdu_gp2) &&
               offsetof(struct iwx_reorder_buffer, consec_oldsn_prev_drop) == offsetof(struct itl_reorder_buffer, consec_oldsn_prev_drop) &&
-              IEEE80211_BA_MAX_WINSZ == 64, "iwx_reorder_buffer layout (itl_core ABI)");
+              IWX_BA_MAX_WINSZ == sizeof(struct itl_reorder_slots) * 8, "iwx_reorder_buffer layout (itl_core ABI)");
 static_assert(IWX_RX_MPDU_REORDER_NSSN_MASK == 0xfff && IWX_RX_MPDU_REORDER_SN_MASK == 0xfff000 &&
               IWX_RX_MPDU_REORDER_BAID_MASK == 0x7f000000 && IWX_RX_MPDU_REORDER_BA_OLD_SN == 0x80000000 &&
               IWX_RX_MPDU_MFLG2_AMSDU == 0x40 && IWX_RX_MPDU_AMSDU_SUBFRAME_IDX_MASK == 0x7f &&
@@ -30149,7 +30194,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     struct ieee80211com *ic = &sc->sc_ic;
     struct _ifnet *ifp = &ic->ic_if;
     int err;
-    int txq_i, i, j;
+    int txq_i, i;
     
     sc->sc_pct = pa->pa_pc;
     sc->sc_pcitag = pa->pa_tag;
@@ -30824,8 +30869,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
                     rxba);
         timeout_set(&rxba->reorder_buf.reorder_timer,
                     iwx_reorder_timer_expired, &rxba->reorder_buf);
-        for (j = 0; j < nitems(rxba->entries); j++)
-        ml_init(&rxba->entries[j].frames);
+        rxba->entries = NULL;   // made with each agreement, as long as its window
     }
     task_set(&sc->init_task, iwx_init_task, sc, "iwx_init_task");
     task_set(&sc->newstate_task, iwx_newstate_task, sc, "iwx_newstate_task");

@@ -16,6 +16,7 @@
 **From Linux's iwlwifi, for the AX200 and its relatives** (not tested on hardware)
 - **The laptop BIOS's transmit power limits now reach the firmware.** They were read, but never sent: the driver took a firmware that names the command's version for one with another layout, and every bundled firmware names it. Only laptops whose BIOS has the table are affected; their transmit power can go down. `-itlwmnosar` turns it off.
 - **More Wi-Fi 6 capabilities are announced to the router:** beamforming, STBC, dual carrier modulation and punctured channels, as Linux does. `-itlwmhebasic` goes back.
+- **Longer receive groups:** up to 256 frames at a time from a Wi-Fi 6 router instead of 64, and frames of up to 11454 bytes instead of 3895. `-itlwmrxba64` goes back.
 
 **Fixes ported from upstream 0.8.0-alpha.2** (not tested on hardware here)
 - **Wi-Fi missing after some boots:** the card's firmware now gets 3 seconds to start instead of 1, and a failed first start is tried twice more. `ItlwmFirmwareStartFailures` and `ItlwmFirmwareStartError` on the PCI device show a failed try.

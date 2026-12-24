@@ -73,6 +73,7 @@
 
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_priv.h>
+#include <ItlHeCaps.hpp>
 #include <crypto/sha1.h>
 #include <crypto/hmac.h>
 #include <crypto/sha2.h>
@@ -1360,6 +1361,10 @@ ieee80211_add_hecaps(uint8_t *frm, struct ieee80211com *ic)
     frm++;
     *frm++ = IEEE80211_ELEMID_EXT_HE_CAPABILITY;
     memcpy(frm, &ic->ic_he_cap_elem, sizeof(ic->ic_he_cap_elem));
+    /* With long receive windows, longer A-MPDUs too (ItlHeCaps.hpp): this field depends on the band. */
+    if (ic->ic_rx_ba_max > IEEE80211_BA_MAX_WINSZ)
+        frm[3] |= ItlHeCaps::ampduExtension(ic->ic_bss == NULL || ic->ic_bss->ni_chan == NULL ||
+                                            !IEEE80211_IS_CHAN_2GHZ(ic->ic_bss->ni_chan));
     frm += sizeof(ic->ic_he_cap_elem);
     memcpy(frm, &ic->ic_he_mcs_nss_supp.rx_mcs_80, 4);
     frm += 4;

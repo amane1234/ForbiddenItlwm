@@ -37,7 +37,7 @@ struct ieee80211com {
     Stats ic_stats;
     int ic_opmode, ic_state;
     uint32_t ic_flags, ic_xflags, ic_userflags, ic_caps, ic_vhtcaps, ic_tid_noack;
-    uint16_t ic_htcaps, ic_vht_rx_mcs_map, ic_vht_tx_mcs_map, ic_deauth_reason, ic_assoc_status;
+    uint16_t ic_rx_ba_max, ic_htcaps, ic_vht_rx_mcs_map, ic_vht_tx_mcs_map, ic_deauth_reason, ic_assoc_status;
     ieee80211_node *ic_bss;
     uint8_t ic_myaddr[6];
     uint32_t ic_edca_updtcount;

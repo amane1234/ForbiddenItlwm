@@ -10,13 +10,14 @@
 //!   itl_reorder_place()       pass it up, store it or drop it
 //!   itl_reorder_release_begin(), itl_reorder_release_next()   the slots to empty up to a sequence number
 //!
-//! A window of 0 slots (no agreement) or more than SLOTS takes no frames, so a slot number is always below SLOTS.
+//! A window of 0 slots (no agreement) or more than SLOTS takes no frames, so a slot number is always below the window's
+//! size, and the drivers have that many entries.
 
 use crate::ffi::{Bytes, Out};
 use core::ffi::c_void;
 
-/// IEEE80211_BA_MAX_WINSZ, the number of entries of struct iwm_rxba_data
-pub const SLOTS: u16 = 64;
+/// The longest window, a Wi-Fi 6 one: IWX_BA_MAX_WINSZ. hal_iwm has IEEE80211_BA_MAX_WINSZ (64) entries and asks for no more.
+pub const SLOTS: u16 = 256;
 const CONSEC_DROPS_DELBA: u32 = 20;
 
 // iwm_rx_mpdu_desc
@@ -101,6 +102,19 @@ pub struct Release {
     nssn: u16,
     /// `nssn` is behind the window, which the timer moved: nothing to release
     behind: bool,
+}
+
+/// struct itl_reorder_slots: one bit per slot, bit n % 64 of word n / 64 for slot n
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotSet {
+    pub bits: [u64; SLOTS as usize / 64],
+}
+
+impl SlotSet {
+    fn has(&self, slot: u16) -> bool {
+        self.bits.get(usize::from(slot) / 64).is_some_and(|word| word >> (slot % 64) & 1 != 0)
+    }
 }
 
 /// SEQ_LT(): a comes before b in the 12-bit sequence number space
@@ -194,16 +208,16 @@ impl ReorderBuffer {
     }
 
     /// itl_reorder_expired()
-    fn expired(&self, used: u64, expired: u64) -> Option<u16> {
+    fn expired(&self, used: &SlotSet, expired: &SlotSet) -> Option<u16> {
         let mut release_to = None;
         let mut follows = false;
         for i in 0..self.buf_size.min(SLOTS) {
             let Some(slot) = self.slot(self.head_sn.wrapping_add(i)) else { break };
-            if used >> slot & 1 == 0 {
+            if !used.has(slot) {
                 follows = false;
                 continue;
             }
-            if !follows && expired >> slot & 1 == 0 {
+            if !follows && !expired.has(slot) {
                 break;
             }
             follows = true;
@@ -354,15 +368,15 @@ pub extern "C" fn itl_reorder_release_next(
 }
 
 /// The reorder timer: the sequence number to release up to, after the frames that waited too long and those that follow
-/// them without a hole. False: none waited too long. Bit n of `used` and `expired` is for slot n.
+/// them without a hole. False: none waited too long.
 #[no_mangle]
 pub extern "C" fn itl_reorder_expired(
     buf: Option<&ReorderBuffer>,
-    used: u64,
-    expired: u64,
+    used: Option<&SlotSet>,
+    expired: Option<&SlotSet>,
     sn: Option<Out<u16>>,
 ) -> bool {
-    let (Some(buf), Some(sn)) = (buf, sn) else { return false };
+    let (Some(buf), Some(used), Some(expired), Some(sn)) = (buf, used, expired, sn) else { return false };
     match buf.expired(used, expired) {
         Some(v) => {
             sn.write(v);
@@ -455,7 +469,7 @@ mod tests {
 
     #[test]
     fn no_window_takes_no_frame() {
-        for size in [0, 65, 0xffff] {
+        for size in [0, 257, 0xffff] {
             let mut b = buffer(1, size);
             let mut step = MaybeUninit::uninit();
             assert_eq!(itl_reorder_window(Some(&mut b), Some(&data(1, 2)), Some(&mut step)), WINDOW_PASS);
@@ -466,9 +480,17 @@ mod tests {
     #[test]
     fn expiry() {
         let b = buffer(62, 64);
-        assert_eq!(b.expired(1 << 63 | 1 | 1 << 3, 1 << 63), Some(65)); // 63 waited too long, 64 follows, 67 is after a hole
-        assert_eq!(b.expired(1 << 63 | 1, 1), None); // the first frame didn't
-        assert_eq!(b.expired(0, 0), None);
+        let set = |slots: &[usize]| {
+            let mut s = SlotSet::default();
+            slots.iter().for_each(|n| s.bits[n / 64] |= 1 << (n % 64));
+            s
+        };
+        assert_eq!(b.expired(&set(&[63, 0, 3]), &set(&[63])), Some(65)); // 63 waited too long, 64 follows, 67 is after a hole
+        assert_eq!(b.expired(&set(&[63, 0]), &set(&[0])), None); // the first frame didn't
+        assert_eq!(b.expired(&set(&[]), &set(&[])), None);
+        let b = buffer(4000, 256); // 4000 % 256 = 160; 4095 is slot 255 and 0 slot 0
+        assert_eq!(b.expired(&set(&[255, 0, 1]), &set(&[255])), Some(2));
+        assert_eq!(b.expired(&set(&[200]), &set(&[200])), Some(4041));
     }
 
     #[test]

@@ -48,7 +48,10 @@ struct task {};
 static task *systq;
 static void task_add(task *, task *) {}
 struct ieee80211_tx_ba { int ba_state, ba_winstart, ba_winend, ba_winsize, ba_timeout_val; };
-struct ieee80211_rx_ba { int ba_winstart, ba_winsize, ba_timeout_val; };
+struct ieee80211_rx_ba { int ba_winstart, ba_winsize, ba_timeout_val; uint16_t ba_params; };
+#define IEEE80211_ADDBA_BUFSZ_MASK 0xffc0
+#define IEEE80211_ADDBA_BUFSZ_SHIFT 6
+static int askedWindow;
 struct ieee80211_node { ieee80211_tx_ba ni_tx_ba[16]; ieee80211_rx_ba ni_rx_ba[16]; };
 struct ieee80211com { ieee80211_node *ic_bss; int ic_state; struct { int is_ht_tx_ba_agreements; } ic_stats; };
 struct iwx_tx_ring { int cur, ring_count; };
@@ -84,7 +87,7 @@ struct ItlIwx {
         if (restartInAlloc) ++sc->sc_generation;
         return queue[tid];
     }
-    int iwx_sta_rx_agg(iwx_softc *, ieee80211_node *, int, int, int, int, int) { return rxResult; }
+    int iwx_sta_rx_agg(iwx_softc *, ieee80211_node *, int, int, int window, int, int) { askedWindow = window; return rxResult; }
     int iwx_flush_sta_tids(iwx_softc *, int, unsigned) { return 0; }
     int iwx_mld_remove_txqs(iwx_softc *, int, int, int) { return 0; }
     static void iwx_ba_task(void *arg);
@@ -120,6 +123,13 @@ int main() {
     ItlIwx::iwx_ba_task(&driver.com);
     assert(state(0) == IEEE80211_BA_INIT && count(0).failed == 1 && count(0).lastError == -ENOMEM && !count(0).opened);
     assert(state(3) == IEEE80211_BA_AGREED && count(3).up && !count(3).failed);
+    // A receive session gets the window its ADDBA response offers (256 with Wi-Fi 6), not net80211's own 64.
+    fresh(0);
+    driver.com.ba_rx.start_tidmask = 0x2;
+    node.ni_rx_ba[1].ba_winsize = 64;
+    node.ni_rx_ba[1].ba_params = 256 << 6 | 1 << 2 | 3;
+    ItlIwx::iwx_ba_task(&driver.com);
+    assert(askedWindow == 256 && !driver.com.ba_rx.start_tidmask);
     // A receive session that could not be ended says nothing about a send session.
     fresh(0x1);
     driver.com.ba_rx.stop_tidmask = 0x20;

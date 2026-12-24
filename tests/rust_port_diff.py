@@ -79,6 +79,12 @@ def reorder(hal):
         "#include CLASS\n",
         guarded(rx, "/* The window and every decision are in ForbiddenCoreRust"),
         function(setup, hal + "_init_reorder_buffer"), function(setup, hal + "_reorder_timer_expired")])
+    if hal == "iwx":   # its entries are allocated with each agreement; here there are always as many as a window can have
+        data = struct(variables, "iwx_rxba_data")
+        pointer = "struct iwx_reorder_buf_entry *entries;"
+        assert text.count(data) == 1 and data.count(pointer) == 1
+        text = defines(variables, "IWX_BA_MAX_WINSZ") + "\n" + text.replace(
+            data, data.replace(pointer, "struct iwx_reorder_buf_entry entries[IWX_BA_MAX_WINSZ];"))
     return text.replace("iwx_", "iwm_").replace("IWX_", "IWM_").replace("ItlIwx", "ItlIwm")
 
 

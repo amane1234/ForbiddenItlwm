@@ -318,7 +318,8 @@ iwm_init_reorder_buffer(struct iwm_reorder_buffer *reorder_buf,
                         uint16_t ssn, uint16_t buf_size)
 {
 #if defined(ITL_RUST)
-    itl_reorder_init((struct itl_reorder_buffer *)reorder_buf, ssn, buf_size);
+    /* No more than there are entries: such a window takes no frames. */
+    itl_reorder_init((struct itl_reorder_buffer *)reorder_buf, ssn, buf_size > IEEE80211_BA_MAX_WINSZ ? 0 : buf_size);
 #else
     reorder_buf->head_sn = ssn;
     reorder_buf->num_stored = 0;
@@ -409,16 +410,16 @@ iwm_reorder_timer_expired(void *arg)
     
 #if defined(ITL_RUST)
     /* Which slots hold frames, and which of them waited too long; reorder.rs finds how far to release. */
-    uint64_t used = 0, late = 0;
+    struct itl_reorder_slots used = {}, late = {};
     for (i = 0; i < buf->buf_size && i < IEEE80211_BA_MAX_WINSZ; i++) {
         if (ml_empty(&entries[i].frames))
             continue;
-        used |= 1ULL << i;
+        used.bits[i / 64] |= 1ULL << (i % 64);
         timeradd(&entries[i].reorder_time, &timeout, &expiry);
         if (!timercmp(&now, &expiry, <))
-            late |= 1ULL << i;
+            late.bits[i / 64] |= 1ULL << (i % 64);
     }
-    expired = itl_reorder_expired((const struct itl_reorder_buffer *)buf, used, late, &sn);
+    expired = itl_reorder_expired((const struct itl_reorder_buffer *)buf, &used, &late, &sn);
 #else
     for (i = 0; i < buf->buf_size ; i++) {
         index = (buf->head_sn + i) % buf->buf_size;

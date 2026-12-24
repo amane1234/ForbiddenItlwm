@@ -95,7 +95,11 @@ struct Event {
 
 // A sender with losses, retransmissions and jumps, and the NSSN as the firmware counts it; some of it is wrong.
 static std::vector<Event> makeEvents(Random &r) {
+#ifdef IWX   // a Wi-Fi 6 access point asks for up to 256
+    static const uint16_t windows[] = {256, 256, 200, 128, 64, 64, 8, 0};
+#else
     static const uint16_t windows[] = {64, 64, 64, 32, 16, 8, 1, 0};
+#endif
     std::vector<Event> events;
     uint32_t gp2 = r.next();
     for (int agreement = 0; agreement < 2; agreement++) {
@@ -167,11 +171,11 @@ int main() {
         compare(before, trace, "reorder", seed);
         events += input.size(); noted += before.size();
     }
-    // the Rust alone: a window of more than 64 slots or a cut frame isn't touched
+    // the Rust alone: a window of more than 256 slots or a cut frame isn't touched
     itl_reorder_buffer buf = {};
     itl_reorder_mpdu f = {};
     itl_reorder_step step;
-    itl_reorder_init(&buf, 5, 65);
+    itl_reorder_init(&buf, 5, 257);
     assert(itl_reorder_window(&buf, &f, &step) == ITL_REORDER_WINDOW_PASS);
     const uint8_t header[25] = {0x88};
     for (size_t n = 0; n <= sizeof(header); n++) {

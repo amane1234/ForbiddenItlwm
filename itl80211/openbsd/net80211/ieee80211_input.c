@@ -3893,6 +3893,15 @@ ieee80211_recv_addba_req(struct ieee80211com *ic, mbuf_t m,
     
     ba->ba_head = 0;
     
+    /*
+     * A driver that reorders the frames itself (they come with IEEE80211_RXI_AMPDU_DONE) may take a longer window from a
+     * HE access point. Only the response and the driver see it; the window above stays that of our 64 slots.
+     */
+    if (ic->ic_rx_ba_max > IEEE80211_BA_MAX_WINSZ && (ni->ni_flags & IEEE80211_NODE_HE)) {
+        const uint16_t window = (bufsz == 0 || bufsz > ic->ic_rx_ba_max) ? ic->ic_rx_ba_max : bufsz;
+        ba->ba_params = (ba->ba_params & ~IEEE80211_ADDBA_BUFSZ_MASK) | (window << IEEE80211_ADDBA_BUFSZ_SHIFT);
+    }
+    
     /* notify drivers of this new Block Ack agreement */
     if (ic->ic_ampdu_rx_start != NULL)
         err = ic->ic_ampdu_rx_start(ic, ni, tid);

@@ -35,6 +35,7 @@ static void run(const Input &in) {
     ic->ic_vhtcaps = r.next() | (r.chance(40) ? ~0u : 0);
     ic->ic_htcaps = r.next() | (r.chance(40) ? 0xffff : 0);
     ic->ic_vht_rx_mcs_map = r.next(); ic->ic_vht_tx_mcs_map = r.next();
+    ic->ic_rx_ba_max = r.chance(50) ? 256 : r.chance(50) ? 64 : 0;   // a driver that reorders longer windows itself
     ic->ic_tid_noack = r.chance(10) ? r.next() & 0xffff : 0;
     ic->ic_edca_updtcount = r.below(16);
     ic->ic_csa_pending = r.below(2);
@@ -63,7 +64,8 @@ static void run(const Input &in) {
     ic->ic_bss->ni_chw = r.chance(45) ? IEEE80211_CHAN_WIDTH_20 : r.chance(80) ? IEEE80211_CHAN_WIDTH_80 : IEEE80211_CHAN_WIDTH_40;
     ni->ni_ic = ic;
     ni->ni_flags = (r.chance(90) ? IEEE80211_NODE_HT : 0) | (r.chance(50) ? IEEE80211_NODE_MFP : 0) |
-        (r.chance(50) ? IEEE80211_NODE_SA_QUERY : 0) | (r.chance(50) ? IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP : 0);
+        (r.chance(50) ? IEEE80211_NODE_SA_QUERY : 0) | (r.chance(50) ? IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP : 0) |
+        (r.chance(50) ? IEEE80211_NODE_HE : 0);
     ni->ni_state = r.chance(50) ? IEEE80211_STA_ASSOC : IEEE80211_STA_CACHE;
     ni->ni_port_valid = r.below(2);
     ni->ni_rsncaps = r.chance(30) ? IEEE80211_RSNCAP_PBAC : 0;
@@ -164,6 +166,9 @@ static void run(const Input &in) {
         note({uint64_t(rx->ba_state), uint64_t(rx->ba_timeout_val), rx->ba_params, rx->ba_winstart, rx->ba_winend, rx->ba_winsize,
               rx->ba_token, uint64_t(rx->ba_buf != nullptr), uint64_t(tx->ba_state), tx->ba_amsdu, ni->ni_qos_txseqs[i],
               uint64_t(ni->ni_addba_req_intval[i])});
+        // The response offers up to 256 frames only to a HE access point, by a driver that can; our own window stays 64.
+        const unsigned offered = rx->ba_params >> 6, longest = ic->ic_rx_ba_max > 64 && (ni->ni_flags & IEEE80211_NODE_HE) ? 256 : 64;
+        assert(rx->ba_winsize <= 64 && offered <= longest && (!rx->ba_params || offered));
         free(rx->ba_buf);
     }
     assert(gFrames == 0);

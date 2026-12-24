@@ -518,6 +518,7 @@ struct ieee80211com {
 	int			(*ic_node_checkrssi)(struct ieee80211com *,
 					const struct ieee80211_node *);
 	u_int8_t		ic_max_rssi;
+	uint16_t		ic_rx_ba_max;	/* longest receive window with a HE access point, 0: IEEE80211_BA_MAX_WINSZ */
 	struct ieee80211_tree	ic_tree;
 	int			ic_nnodes;	/* length of ic_nnodes */
 	int			ic_max_nnodes;	/* max length of ic_nnodes */
