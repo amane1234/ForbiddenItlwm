@@ -103,6 +103,7 @@ static struct {
     bool want;
     void reset() { want = false; }
 } awdlCoexRtgHold;
+static bool awdlMldHearing;
 // PR #47's same-channel window, which the listener teardown resets (merged after this harness was written).
 static struct {
     bool applied, restorePending;

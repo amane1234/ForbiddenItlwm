@@ -8,8 +8,8 @@
 |---|---|
 | [Taken as they are](#taken-as-they-are) | 28 |
 | [Taken with changes](#taken-with-changes) | 30 |
-| [Taken in part, or covered by another](#taken-in-part) | 6 |
-| [Not taken: Meteor Lake](#meteor-lake) | 3 |
+| [Taken in part, or covered by another](#taken-in-part) | 8 |
+| [Not taken: Meteor Lake](#meteor-lake) | 1 |
 | [Not taken: AirDrop on iwm cards](#airdrop-on-iwm-cards) | 24 |
 | [Not taken: documents and versions](#documents-and-versions) | 16 |
 
@@ -94,7 +94,9 @@ The same commit, but not the same patch: at least the lines around it differ, or
 | Upstream | Here | | What was taken |
 |---|---|---|---|
 | [`9596331`](https://github.com/retropineaple/ForbiddenItlwm/commit/9596331e18facea4efa11022bd2b019d78de32e5) | `6fd260c`, `d9d1853` | AirDrop: keep a sync frame in the peer's own slots on the listener's channel | the keepalive first, the timeline columns later |
-| [`18d9199`](https://github.com/retropineaple/ForbiddenItlwm/commit/18d91998b36db6316d5e81ba5a972e16062ce5af) | `3ef0d33` | Meteor Lake AX211 (8086:7E40, ma-b0-gf-a0, firmware 83): port CodeBH0's support | only `iwx_mld_data.h`, the layouts of the queue, Block Ack and key commands, for firmware 77 |
+| [`18d9199`](https://github.com/retropineaple/ForbiddenItlwm/commit/18d91998b36db6316d5e81ba5a972e16062ce5af) | `3ef0d33`, `-itlwmmld` | Meteor Lake AX211 (8086:7E40, ma-b0-gf-a0, firmware 83): port CodeBH0's support | `iwx_mld_data.h` for firmware 77's queue, Block Ack and key commands, and the station's MAC, link and station commands, for `-itlwmmld` |
+| [`2cca8c7`](https://github.com/retropineaple/ForbiddenItlwm/commit/2cca8c7e24ae9e69c552276cd2692336e39b0c77) | `-itlwmmld` | AWDL on the MLD API: translate the listener's context, station and Block Ack commands | all of it, for firmware 77 on the AX200 and AX201; its queue removal uses the fork's own count (`iwx_fw77.h`) |
+| [`9ca8d94`](https://github.com/retropineaple/ForbiddenItlwm/commit/9ca8d9453add7996f74c60c71753c1c3c558a7d7) | `-itlwmmld` | ItlIwx: restore released MLD AWDL links on PHY error and reset awdlMldHearing on stop | came with it |
 | [`f608f69`](https://github.com/retropineaple/ForbiddenItlwm/commit/f608f696ce7647561deb0fdecdb9c2a216b56641) | `c88a4ac` | iwx: add opt-in BSS station TX A-MSDU (-itlwmamsdutx) (#152) | `iwx_encap_amsdu`, which chains the packets. On by default here; the off switch is `-itlwmnoamsdu`, and `-itlwmamsdutx` does nothing |
 | [`b10baf3`](https://github.com/retropineaple/ForbiddenItlwm/commit/b10baf3e8bf68250b00c38d3b59c59d562577fc3) | `aea8487`, `c88a4ac`, `f655468` | iwx: budget -itlwmamsdutx DMA buffers, show the sent rate in the AirDrop timeline | `freeBytes()` of the DMA pool, the buffer budget, the sent rate in the timeline |
 | [`b2eb842`](https://github.com/retropineaple/ForbiddenItlwm/commit/b2eb84217361ce9b17a6c3445234bda6285fbf7d) | `7865dd8` | awdl: verify macOS 26.7.5 build 25G450 | the same entry for 26.7.5 (25G450) came with `ec88fd1` |
@@ -110,14 +112,12 @@ The same commit, but not the same patch: at least the lines around it differ, or
 
 ### Meteor Lake
 
-The AX211 of Meteor Lake (8086:7E40) with firmware 83, and AirDrop on its MLD commands. The fork has no `iwx_mld_api()`; conditions on it that came along with other commits were removed (`8f74763`). `2cca8c7` is worth reading if AirDrop doesn't work with firmware 77 on an AX200: it does the same translation for AirDrop's context and stations.
+Support for the AX211 of Meteor Lake (8086:7E40, firmware 83) itself: its firmware, scan version 16, PNVM and key handling. Its MLD commands were taken for firmware 77 (above).
 
 | Upstream | |
 |---|---|
-| [`18d9199`](https://github.com/retropineaple/ForbiddenItlwm/commit/18d91998b36db6316d5e81ba5a972e16062ce5af) | Meteor Lake AX211 (8086:7E40, ma-b0-gf-a0, firmware 83): port CodeBH0's support (its header was taken, see above) |
-| [`2cca8c7`](https://github.com/retropineaple/ForbiddenItlwm/commit/2cca8c7e24ae9e69c552276cd2692336e39b0c77) | AWDL on the MLD API: translate the listener's context, station and Block Ack commands |
+| [`18d9199`](https://github.com/retropineaple/ForbiddenItlwm/commit/18d91998b36db6316d5e81ba5a972e16062ce5af) | Meteor Lake AX211 (8086:7E40, ma-b0-gf-a0, firmware 83): port CodeBH0's support (in part, see above) |
 | [`8099bc7`](https://github.com/retropineaple/ForbiddenItlwm/commit/8099bc73a6fe5332192f41830b8fd6b18bca58f7) | ItlIwx: isolate non-MLD paths from Meteor Lake changes and fix MLD BA/hot-path issues |
-| [`9ca8d94`](https://github.com/retropineaple/ForbiddenItlwm/commit/9ca8d9453add7996f74c60c71753c1c3c558a7d7) | ItlIwx: restore released MLD AWDL links on PHY error and reset awdlMldHearing on stop |
 
 ### AirDrop on iwm cards
 

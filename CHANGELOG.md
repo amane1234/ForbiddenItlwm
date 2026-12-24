@@ -21,6 +21,7 @@
 - **Firmware 77 for the AX200**, opt-in with `-itlwmfw77`: the version Linux and OpenBSD use now. Everything else stays on 68. Its new commands' answers are taken now (without that neither Wi-Fi nor AirDrop worked with it), and an AirDrop peer that leaves while its queue or Block Ack session is being set up has both ended before its station.
 - The BIOS transmit power limits no longer delay each start of the firmware by a second: the command's answer wasn't taken.
 - **AX201 on Comet Lake boards:** `-itlwmfw77` works for it too, with its own firmware file.
+- **AirDrop and Wi-Fi with the MLD commands** on firmware 77, opt-in with `-itlwmfw77 -itlwmmld`: upstream's Meteor Lake code for AirDrop's contexts and stations, on the AX200 and AX201. After three firmware faults the driver goes back to the older commands.
 - **The BIOS's power corrections per region** (ACPI WGDS) are sent after its transmit power limits, as Linux does. Without them the plain limits applied in every country. `ItlwmBiosPower` on the card's PCI device shows which tables the BIOS has; `-itlwmnosar` turns both off. Tahoe and Sequoia builds.
 - **Moving between access points**, opt-in with `-itlwmroam`: 802.11v requests to move are followed and answered, 802.11k neighbor lists shorten the search, and on Sequoia and Tahoe the driver moves by itself, which it didn't before because macOS names one access point per join. 802.11r isn't part of it.
 
@@ -40,7 +41,7 @@
 - **BTLEAdvFixup:** a running device search is ended before a classic Bluetooth connection (headphones that needed several clicks).
 - **Larger A-MSDUs to the router** (upstream's `-itlwmamsdutx`, on by default here; `-itlwmnoamsdu` turns it off): up to 8 packets per frame instead of 2. The fork read the router's maximum MPDU length after it was lowered to the driver's own, so it was always 3895 on 5 GHz. It now keeps the router's own value, and Wi-Fi send queues get 12 KB buffers while 12 MB of the DMA pool stays free. An HT-only router's limit is sent to the firmware as 4095 instead of 7935, and A-MSDU is only offered with firmware that supports checksum offload, both as iwlwifi. New counters: `ITLBssAmsduTx`.
 - `tw` and `tr` in `tools/compat/awdl_timeline.sh` show the width and rate AirDrop frames were sent at, from the card's block-ack reports. They came from the firmware's rate notices, which could still say 20 MHz while frames went out at 80.
-- Not ported: Meteor Lake (MLD) support, AirDrop on the older iwm cards. [docs/UPSTREAM.md](docs/UPSTREAM.md) lists every upstream commit and what became of it.
+- Not ported: Meteor Lake support (its MLD commands are, see `-itlwmmld`), AirDrop on the older iwm cards. [docs/UPSTREAM.md](docs/UPSTREAM.md) lists every upstream commit and what became of it.
 
 ## 0.7.0-beta.4
 

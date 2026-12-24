@@ -41,6 +41,7 @@ enum { IWX_FW_CTXT_ACTION_ADD=1,IWX_FW_CTXT_ACTION_MODIFY=2,IWX_FW_CTXT_ACTION_R
 enum { IWX_MAC_FILTER_IN_PROMISC=1,IWX_MAC_FILTER_IN_CONTROL_AND_MGMT=2,IWX_MAC_FILTER_ACCEPT_GRP=4,IWX_MAC_FILTER_IN_BEACON=64,IWX_MAC_FILTER_IN_PROBE_REQUEST=4096 };
 static bool awdlCoexAddrKnown=true,awdlCoexBaFilterOff=false,awdlCoexBaTxEnabled=true,awdlCoexPromiscLive=false,awdlCoexPromiscUncertain=false,awdlUnassoc=false;
 // -itlslotdiag is off in this harness; the MAC command only notes filter changes when it is on.
+static bool iwx_mld_api(const iwx_softc*){return false;}
 static bool awdlSlotDiag=false; static struct { void noteEvent(uint64_t,char,uint8_t){} } awdlSlotDiagState;
 static uint32_t awdlLowLatencySent,awdlLowLatencyBad,awdlLowLatencyErrors;static uint32_t awdlLowLatencyWanted(){return 0;}   // tests/awdl_low_latency.py
 static uint32_t awdlCoexToken=1;static unsigned awdlCoexFilter=3;
@@ -138,12 +139,12 @@ import hashlib
 # responses (added cases only).
 # Firmware 77 (-itlwmfw77): its queue, Block Ack session, key and antenna commands join the command responses, and so
 # does REDUCE_TX_POWER_CMD, which was sent but never completed; statistics notifications of version 15 on, another
-# structure, are not read for the noise (added lines only).
+# structure, are not read for the noise (added lines only). With -itlwmmld its MAC, link and station commands too.
 # The BIOS's power corrections per region (PER_CHAIN_LIMIT_OFFSET_CMD) join the command responses (one added case).
 import re
 a=s.index('iwx_rx_pkt(struct');b=s.index("\nvoid ItlIwx::",a)
 wcl_dispatch=re.sub(r'#ifndef AIRPORT_WCL\n.*?#endif\n','',s[a:b],flags=re.S)
-assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='74cc6e4ce697d15e54a0fcd1b4218cb7bcc8eb008eab9fb22d0c601e84a43e1d'
+assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='54d50b6ca861761703bb92c508b0f9c953dae641f629f55e4bd02c2e24919325'
 # iwx_rx_mpdu_mq: the next release adds only a read-only per-antenna signal tap (ITLAWDLChainRssi) after the RSSI,
 # and a read-only count of A-MSDU subframes with AWDL's BSSID inside the existing A-MSDU branch (ITLAWDLAmsduRx).
 # -itlrxdiag adds read-only counts of the frames already dropped as too short or failing hardware decryption.
@@ -206,4 +207,6 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # in the management branch; every receive check and the hand-off are unchanged).
 # AWDLPeerSequences.hpp (#68): each device's channel sequence is kept from its action frame (one call; the time of the
 # last one heard is gone; every receive check and the hand-off are unchanged).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='1c7f18fb35ba34ef952beb6bb88915243c2c86d70b53304d34dd3598d31dfbe1'
+# The MLD listener's link (-itlwmmld) counts as hearing everything on its channel (awdlCoexHearsAll), and each unicast
+# data frame is timed for its BSSID rule (iwx_mld_awdl.h).
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='32c37fd23f127d84990523083aa4834b6f034e4469421b7e80c41996cb36113c'

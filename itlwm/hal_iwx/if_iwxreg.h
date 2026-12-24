@@ -1415,6 +1415,8 @@ enum iwx_msix_ivar_for_cause {
 #define IWX_UCODE_TLV_CAPA_LQM_SUPPORT            81
 #define IWX_UCODE_TLV_CAPA_LED_CMD_SUPPORT        88
 
+#define IWX_UCODE_TLV_CAPA_MLD_API_SUPPORT		110
+#define IWX_UCODE_TLV_CAPA_STA_EXP_MFP_SUPPORT		114
 #define IWX_NUM_UCODE_TLV_CAPA 128
 
 /*
@@ -2008,6 +2010,12 @@ struct iwx_tx_queue_cfg_rsp {
 #define IWX_SYSTEM_GROUP    0x2
 #define IWX_MAC_CONF_GROUP    0x3
 #define IWX_PHY_OPS_GROUP    0x4
+/* MAC_CONF_GROUP, the MLD commands (iwx_mld_mac.h, iwx_mld_awdl.h) */
+#define IWX_MLD_MAC_CONFIG_CMD        0x08
+#define IWX_MLD_LINK_CONFIG_CMD       0x09
+#define IWX_MLD_STA_CONFIG_CMD        0x0a
+#define IWX_MLD_STA_REMOVE_CMD        0x0c
+#define IWX_MLD_STA_DISABLE_TX_CMD    0x0d
 #define IWX_PER_CHAIN_LIMIT_OFFSET_CMD    0x05 /* PHY_OPS_GROUP, ItlSar.hpp */
 #define IWX_DATA_PATH_GROUP    0x5
 #define IWX_STA_HE_CTXT_CMD    0x7

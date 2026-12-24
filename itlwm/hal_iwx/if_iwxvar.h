@@ -754,6 +754,11 @@ struct iwx_softc {
     int sc_low_latency_xtal;
     
     int sc_uhb_supported;
+    struct {
+        bool wanted;                            /* -itlwmmld */
+        bool linkPresent, linkActive, timingSet; /* the Wi-Fi station's link, on the MLD commands only */
+        uint32_t faultsBefore;                  /* firmware faults counted when they were switched on */
+    } sc_mld;
     IwxFw77::Held sc_fw_held;   /* what firmware 77 must be told to give up, empty with older firmware */
     uint16_t sc_amsdu_size;     /* the firmware's A-MSDU limit for the router's station, 0 = none */
     uint16_t sc_amsdu_tids;     /* TIDs it enabled A-MSDU on */

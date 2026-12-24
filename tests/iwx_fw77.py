@@ -152,6 +152,7 @@ struct ItlIwx {
     int iwx_send_cmd_pdu_status(iwx_softc *, uint32_t, uint16_t, const void *, uint32_t *);
     static int iwx_set_key(ieee80211com *, ieee80211_node *, ieee80211_key *);
     static void iwx_delete_key(ieee80211com *, ieee80211_node *, ieee80211_key *);
+    int awdlMldCommand(iwx_softc *, uint32_t, uint32_t, uint16_t, const void *, uint32_t *) { assert(false); return 0; }
     int iwx_flush_sta_tids(iwx_softc *, int, uint16_t) { fw.seen.push_back(0x1e); return 0; }
     uint32_t answer = 0;
     int iwx_send_cmd_status(iwx_softc *sc, iwx_host_cmd *cmd, uint32_t *status) {
@@ -226,6 +227,9 @@ struct ItlIwx {
     }
 };
 // DATA_PATH
+// not on the MLD commands (tests/iwx_mld_station.py)
+static bool awdlMldIsOldCommand(uint32_t) { return true; }
+static bool iwx_mld_api(const iwx_softc *) { return false; }
 int ItlIwx::iwx_send_cmd(iwx_softc *sc, iwx_host_cmd *hcmd)
 {
 // TRANSLATION

@@ -127,6 +127,7 @@ extern bool itlAWDLDefaults();
 #include <ItlAmsduTx.hpp>
 #include <BssAmsdu.hpp>
 #include <ItlSar.hpp>
+#include "iwx_mld_awdl.h"
 #include <ItlHeCaps.hpp>
 #include <ItlTxLimit.hpp>
 #include <net/if_llc.h>
@@ -1961,6 +1962,19 @@ iwx_data_path_cmd(const struct iwx_softc *sc, uint8_t cmd)
     }
     return false;
 }
+
+// Contexts and stations by the MLD commands: -itlwmmld, with a firmware 77 running (iwx_fw77.h).
+static bool
+iwx_mld_api(const struct iwx_softc *sc)
+{
+    return sc->sc_mld.wanted &&
+        isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_MLD_API_SUPPORT) &&
+        isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA) &&
+        isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD) &&
+        iwx_data_path_cmd(sc, IWX_MLD_SCD_QUEUE_CONFIG) && iwx_data_path_cmd(sc, IWX_MLD_RX_BAID_CONFIG) &&
+        iwx_data_path_cmd(sc, IWX_MLD_SEC_KEY);
+}
+static void awdlMldResetHearing();
 
 uint8_t ItlIwx::
 iwx_lookup_notif_ver(struct iwx_softc *sc, uint8_t grp, uint8_t cmd)
@@ -4788,6 +4802,14 @@ iwx_stop_device(struct iwx_softc *sc)
     iwx_disable_interrupts(sc);
     sc->sc_flags &= ~IWX_FLAG_USE_ICT;
     sc->sc_fw_held.clear();
+    if (iwx_mld_api(sc) && itlFwFaultRestarts - sc->sc_mld.faultsBefore >= 3) {
+        // -itlwmmld: three faults with these commands since the driver started, so the older ones from here on.
+        sc->sc_mld.wanted = false;
+        sc->sc_pcitag->setProperty("ItlwmMld", "off after three firmware faults");
+        XYLog("%s: three firmware faults with the MLD commands, back to the older ones\n", DEVNAME(sc));
+    }
+    sc->sc_mld.linkPresent = sc->sc_mld.linkActive = sc->sc_mld.timingSet = false;
+    awdlMldResetHearing();
     
     iwx_disable_rx_dma(sc);
 #ifndef AIRPORT_VTD
@@ -8379,6 +8401,24 @@ static bool awdlCoexSameChannelProbeWanted(struct iwx_softc *sc, uint64_t now)
 // (not frames released later from a reorder buffer).
 static bool awdlRxMacMaskValid;
 static uint8_t awdlRxMacMask;
+// AWDL's contexts on the MLD API (iwx_mld_awdl.h). The state is this firmware generation's; one operation runs at a
+// time, since each of its commands sleeps in the gate.
+static iwx_mld_awdl::State awdlMld;
+static int awdlMldGen = -1;
+static bool awdlMldBusy;
+static uint32_t awdlMldCommands, awdlMldErrors, awdlMldRefused, awdlMldBssidChanges, awdlMldPhyMoves;
+static uint32_t awdlMldLastError, awdlMldLastErrorCommand;
+
+static void awdlMldNoteData()
+{
+    awdlMld.dataUS = awdlUptimeUS();
+}
+// On the MLD API the listener is never promiscuous, but its filter passes every management and control frame on
+// its channel, so what it hears is kept from the station exactly as promiscuous receive is.
+static bool awdlMldHearing;
+static inline bool awdlCoexHearsAll() { return awdlCoexPromiscLive || awdlCoexPromiscUncertain || awdlMldHearing; }
+static void awdlMldResetHearing() { awdlMldHearing = false; }
+
 
 // With promiscuous receive (or a filter state the firmware may hold), a frame is the listener's if the firmware's
 // MAC mask names the listener and not the station, or if it came in on the listener's channel while the station is
@@ -8387,7 +8427,7 @@ static uint8_t awdlRxMacMask;
 static bool awdlCoexListenerFrame(struct ieee80211com *ic, bool chanValid, unsigned chan, bool maskValid,
                                   uint8_t mask)
 {
-    if (!awdlCoexProbe || !(awdlCoexPromiscLive || awdlCoexPromiscUncertain))
+    if (!awdlCoexProbe || !awdlCoexHearsAll())
         return false;
     struct iwx_node *stationNode = (struct iwx_node *)ic->ic_bss;
     const unsigned stationChannel = stationNode && stationNode->in_phyctxt && stationNode->in_phyctxt->channel ?
@@ -9312,6 +9352,14 @@ static void awdlCoexPublish()
             }
             root->setProperty("ITLAWDLCoexGroupFailed", awdlCoexGroupFailed, 32);
             root->setProperty("ITLAWDLCoexPromiscLive", awdlCoexPromiscLive);
+            if (awdlMldGen >= 0) {
+                char mld[200];
+                snprintf(mld, sizeof(mld), "commands %u errors %u (last 0x%x: %u) refused %u, links %u/%u/%u, "
+                         "BSSID %u (changed %u), PHY moves %u", awdlMldCommands, awdlMldErrors, awdlMldLastErrorCommand,
+                         awdlMldLastError, awdlMldRefused, awdlMld.macs[1].active, awdlMld.macs[2].active,
+                         awdlMld.macs[3].active, awdlMld.bssid, awdlMldBssidChanges, awdlMldPhyMoves);
+                root->setProperty("ITLAWDLMld", mld);
+            }
             root->setProperty("ITLAWDLCoexPromiscDropped", awdlCoexPromiscDropped, 32);
             {
                 char early[96];
@@ -13133,6 +13181,9 @@ awdlCoexBaHandle(struct iwx_softc *sc)
     awdlCoexStationTest(sc);
     if (gen != sc->sc_generation)
         return;
+    awdlMldBssidStep(sc);
+    if (gen != sc->sc_generation || !awdlCoexAdded)
+        return;
     const uint32_t tok = awdlCoexToken;
     auto stillOurs = [&]() { return gen == sc->sc_generation && tok == awdlCoexToken && awdlCoexAdded &&
                                     awdlCoexBaFailedGen != gen; };
@@ -14543,6 +14594,7 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
             if (dataLen >= 24 && awdlCoexAddrKnown && ItlAWDL::sameAddress(cf + 4, awdlCoexAddr))
                 ++awdlCoexDataRxTid[(cf[0] & 0xf0) == 0x80 && dataLen >= 26 && (cf[24] & 0x0f) < 8 ? cf[24] & 7 : 8];
             if (!(cf[4] & 1)) {
+                awdlMldNoteData();
                 if (cf[1] & 0x08)
                     ++awdlCoexDataRxRetry;
                 ++awdlCoexRxModulation[(uint32_t(rate_n_flags) & IWX_RATE_MCS_MOD_TYPE_MSK) >> IWX_RATE_MCS_MOD_TYPE_POS];
@@ -14648,7 +14700,7 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
         itlScanDiag.noteHeard(unsigned(chanidx), scanFrame, mbuf_len(m));
 #endif
     if (scanResult && ((awdlSchedCh6 && awdlSchedCh6Added && chanValid && unsigned(chanidx) == kAwdlSchedCh6Channel) ||
-                       (awdlCoexProbe && (awdlCoexPromiscLive || awdlCoexPromiscUncertain))))
+                       (awdlCoexProbe && awdlCoexHearsAll())))
         ++awdlScanFramesPassed;
     // channel 6's handle is always promiscuous. What it hears on 6 goes no further than the AWDL
     // hand-off above, unless the station itself is on 6.
@@ -14666,7 +14718,7 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
     // further than the AWDL hand-off above, whatever its length. A frame is the listener's if the firmware's
     // MAC mask names the listener and not the station, or if it came in on the listener's channel while the
     // station is on another. A frame with neither usable is counted and left to the station.
-    if (!scanResult && awdlCoexProbe && (awdlCoexPromiscLive || awdlCoexPromiscUncertain)) {
+    if (!scanResult && awdlCoexProbe && awdlCoexHearsAll()) {
         if (awdlCoexListenerFrame(ic, chanValid, unsigned(chanidx), awdlRxMacMaskValid, awdlRxMacMask)) {
             ++awdlCoexPromiscDropped;
             mbuf_freem(m);
@@ -16443,9 +16495,455 @@ iwx_rx_bmiss(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
     
 }
 
+static void iwx_build_he_sta(const struct ieee80211_node *, struct iwx_he_sta_context_cmd *);
+
+// The Wi-Fi station on the MLD commands (-itlwmmld), from upstream's Meteor Lake support (18d9199): MAC_CONFIG,
+// LINK_CONFIG and STA_CONFIG in place of MAC_CONTEXT, BINDING and ADD_STA, in iwlwifi's order. Queues, Block Ack
+// sessions and keys are firmware 77's own commands either way (iwx_fw77.h).
+int ItlIwx::
+iwx_mld_send_mac(struct iwx_softc *sc, uint8_t opcode, uint16_t length, const void *data, const char *stage)
+{
+    const int err = iwx_send_cmd_pdu(sc, iwx_cmd_id(opcode, IWX_MAC_CONF_GROUP, 0), 0, length, data);
+    if (err)
+        XYLog("%s: MLD command %s failed (error %d)\n", DEVNAME(sc), stage, err);
+    return err;
+}
+
+int ItlIwx::
+iwx_mld_mac_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action, int assoc)
+{
+    if (sc->sc_ic.ic_opmode != IEEE80211_M_STA || in->in_id != 0)
+        return EOPNOTSUPP;
+    if (action == IWX_FW_CTXT_ACTION_ADD && (sc->sc_flags & IWX_FLAG_MAC_ACTIVE))
+        return 0;
+    if (action == IWX_FW_CTXT_ACTION_REMOVE && !(sc->sc_flags & IWX_FLAG_MAC_ACTIVE))
+        return 0;
+    // Version 1 (firmware 77) and 2 differ in what an access point fills in; a station's bytes are the same.
+    const uint8_t version = iwx_lookup_cmd_ver(sc, IWX_MAC_CONF_GROUP, IWX_MLD_MAC_CONFIG_CMD);
+    if (version != 1 && version != 2)
+        return EOPNOTSUPP;
+    if (action == IWX_FW_CTXT_ACTION_REMOVE && sc->sc_mld.linkPresent) {
+        int err = iwx_mld_link_cmd(sc, in, IWX_FW_CTXT_ACTION_REMOVE);
+        if (err) {
+            // What the firmware still holds isn't known: start it again (HW_ERR would leave Wi-Fi stopped).
+            itlFwNoteRestart(7);
+            task_add(systq, &sc->init_task);
+            return err;
+        }
+    }
+    struct iwx_mld_mac_v2 cmd;
+    const auto ni = &in->in_ni;
+    const bool associated = assoc && ni->ni_associd && ni->ni_dtimperiod;
+    if (!iwx_mld_build_mac(&cmd, in->in_id, action, IWX_FW_MAC_TYPE_BSS_STA, sc->sc_ic.ic_myaddr, associated,
+                           ni->ni_associd, (ni->ni_flags & IEEE80211_NODE_HE) != 0))
+        return EINVAL;
+    int err = iwx_mld_send_mac(sc, IWX_MLD_MAC_CONFIG_CMD, sizeof(cmd), &cmd, "MAC");
+    if (!err && action == IWX_FW_CTXT_ACTION_MODIFY && sc->sc_mld.linkActive)
+        err = iwx_mld_link_cmd(sc, in, IWX_FW_CTXT_ACTION_MODIFY);
+    return err;
+}
+
+int ItlIwx::
+iwx_mld_link_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action)
+{
+    if (in->in_id != 0 || action < IWX_FW_CTXT_ACTION_ADD ||
+        action > IWX_FW_CTXT_ACTION_REMOVE ||
+        (action != IWX_FW_CTXT_ACTION_REMOVE && !in->in_phyctxt))
+        return EINVAL;
+    uint8_t ver = iwx_lookup_cmd_ver(sc, IWX_MAC_CONF_GROUP, IWX_MLD_LINK_CONFIG_CMD);
+    if (ver != 1 && ver != IWX_FW_CMD_VER_UNKNOWN)
+        return EOPNOTSUPP;
+    if (action == IWX_FW_CTXT_ACTION_MODIFY && !sc->sc_mld.linkPresent)
+        return ENOENT;
+    struct iwx_mld_link_v1 cmd = {};
+    struct iwx_mac_ctx_cmd legacy = {};
+    const auto ni = &in->in_ni;
+    cmd.link_id = htole32(in->in_id);
+    cmd.mac_id = htole32(in->in_id);
+    cmd.phy_id = htole32(in->in_phyctxt ? in->in_phyctxt->id : UINT32_MAX);
+    if (action == IWX_FW_CTXT_ACTION_REMOVE) {
+        return iwx_mld_apply_link(cmd, action, false,
+            sc->sc_mld.linkPresent, sc->sc_mld.linkActive, sc->sc_mld.timingSet,
+            [&](const struct iwx_mld_link_v1 &wire) -> int {
+                return iwx_mld_send_mac(sc, IWX_MLD_LINK_CONFIG_CMD, sizeof(wire), &wire,
+                    le32toh(wire.action) == IWX_FW_CTXT_ACTION_REMOVE ?
+                        "mld-link-remove" : "mld-link-deactivate");
+            });
+    }
+    IEEE80211_ADDR_COPY(cmd.local_addr, sc->sc_ic.ic_myaddr);
+    iwx_mac_ctxt_cmd_common(sc, in, &legacy, IWX_FW_CTXT_ACTION_MODIFY);
+    uint32_t cck, ofdm;
+    iwx_mld_basic_rates(ni->ni_rates.rs_rates, ni->ni_rates.rs_nrates, &cck, &ofdm);
+    cmd.cck_rates = htole32(cck);
+    cmd.ofdm_rates = htole32(ofdm);
+    cmd.preamble = htole32(le32toh(legacy.cck_short_preamble) != 0);
+    cmd.slot = htole32(le32toh(legacy.short_slot) != 0);
+    uint32_t protection = le32toh(legacy.protection_flags), flags = 0;
+    if (protection & IWX_MAC_PROT_FLG_TGG_PROTECT) flags |= 1U << 0;
+    if (protection & IWX_MAC_PROT_FLG_HT_PROT) flags |= 1U << 1;
+    if (protection & IWX_MAC_PROT_FLG_FAT_PROT) flags |= 1U << 2;
+    if (protection & IWX_MAC_PROT_FLG_SELF_CTS_EN) flags |= 1U << 3;
+    cmd.protection = htole32(flags);
+    cmd.qos = legacy.qos_flags;
+    static_assert(sizeof(cmd.ac) == sizeof(legacy.ac), "MLD EDCA ABI");
+    memcpy(cmd.ac, legacy.ac, sizeof(cmd.ac));
+    cmd.bi = htole32(ni->ni_intval);
+    cmd.dtim = htole32(ni->ni_intval * ni->ni_dtimperiod);
+    if ((ni->ni_flags & IEEE80211_NODE_HE) && ni->ni_associd) {
+        struct iwx_he_sta_context_cmd he;
+        iwx_build_he_sta(ni, &he);
+        cmd.htc_ext = he.htc_trig_based_pkt_ext;
+        cmd.ecwmin = he.rand_alloc_ecwmin;
+        cmd.ecwmax = he.rand_alloc_ecwmax;
+        cmd.rts = he.frame_time_rts_th;
+        cmd.bss_color = he.bss_color;
+        memcpy(cmd.trig, he.trig_based_txf, sizeof(cmd.trig));
+        uint32_t he_flags = le32toh(he.flags);
+        cmd.flags_mask = htole32(3);
+        cmd.flags = htole32(((he_flags & IWX_HE_BSS_COLOR_DIS) ? 1 : 0) |
+            ((he_flags & IWX_HE_MU_EDCA_CW) ? 2 : 0));
+        cmd.modify_mask = htole32(IWX_MLD_MODIFY_HE);
+    }
+    int err = iwx_mld_apply_link(cmd, action, ni->ni_associd && ni->ni_dtimperiod,
+        sc->sc_mld.linkPresent, sc->sc_mld.linkActive, sc->sc_mld.timingSet,
+        [&](const struct iwx_mld_link_v1 &wire) -> int {
+            uint32_t act = le32toh(wire.action), mask = le32toh(wire.modify_mask);
+            const char *stage = act == IWX_FW_CTXT_ACTION_ADD ? "mld-link-add" :
+                act == IWX_FW_CTXT_ACTION_REMOVE ? "mld-link-remove" :
+                (mask & IWX_MLD_MODIFY_ACTIVE) ?
+                    (le32toh(wire.active) ? "mld-link-activate" : "mld-link-deactivate") :
+                    "mld-link-configure";
+            return iwx_mld_send_mac(sc, IWX_MLD_LINK_CONFIG_CMD, sizeof(wire), &wire, stage);
+        });
+    if (err && action == IWX_FW_CTXT_ACTION_ADD && sc->sc_mld.linkPresent) {
+        /* A failed rollback leaves firmware ownership ambiguous. Reset before
+         * another MAC/link ADD can reuse the single-link resource IDs.
+         */
+        itlFwNoteRestart(7);
+        task_add(systq, &sc->init_task);
+    }
+    return err;
+}
+
+// Following a channel switch: the PHY context can't change under an active link, so the station's lets go of it first
+// and comes back after, as iwlwifi does. On the older commands nothing is needed.
+int ItlIwx::
+iwx_mld_link_release(struct iwx_softc *sc, struct iwx_node *in)
+{
+    if (!iwx_mld_api(sc) || !sc->sc_mld.linkActive || !in->in_phyctxt)
+        return 0;
+    struct iwx_mld_link_v1 cmd = {};
+    cmd.action = htole32(IWX_FW_CTXT_ACTION_MODIFY);
+    cmd.link_id = cmd.mac_id = htole32(in->in_id);
+    cmd.phy_id = htole32(in->in_phyctxt->id);
+    IEEE80211_ADDR_COPY(cmd.local_addr, sc->sc_ic.ic_myaddr);
+    cmd.modify_mask = htole32(IWX_MLD_MODIFY_ACTIVE);
+    const int err = iwx_mld_send_mac(sc, IWX_MLD_LINK_CONFIG_CMD, sizeof(cmd), &cmd, "link release");
+    if (!err)
+        sc->sc_mld.linkActive = sc->sc_mld.timingSet = false;
+    return err;
+}
+
+int ItlIwx::
+iwx_mld_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
+{
+    if (!sc->sc_mld.linkPresent || !sc->sc_mld.linkActive ||
+        sc->sc_ic.ic_opmode != IEEE80211_M_STA)
+        return EINVAL;
+    if (!update && (sc->sc_flags & IWX_FLAG_STA_ACTIVE))
+        return 0;
+    uint8_t ver = iwx_lookup_cmd_ver(sc, IWX_MAC_CONF_GROUP, IWX_MLD_STA_CONFIG_CMD);
+    if (ver != 1 && ver != IWX_FW_CMD_VER_UNKNOWN)
+        return EOPNOTSUPP;
+    struct iwx_mld_sta_v1 cmd = {};
+    const auto ni = &in->in_ni;
+    cmd.sta_id = htole32(IWX_STATION_ID);
+    cmd.link_id = htole32(in->in_id);
+    IEEE80211_ADDR_COPY(cmd.peer_mld, in->in_macaddr);
+    IEEE80211_ADDR_COPY(cmd.peer_link, in->in_macaddr);
+    cmd.assoc_id = htole32(ni->ni_associd & 0x3fff);
+    if (isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_STA_EXP_MFP_SUPPORT))
+        cmd.mfp = htole32((ni->ni_flags & IEEE80211_NODE_MFP) ||
+            !ni->ni_port_valid);
+    cmd.mimo = htole32(iwx_mimo_enabled(sc) && ni->ni_rx_nss > 1);
+    if (ni->ni_flags & (IEEE80211_NODE_HT | IEEE80211_NODE_VHT | IEEE80211_NODE_HE)) {
+        uint32_t max_size = ni->ni_ampdu_param & IEEE80211_AMPDU_PARAM_LE;
+        if (ni->ni_flags & (IEEE80211_NODE_VHT | IEEE80211_NODE_HE))
+            max_size = (ni->ni_vhtcaps & IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK) >>
+                IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT;
+        if (ni->ni_flags & IEEE80211_NODE_HE)   // as iwx_add_sta_cmd()
+            max_size += u8_get_bits(ni->ni_he_cap_elem.mac_cap_info[3], IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_MASK);
+        cmd.max_size = htole32(MIN(max_size, IWX_STA_FLG_MAX_AGG_SIZE_4M >> IWX_STA_FLG_MAX_AGG_SIZE_SHIFT));
+        cmd.spacing = htole32((ni->ni_ampdu_param & IEEE80211_AMPDU_PARAM_SS) >> 2);
+    }
+    if (ni->ni_flags & IEEE80211_NODE_HE) {
+        struct iwx_he_sta_context_cmd he;
+        iwx_build_he_sta(ni, &he);
+        memset(cmd.pkt_ext, 7, sizeof(cmd.pkt_ext));
+        for (unsigned n = 0; n < 2; n++)
+            memcpy(cmd.pkt_ext[n], he.pkt_ext[n], sizeof(he.pkt_ext[n]));
+        cmd.htc = he.htc_flags;
+        cmd.ack_enabled = htole32((le32toh(he.flags) & IWX_HE_ACK_ENABLED) != 0);
+    }
+    int err = iwx_mld_send_mac(sc, IWX_MLD_STA_CONFIG_CMD, sizeof(cmd), &cmd, "station");
+    if (!err) sc->sc_flags |= IWX_FLAG_STA_ACTIVE;
+    return err;
+}
+
+// The firmware scans for a MAC and link that exist: added here, still without a PHY context.
+int ItlIwx::
+iwx_mld_scan_link(struct iwx_softc *sc, int bgscan)
+{
+    auto in = (struct iwx_node *)sc->sc_ic.ic_bss;
+    if (!in)
+        return EAGAIN;
+    if (!(sc->sc_flags & IWX_FLAG_MAC_ACTIVE)) {
+        if (bgscan)
+            return EAGAIN;
+        const int err = iwx_mld_mac_cmd(sc, in, IWX_FW_CTXT_ACTION_ADD, 0);
+        if (err)
+            return err;
+        sc->sc_flags |= IWX_FLAG_MAC_ACTIVE;
+    }
+    struct iwx_mld_link_v1 link = {};
+    link.link_id = link.mac_id = htole32(in->in_id);
+    IEEE80211_ADDR_COPY(link.local_addr, sc->sc_ic.ic_myaddr);
+    return iwx_mld_add_link_inactive(link, sc->sc_mld.linkPresent, sc->sc_mld.linkActive, sc->sc_mld.timingSet,
+        [&](const struct iwx_mld_link_v1 &cmd) -> int {
+            return iwx_mld_send_mac(sc, IWX_MLD_LINK_CONFIG_CMD, sizeof(cmd), &cmd, "link for a scan");
+        });
+}
+
+int ItlIwx::
+awdlMldLock(struct iwx_softc *sc)
+{
+    const int gen = sc->sc_generation;
+    AbsoluteTime deadline;
+    clock_interval_to_deadline(5, kSecondScale, reinterpret_cast<uint64_t *>(&deadline));
+    while (awdlMldBusy) {
+        const int result = getMainCommandGate()->commandSleep(&awdlMldBusy, deadline, THREAD_UNINT);
+        if (gen != sc->sc_generation)
+            return ENXIO;
+        if (result != THREAD_AWAKENED && awdlMldBusy)
+            return ETIMEDOUT;
+    }
+    awdlMldBusy = true;
+    if (awdlMldGen != gen) {      // the firmware restarted: it holds none of this any more
+        awdlMld.reset();
+        awdlMldGen = gen;
+    }
+    awdlMldHearing = true;        // its link may start while this operation sleeps
+    return 0;
+}
+
+void ItlIwx::
+awdlMldUnlock(struct iwx_softc *sc)
+{
+    awdlMldHearing = awdlMldGen == sc->sc_generation && awdlMld.macs[kAwdlCoexMacId].active;
+    awdlMldBusy = false;
+    getMainCommandGate()->commandWakeup(&awdlMldBusy);
+}
+
+int ItlIwx::
+awdlMldSend(struct iwx_softc *sc, uint8_t group, uint8_t opcode, const void *data, uint16_t length)
+{
+    const uint32_t id = iwx_cmd_id(opcode, group, 0);
+    if (awdlMldGen != sc->sc_generation)
+        return ENXIO;       // restarted half way: the rest of this operation isn't for the new firmware
+    ++awdlMldCommands;
+    const int err = iwx_send_cmd_pdu(sc, id, 0, length, data);
+    if (err) {
+        ++awdlMldErrors;
+        awdlMldLastError = uint32_t(err);
+        awdlMldLastErrorCommand = id;
+        XYLog("AWDL on MLD: command %02x.%02x refused (%d)\n", group, opcode, err);
+    }
+    return err;
+}
+
+// What a PHY context is tuned to, as a link needs to know it.
+static iwx_mld_awdl::Channel
+awdlMldChannel(struct iwx_softc *sc, uint32_t phy)
+{
+    iwx_mld_awdl::Channel c = {true, false};
+    if (phy >= nitems(sc->sc_phyctxt) || !sc->sc_phyctxt[phy].channel)
+        return c;
+    c.band5 = !IEEE80211_IS_CHAN_2GHZ(sc->sc_phyctxt[phy].channel);
+    const struct ieee80211_node *ni = sc->sc_ic.ic_bss;
+    if (phy == uint32_t(kAwdlCoexPhyId))
+        c.wide = awdlCoexOwnWidth > 20;
+    else if (phy == 0)
+        c.wide = ni && (ni->ni_chw == IEEE80211_CHAN_WIDTH_40 || ni->ni_chw == IEEE80211_CHAN_WIDTH_80 ||
+                        ni->ni_chw == IEEE80211_CHAN_WIDTH_160);
+    return c;
+}
+
+static inline bool
+awdlMldIsOldCommand(uint32_t id)
+{
+    switch (id) {
+        case IWX_MAC_CONTEXT_CMD:
+        case IWX_BINDING_CONTEXT_CMD:
+        case IWX_ADD_STA:
+        case IWX_REMOVE_STA:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// One of the older context and station commands, from AWDL's code. `status` gets what the older firmware would have
+// answered. The Wi-Fi station's own commands never come here: its functions build the MLD ones themselves.
+int ItlIwx::
+awdlMldCommand(struct iwx_softc *sc, uint32_t id, uint32_t flags, uint16_t length, const void *data, uint32_t *status)
+{
+    if (!getMainWorkLoop()->inGate()) {
+        struct Request { iwx_softc *sc; uint32_t id, flags; uint16_t length; const void *data; uint32_t *status; }
+            request = {sc, id, flags, length, data, status};
+        return getMainCommandGate()->runAction(
+            [](OSObject *, void *arg0, void *arg1, void *, void *) -> IOReturn {
+                auto q = static_cast<Request *>(arg1);
+                return static_cast<ItlIwx *>(arg0)->awdlMldCommand(q->sc, q->id, q->flags, q->length, q->data, q->status);
+            }, this, &request);
+    }
+    const auto send = [&](uint8_t group, uint8_t opcode, const void *body, uint16_t bodyLength) {
+        return awdlMldSend(sc, group, opcode, body, bodyLength);
+    };
+    const auto *sta = static_cast<const struct iwx_add_sta_cmd *>(data);
+    if (id == IWX_ADD_STA && length == sizeof(*sta) && sta->add_modify == IWX_STA_MODE_MODIFY &&
+        (le32toh(sta->station_flags_msk) & IWX_STA_FLG_DISABLE_TX)) {
+        // Pausing a peer: alone among these it may be asynchronous, and it changes nothing kept here.
+        if (awdlMldGen != sc->sc_generation || sta->sta_id >= iwx_mld_awdl::kStations || !awdlMld.staMac[sta->sta_id])
+            return EINVAL;
+        const uint32_t pause[2] = {htole32(uint32_t(sta->sta_id)),
+                                   htole32((le32toh(sta->station_flags) & IWX_STA_FLG_DISABLE_TX) ? 1U : 0U)};
+        const int err = iwx_send_cmd_pdu(sc, iwx_cmd_id(iwx_mld_awdl::kStaDisableTx, IWX_MAC_CONF_GROUP, 0), flags,
+                                         sizeof(pause), pause);
+        if (status)
+            *status = IWX_ADD_STA_SUCCESS;
+        return err;
+    }
+    if (flags & IWX_CMD_ASYNC)
+        return EINVAL;
+    int err = awdlMldLock(sc);
+    if (err)
+        return err;
+    if (id == IWX_MAC_CONTEXT_CMD && length == sizeof(struct iwx_mac_ctx_cmd)) {
+        const auto *mac = static_cast<const struct iwx_mac_ctx_cmd *>(data);
+        iwx_mld_awdl::OldMac old = {};
+        old.id = le32toh(mac->id_and_color) & 0xff;
+        old.action = le32toh(mac->action);
+        old.type = le32toh(mac->mac_type);
+        old.filter = le32toh(mac->filter_flags);
+        old.cck = le32toh(mac->cck_rates);
+        old.ofdm = le32toh(mac->ofdm_rates);
+        IEEE80211_ADDR_COPY(old.addr, mac->node_addr);
+        old.edcaSet = le32toh(mac->qos_flags) & IWX_MAC_QOS_FLG_UPDATE_EDCA;
+        for (unsigned ac = 0; old.edcaSet && ac < ItlAWDL::kEdcaClasses; ++ac)
+            old.edca[ac] = {le16toh(mac->ac[ac].cw_min), le16toh(mac->ac[ac].cw_max), mac->ac[ac].aifsn,
+                            le16toh(mac->ac[ac].edca_txop)};
+        const uint32_t phy = old.id < iwx_mld_awdl::kMacs && awdlMld.macs[old.id].active ? awdlMld.macs[old.id].phy :
+            old.id == kAwdlSchedCh6MacId ? uint32_t(kAwdlSchedCh6PhyId) : uint32_t(kAwdlCoexPhyId);
+        err = iwx_mld_awdl::macContext(awdlMld, old, awdlMldChannel(sc, phy), EINVAL, send);
+    } else if (id == IWX_BINDING_CONTEXT_CMD && length == sizeof(struct iwx_binding_cmd)) {
+        const auto *bind = static_cast<const struct iwx_binding_cmd *>(data);
+        const uint32_t phy = le32toh(bind->phy) & 0xff;
+        uint32_t listed = 0;
+        if (le32toh(bind->action) != IWX_FW_CTXT_ACTION_REMOVE) {
+            for (unsigned i = 0; i < IWX_MAX_MACS_IN_BINDING; ++i) {
+                const uint32_t mac = le32toh(bind->macs[i]);
+                if (mac != IWX_FW_CTXT_INVALID && (mac & 0xff) < iwx_mld_awdl::kMacs)
+                    listed |= 1U << (mac & 0xff);
+            }
+        }
+        err = iwx_mld_awdl::binding(awdlMld, phy, listed, awdlMldChannel(sc, phy), send);
+        if (status)
+            *status = 0;
+    } else if (id == IWX_REMOVE_STA && length == sizeof(struct iwx_rm_sta_cmd)) {
+        const unsigned station = static_cast<const struct iwx_rm_sta_cmd *>(data)->sta_id;
+        // Its queues are removed in the firmware only: the caller owns the rings, and frees them once this worked.
+        const auto removeQueues = [&](unsigned owner) -> int {
+            return iwx_fw_station_release(sc, owner);
+        };
+        err = iwx_mld_awdl::stationRemove(awdlMld, station, EINVAL, removeQueues, send);
+    } else if (id == IWX_ADD_STA && length == sizeof(*sta)) {
+        const unsigned station = sta->sta_id;
+        uint32_t answer = IWX_ADD_STA_SUCCESS;
+        if (sta->add_modify != IWX_STA_MODE_MODIFY) {
+            iwx_mld_awdl::OldStation old = {};
+            old.id = station;
+            old.mac = le32toh(sta->mac_id_n_color) & 0xff;
+            old.peer = sta->station_type == IWX_STA_LINK;
+            IEEE80211_ADDR_COPY(old.addr, sta->addr);
+            old.twoStreams = (le32toh(sta->station_flags) & IWX_STA_FLG_MIMO_EN_MSK) != 0;
+            old.mfp = isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_STA_EXP_MFP_SUPPORT);
+            err = iwx_mld_awdl::stationAdd(awdlMld, old, EINVAL, send);
+        } else if (sta->modify_mask == IWX_STA_MODIFY_ADD_BA_TID) {
+            struct iwx_mld_rx_baid_cfg_cmd open;
+            uint32_t baid = IWX_MLD_BAID_INVALID;
+            if (!iwx_mld_awdl::receiveSessionBuild(awdlMld, station, sta->add_immediate_ba_tid,
+                                                   le16toh(sta->add_immediate_ba_ssn), le16toh(sta->rx_ba_window), &open)) {
+                err = EINVAL;
+            } else {
+                const int gen = sc->sc_generation;
+                ++awdlMldCommands;
+                err = iwx_send_cmd_pdu_status(sc, IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_RX_BAID_CONFIG),
+                                              sizeof(open), &open, &baid);
+                if (!err && gen != sc->sc_generation)
+                    err = ENXIO;
+                if (err) {
+                    ++awdlMldErrors;
+                    awdlMldLastError = uint32_t(err);
+                    awdlMldLastErrorCommand = IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_RX_BAID_CONFIG);
+                } else if (baid >= IWX_MLD_BAID_MAX) {
+                    answer = IWX_ADD_STA_IMMEDIATE_BA_FAILURE;      // no room for another session
+                } else {
+                    iwx_mld_awdl::receiveSessionAdded(awdlMld, station, sta->add_immediate_ba_tid, awdlUptimeUS());
+                    answer = IWX_ADD_STA_SUCCESS | IWX_ADD_STA_BAID_VALID_MASK | (baid << IWX_ADD_STA_BAID_SHIFT);
+                }
+            }
+        } else if (sta->modify_mask == IWX_STA_MODIFY_REMOVE_BA_TID) {
+            err = iwx_mld_awdl::receiveSessionRemove(awdlMld, station, sta->remove_immediate_ba_tid, EINVAL, send);
+        } else if (sta->modify_mask != IWX_STA_MODIFY_TID_DISABLE_TX) {   // a TID needs no opening here
+            err = EOPNOTSUPP;
+        }
+        if (status)
+            *status = answer;
+    } else {
+        err = EOPNOTSUPP;
+    }
+    if (err == EINVAL || err == EOPNOTSUPP) {
+        ++awdlMldRefused;
+        XYLog("AWDL on MLD: command 0x%x has no meaning here (%d)\n", id, err);
+    }
+    awdlMldUnlock(sc);
+    return err;
+}
+
+// The AWDL BSSID goes on the listener's link while a peer's receive session carries data, and off again after
+// (iwx_mld_awdl.h says why). From the Block Ack task.
+void ItlIwx::
+awdlMldBssidStep(struct iwx_softc *sc)
+{
+    if (!iwx_mld_api(sc) || awdlMldBusy || awdlMldGen != sc->sc_generation)
+        return;
+    const bool want = iwx_mld_awdl::wantBssid(awdlMld, awdlUptimeUS());
+    if (want == awdlMld.bssid || !awdlMld.macs[kAwdlCoexMacId].active || awdlMldLock(sc))
+        return;
+    const uint32_t phy = awdlMld.macs[kAwdlCoexMacId].phy;
+    const int err = iwx_mld_awdl::setBssid(awdlMld, kAwdlCoexMacId, want, awdlMldChannel(sc, phy),
+        [&](uint8_t group, uint8_t opcode, const void *body, uint16_t length) {
+            return awdlMldSend(sc, group, opcode, body, length);
+        });
+    if (!err)
+        ++awdlMldBssidChanges;
+    awdlMldUnlock(sc);
+}
+
 int ItlIwx::
 iwx_binding_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action)
 {
+    if (iwx_mld_api(sc)) return iwx_mld_link_cmd(sc, in, action);
     struct iwx_binding_cmd cmd;
     struct iwx_phy_ctxt *phyctxt = in->in_phyctxt;
     uint32_t mac_id = IWX_FW_CMD_ID_AND_COLOR(in->in_id, in->in_color);
@@ -16657,10 +17155,55 @@ iwx_phy_ctxt_cmd_v3(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
     // Version 4 has the same layout, but the antennas go in a command of their own, once the context is there.
     const uint32_t rxChains = cmd.rxchain_info;
     cmd.rxchain_info = 0;
-    const int err = iwx_send_cmd_pdu(sc, IWX_PHY_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+    int err = 0;
+    // A PHY context can't change under an active link: AWDL's on this one let go of it, then come back. The
+    // command is built already, since these waits can change what it was built from.
+    const iwx_mld_awdl::Channel linkChannel = {cmd.ci.band == IWX_PHY_BAND_5, cmd.ci.width != IWX_PHY_VHT_CHANNEL_MODE20};
+    uint32_t releasedLinks = 0;
+    bool linksHeld = false;
+    const int linkGen = sc->sc_generation;
+    const auto linkSend = [&](uint8_t group, uint8_t opcode, const void *body, uint16_t length) {
+        return awdlMldSend(sc, group, opcode, body, length);
+    };
+    if (action == IWX_FW_CTXT_ACTION_MODIFY && iwx_mld_api(sc) && awdlMldGen == linkGen) {
+        bool active = false;
+        for (unsigned id = 1; id < iwx_mld_awdl::kMacs; ++id)
+            active |= awdlMld.macs[id].active && awdlMld.macs[id].phy == ctxt->id;
+        if (active) {
+            // A session still running on this context ends first.
+            if ((awdlSchedSpActive || awdlSchedSpAwaitStart) && awdlSchedSpMacId < iwx_mld_awdl::kMacs &&
+                awdlMld.macs[awdlSchedSpMacId].active && awdlMld.macs[awdlSchedSpMacId].phy == ctxt->id)
+                (void)awdlSchedSpCancel(sc);
+            if (linkGen != sc->sc_generation)
+                return ENXIO;
+            err = awdlMldLock(sc);
+            if (err)
+                return err;
+            linksHeld = true;
+            err = iwx_mld_awdl::phyRelease(awdlMld, ctxt->id, linkChannel, &releasedLinks, linkSend);
+            if (err) {
+                awdlMldUnlock(sc);
+                return err;
+            }
+            ++awdlMldPhyMoves;
+        }
+    }
+    const auto linksBack = [&](int result) -> int {
+        if (!linksHeld)
+            return result;
+        if (linkGen == sc->sc_generation && releasedLinks) {
+            const int restoreErr = iwx_mld_awdl::phyRestore(awdlMld, ctxt->id, linkChannel, releasedLinks, linkSend);
+            if (!result)
+                result = restoreErr;
+        }
+        awdlMldUnlock(sc);
+        return result;
+    };
+
+    err = iwx_send_cmd_pdu(sc, IWX_PHY_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
     if (err || action == IWX_FW_CTXT_ACTION_REMOVE)
-        return err;
-    return iwx_phy_send_rlc(sc, ctxt, rxChains);
+        return linksBack(err);
+    return linksBack(iwx_phy_send_rlc(sc, ctxt, rxChains));
 }
 
 int ItlIwx::
@@ -17158,6 +17701,8 @@ iwx_send_cmd_pdu(struct iwx_softc *sc, uint32_t id, uint32_t flags,
         .flags = flags,
     };
     
+    if (awdlMldIsOldCommand(id) && iwx_mld_api(sc))
+        return awdlMldCommand(sc, id, flags, len, data, nullptr);
     if (id == IWX_REMOVE_STA && len == sizeof(struct iwx_rm_sta_cmd)) {
         const int err = iwx_fw_station_release(sc, ((const struct iwx_rm_sta_cmd *)data)->sta_id);
         if (err)
@@ -17211,6 +17756,10 @@ iwx_send_cmd_pdu_status(struct iwx_softc *sc, uint32_t id, uint16_t len,
     };
     
     const struct iwx_add_sta_cmd *sta = (const struct iwx_add_sta_cmd *)data;
+    // The router's Block Ack sessions take the path below; everything else of the older commands is AWDL's.
+    if (awdlMldIsOldCommand(id) && iwx_mld_api(sc) &&
+        !(id == IWX_ADD_STA && len == sizeof(*sta) && sta->sta_id == IWX_STATION_ID))
+        return awdlMldCommand(sc, id, 0, len, data, status);
     if (id == IWX_ADD_STA && len == sizeof(*sta) &&
         (sta->modify_mask == IWX_STA_MODIFY_ADD_BA_TID || sta->modify_mask == IWX_STA_MODIFY_REMOVE_BA_TID) &&
         iwx_data_path_cmd(sc, IWX_MLD_RX_BAID_CONFIG)) {
@@ -18517,6 +19066,10 @@ done:
 int ItlIwx::
 iwx_drain_sta(struct iwx_softc *sc, struct iwx_node* in, int drain)
 {
+    if (iwx_mld_api(sc)) {
+        const uint32_t pause[2] = {htole32(IWX_STATION_ID), htole32(drain != 0)};
+        return iwx_mld_send_mac(sc, IWX_MLD_STA_DISABLE_TX_CMD, sizeof(pause), pause, "station pause");
+    }
     struct iwx_add_sta_cmd cmd;
     int err;
     uint32_t status;
@@ -18971,7 +19524,16 @@ csaTimeout(void *arg)
     // The control channel position and the width come from the node's channel; the table entry of the new channel
     // has the centre of its group.
     ic->ic_bss->ni_chan = chan;
-    int err = that->iwx_phy_ctxt_update(sc, in->in_phyctxt, chan, chains, chains, 0);
+    int err = that->iwx_mld_link_release(sc, in);
+    if (!err)
+        err = that->iwx_phy_ctxt_update(sc, in->in_phyctxt, chan, chains, chains, 0);
+    if (iwx_mld_api(sc) && generation == sc->sc_generation && !sc->sc_mld.linkActive && sc->sc_mld.linkPresent &&
+        (sc->sc_flags & IWX_FLAG_STA_ACTIVE)) {
+        const int linkErr = that->iwx_mld_link_cmd(sc, in, IWX_FW_CTXT_ACTION_ADD);
+        const int timingErr = linkErr ? linkErr : that->iwx_mld_link_cmd(sc, in, IWX_FW_CTXT_ACTION_MODIFY);
+        if (!err)
+            err = timingErr;
+    }
     // The command waits outside the gate: the station may be gone, or be another access point's, by now.
     if (generation != sc->sc_generation || ic->ic_state != IEEE80211_S_RUN || in->in_phyctxt == NULL ||
         awdlCoexStationTransitionGen == generation)
@@ -19166,6 +19728,9 @@ iwx_add_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
         return 0;
     }
     
+    if (update && iwx_mld_api(sc))
+        return iwx_mld_sta_cmd(sc, in, update);
+    
     memset(&add_sta_cmd, 0, sizeof(add_sta_cmd));
     
     if (ic->ic_opmode == IEEE80211_M_MONITOR) {
@@ -19180,6 +19745,8 @@ iwx_add_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
     if (!update) {
         // As Linux does when a station is set up (iwl_mvm_sta_init): a new station starts on the other antenna.
         iwx_toggle_tx_ant(sc, &in->in_tx_ant);
+        if (iwx_mld_api(sc))
+            return iwx_mld_sta_cmd(sc, in, update);
         if (ic->ic_opmode == IEEE80211_M_MONITOR)
             IEEE80211_ADDR_COPY(&add_sta_cmd.addr,
                                 etheranyaddr);
@@ -19322,6 +19889,15 @@ iwx_rm_sta_cmd(struct iwx_softc *sc, struct iwx_node *in)
     if ((sc->sc_flags & IWX_FLAG_STA_ACTIVE) == 0) {
         XYLog("sta already removed\n");
         return 0;
+    }
+    if (iwx_mld_api(sc)) {
+        const uint32_t id = htole32(IWX_STATION_ID);
+        err = iwx_fw_station_release(sc, IWX_STATION_ID);
+        if (!err)
+            err = iwx_mld_send_mac(sc, IWX_MLD_STA_REMOVE_CMD, sizeof(id), &id, "station removal");
+        if (!err)
+            sc->sc_flags &= ~IWX_FLAG_STA_ACTIVE;
+        return err;
     }
     
     memset(&rm_sta_cmd, 0, sizeof(rm_sta_cmd));
@@ -19611,8 +20187,9 @@ applyMacAddress()
     struct ieee80211com *ic = &sc->sc_ic;
     struct _ifnet *ifp = IC2IFP(ic);
     if (!(ifp->if_flags & IFF_RUNNING) || ic->ic_state > IEEE80211_S_SCAN ||
-        (sc->sc_flags & (IWX_FLAG_MAC_ACTIVE | IWX_FLAG_STA_ACTIVE | IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN |
-                         IWX_FLAG_RFKILL)))
+        // On the MLD commands a scan leaves a MAC without an active link: iwx_auth() gives both the new address.
+        ((sc->sc_flags & IWX_FLAG_MAC_ACTIVE) && !(iwx_mld_api(sc) && !sc->sc_mld.linkActive)) ||
+        (sc->sc_flags & (IWX_FLAG_STA_ACTIVE | IWX_FLAG_HW_ERR | IWX_FLAG_SHUTDOWN | IWX_FLAG_RFKILL)))
         return kIOReturnUnsupported;
     const bool legacyConfig = !isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_REDUCED_SCAN_CONFIG);
     // The scan config isn't replaced under a running scan.
@@ -19928,6 +20505,11 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
 #endif
     XYLog("%s\n", __FUNCTION__);
     struct ieee80211com *ic = &sc->sc_ic;
+    if (iwx_mld_api(sc)) {
+        const int linkErr = iwx_mld_scan_link(sc, bgscan);
+        if (linkErr)
+            return linkErr;
+    }
     int scanSSIDLength = ic->ic_des_esslen;
     const uint8_t *scanSSID = ic->ic_des_essid;
     bool scanActive = scanSSIDLength != 0 && !bgscan;
@@ -20872,6 +21454,7 @@ int ItlIwx::
 iwx_mac_ctxt_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action,
                  int assoc)
 {
+    if (iwx_mld_api(sc)) return iwx_mld_mac_cmd(sc, in, action, assoc);
     struct ieee80211com *ic = &sc->sc_ic;
     struct ieee80211_node *ni = &in->in_ni;
     struct iwx_mac_ctx_cmd cmd;
@@ -21543,6 +22126,10 @@ iwx_build_he_sta(const struct ieee80211_node *ni, struct iwx_he_sta_context_cmd 
 int ItlIwx::
 iwx_config_he_sta(struct iwx_softc *sc, struct ieee80211_node *ni)
 {
+    if (iwx_mld_api(sc)) {
+        const int mldErr = iwx_mld_sta_cmd(sc, (struct iwx_node *)ni, 1);
+        return mldErr ? mldErr : iwx_mld_link_cmd(sc, (struct iwx_node *)ni, IWX_FW_CTXT_ACTION_MODIFY);
+    }
     if (!(ni->ni_flags & IEEE80211_NODE_HE))
         return 0;
     if ((ni->ni_flags & (IEEE80211_NODE_HECAP | IEEE80211_NODE_HEOP)) !=
@@ -22048,6 +22635,12 @@ iwx_auth(struct iwx_softc *sc)
     }
     sc->sc_flags |= IWX_FLAG_MAC_ACTIVE;
     
+    if (iwx_mld_api(sc)) {   // the scan added it, with the address of then
+        err = iwx_mld_mac_cmd(sc, in, IWX_FW_CTXT_ACTION_MODIFY, 0);
+        if (err)
+            goto rm_mac_ctxt;
+    }
+    
     err = iwx_binding_cmd(sc, in, IWX_FW_CTXT_ACTION_ADD);
     if (err) {
         XYLog("%s: could not add binding (error %d)\n",
@@ -22395,7 +22988,7 @@ awdlCoexMacSend(struct iwx_softc *sc, uint32_t action)
         // both channels), and dedicated mode, where data arrives, is always promiscuous. On the station's
         // own channel it would take the station's frames from it (iface108), so not there.
         struct ieee80211_channel *stationChan = in && in->in_phyctxt ? in->in_phyctxt->channel : nullptr;
-        promiscWanted = awdlCoexFilter == 3 && !awdlCoexBaFilterOff && awdlCoexOwnChan &&
+        promiscWanted = !iwx_mld_api(sc) && awdlCoexFilter == 3 && !awdlCoexBaFilterOff && awdlCoexOwnChan &&
             ((awdlUnassoc && !stationChan) ||
              (stationChan && (ieee80211_chan2ieee(ic, awdlCoexOwnChan) != ieee80211_chan2ieee(ic, stationChan) ||
                               sameChannelProbe)));
@@ -25147,6 +25740,7 @@ awdlCoexListenerBody(struct iwx_softc *sc, bool add)
         awdlCacheStations.clearWants();
         awdlCoexPromiscLive = false;
         awdlCoexPromiscUncertain = false;
+        awdlMldHearing = false;
         // Every slot's station went with it. (This also stands in for awdlCoexBaHandle's own generation reset,
         // which then doesn't run, so each slot's station number is set here too.)
         awdlCoexBaGen = sc->sc_generation;
@@ -28534,6 +29128,11 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_MLD_RX_BAID_CONFIG):
             case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_MLD_SEC_KEY):
             case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_RLC_CONFIG_CMD):
+            case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_MLD_MAC_CONFIG_CMD):
+            case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_MLD_LINK_CONFIG_CMD):
+            case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_MLD_STA_CONFIG_CMD):
+            case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_MLD_STA_REMOVE_CMD):
+            case IWX_WIDE_ID(IWX_MAC_CONF_GROUP, IWX_MLD_STA_DISABLE_TX_CMD):
             case IWX_REDUCE_TX_POWER_CMD:
             case IWX_WIDE_ID(IWX_PHY_OPS_GROUP, IWX_PER_CHAIN_LIMIT_OFFSET_CMD):
             case IWX_SCD_QUEUE_CFG: {
@@ -30705,8 +31304,14 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         // -itlwmfw77: the firmware Linux runs on the AX200 and AX201 now, instead of 68 (iwx_fw77.h).
         uint32_t dummy = 0;
         const char *newer = IwxFw77::counterpart(sc->sc_fwname, true);
-        if (newer && PE_parse_boot_argn("-itlwmfw77", &dummy, sizeof(dummy)))
+        if (newer && PE_parse_boot_argn("-itlwmfw77", &dummy, sizeof(dummy))) {
             sc->sc_fwname = newer;
+            // Its contexts and stations by the MLD commands, as iwlwifi, instead of the older ones, as OpenBSD.
+            sc->sc_mld.wanted = PE_parse_boot_argn("-itlwmmld", &dummy, sizeof(dummy));
+            sc->sc_mld.faultsBefore = itlFwFaultRestarts;
+            if (sc->sc_mld.wanted)
+                sc->sc_pcitag->setProperty("ItlwmMld", "on");
+        }
     }
     sc->sc_device_family = sc->sc_cfg->device_family;
     sc->sc_integrated = sc->sc_cfg_params->integrated;
@@ -31014,7 +31619,8 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         awdlCoexStation44 = PE_parse_boot_argn("-itlawdlsta44", &dummy, sizeof(dummy));
         awdlCoexNoSharedBa = PE_parse_boot_argn("-itlawdlnosharedba", &dummy, sizeof(dummy));
 #ifdef AIRPORT_WCL
-        awdlUnassoc = awdlCoexMulti && itlResFlag("-itlawdlunassoc", 0);
+        // Not on the MLD commands, which this was never tried with.
+        awdlUnassoc = awdlCoexMulti && !sc->sc_mld.wanted && itlResFlag("-itlawdlunassoc", 0);
 #endif
         awdlCoexMultiState = awdlCoexMulti ? "not-added" : "off";
         if (awdlCoexTx) {

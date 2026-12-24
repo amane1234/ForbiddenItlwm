@@ -22,6 +22,9 @@ assert "mbuf_freem(m);\n            return;" in source[handoff:start]
 # The listener rule is one helper, shared with iwx_rx_mpdu_mq's early drop.
 helper_start = source.index("static bool awdlCoexListenerFrame(")
 helper = source[helper_start:source.index("\n}\n", helper_start) + 3]
+# What counts as hearing everything on the listener's channel: promiscuous receive, or an active MLD listener link.
+hears_start = source.index("static bool awdlMldHearing;")
+helper = source[hears_start:source.index("\n", source.index("awdlCoexHearsAll()", hears_start)) + 1] + helper
 # iwx_rx_mpdu_mq drops the listener's encrypted frames before the hardware decryption check counts them,
 # and its too-short control frames before is_rx_tooshort, with the same rule; AWDL frames are never encrypted.
 mq_start = source.index("iwx_rx_mpdu_mq(struct")
@@ -108,6 +111,7 @@ int main() {
         awdlSchedCh6 = awdlSchedCh6Added = true;
         awdlCoexProbe = awdlCoexPromiscLive = true;
         awdlCoexPromiscUncertain = false;
+        awdlMldHearing = false;
         awdlRxMacMaskValid = false;
         awdlRxMacMask = 0;
         awdlCoexChannel = 149;
@@ -175,6 +179,18 @@ int main() {
             awdlRxMacMaskValid = true;
             awdlRxMacMask = 1U << kAwdlCoexMacId;
             assert(receive(24, 0x80, 0, false) == scanning);
+        }
+    }
+    // The MLD listener is never promiscuous, but is kept from the station in the same way while its link is active.
+    for (bool hearing : {false, true}) {
+        for (bool scanning : {false, true}) {
+            reset();
+            ic.ic_state = scanning ? IEEE80211_S_SCAN : IEEE80211_S_RUN;
+            awdlCoexPromiscLive = false;
+            awdlMldHearing = hearing;
+            assert(receive(24, 0x80, 149) == (scanning || !hearing));
+            assert(receive(24, 0x08, 149) == !hearing);
+            assert(receive(24, 0x08, 36));
         }
     }
     // Traffic for the station's own channel remains eligible without any scan.

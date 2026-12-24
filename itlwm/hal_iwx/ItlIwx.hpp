@@ -430,6 +430,17 @@ public:
     int    iwx_tx(struct iwx_softc *, mbuf_t, struct ieee80211_node *, int, int = -1);
     int    iwx_fw_queue_remove(struct iwx_softc *, unsigned, unsigned, bool);
     int    iwx_fw_station_release(struct iwx_softc *, unsigned);
+    int    iwx_mld_send_mac(struct iwx_softc *, uint8_t, uint16_t, const void *, const char *);
+    int    iwx_mld_mac_cmd(struct iwx_softc *, struct iwx_node *, uint32_t, int);
+    int    iwx_mld_link_cmd(struct iwx_softc *, struct iwx_node *, uint32_t);
+    int    iwx_mld_link_release(struct iwx_softc *, struct iwx_node *);
+    int    iwx_mld_sta_cmd(struct iwx_softc *, struct iwx_node *, int);
+    int    iwx_mld_scan_link(struct iwx_softc *, int);
+    int    awdlMldLock(struct iwx_softc *);
+    void   awdlMldUnlock(struct iwx_softc *);
+    int    awdlMldSend(struct iwx_softc *, uint8_t, uint8_t, const void *, uint16_t);
+    int    awdlMldCommand(struct iwx_softc *, uint32_t, uint32_t, uint16_t, const void *, uint32_t *);
+    void   awdlMldBssidStep(struct iwx_softc *);
     int    iwx_phy_send_rlc(struct iwx_softc *, struct iwx_phy_ctxt *, uint32_t);
     mbuf_t iwx_encap_amsdu(struct iwx_softc *, struct _ifnet *, mbuf_t, struct ieee80211_node **, int *);
     int iwx_tx_monitor_frame(struct iwx_softc *, mbuf_t, struct ieee80211_node *);
