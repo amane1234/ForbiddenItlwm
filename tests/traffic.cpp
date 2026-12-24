@@ -39,11 +39,15 @@ int main()
     m.step(1); assert(m.airtimeUS == 0);                                          // a clock that went back
 
     Stall s;
-    assert(!s.stuck(true, 5));
-    for (int i = 0; i < 9; i++) assert(!s.stuck(true, 5));
-    assert(s.stuck(true, 5));
-    assert(!s.stuck(true, 6) && s.seconds == 0);
-    for (int i = 0; i < 9; i++) assert(!s.stuck(true, 6));
-    assert(!s.stuck(false, 6) && !s.stuck(true, 6));                              // empty in between
+    const uint64_t second = 1000000;
+    now = 77 * second;
+    assert(!s.stuck(true, 5, now));
+    for (int i = 0; i < 39; i++) assert(!s.stuck(true, 5, now += second / 4));    // by the clock, not by how often it looks
+    assert(s.stuck(true, 5, now += second / 4));
+    assert(!s.stuck(true, 6, now));                                               // it moved
+    assert(!s.stuck(true, 6, now += 9 * second));
+    assert(!s.stuck(false, 6, now += second) && !s.stuck(true, 6, now += second)); // empty in between
+    assert(!s.stuck(true, 6, now + 9 * second) && s.stuck(true, 6, now + 10 * second));
+    assert(!s.stuck(true, 6, 1) && !s.stuck(true, 6, 9 * second) && s.stuck(true, 6, 11 * second));   // a clock that went back
     puts("traffic monitor: passed (host only)");
 }

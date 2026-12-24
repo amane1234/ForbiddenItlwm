@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Small pieces of iwlwifi's defaults in the driver's own code: the extended capabilities of the association request, the
-PPE thresholds in the Wi-Fi 6 capabilities, UORA and the narrow uploads read from a beacon, and what the firmware is told."""
+PPE thresholds in the Wi-Fi 6 capabilities, UORA and the narrow uploads read from a beacon, what the firmware is told, and which channel
+switches of the access point are followed."""
 from pathlib import Path
 import re
 import subprocess
@@ -42,10 +43,17 @@ enum { IEEE80211_ELEMID_XCAPS = 127, IEEE80211_ELEMID_EXTENSION = 255, IEEE80211
 // XCAPS_LEN
 // FLAGS
 #define IWX_UCODE_TLV_FLAGS_EBS_SUPPORT (1u << 25)
-struct ieee80211_channel { int ic_flags; };
+#define IEEE80211_CHAN_MAX 255
+struct ieee80211_channel { int ic_flags; int ic_freq, ic_center_freq1; };
 #define IEEE80211_CHAN_ANYC ((ieee80211_channel *)-1)
-struct ieee80211_node { uint8_t ni_uora; bool ni_narrow_ru; ieee80211_channel *ni_chan; };
-struct ieee80211com { bool ic_linux_ies; std::vector<ieee80211_node *> ic_tree; };
+struct ieee80211_node { uint8_t ni_uora; bool ni_narrow_ru; ieee80211_channel *ni_chan; int ni_chw; };
+struct ieee80211com { bool ic_linux_ies; std::vector<ieee80211_node *> ic_tree; ieee80211_node *ic_bss; ieee80211_channel ic_channels[256];
+    uint8_t ic_chan_active[32]; void (*ic_chanswitch)(ieee80211com *, ieee80211_channel *, int, int); int ic_csa_pending; };
+enum { IEEE80211_ELEMID_CSA = 37, IEEE80211_ELEMID_XCSA = 60, IEEE80211_CSA_COUNT_MIN = 2, IEEE80211_CHAN_2GHZ = 0x80, IEEE80211_CHAN_5GHZ = 0x100,
+    IEEE80211_CHAN_WIDTH_20_NOHT = 0, IEEE80211_CHAN_WIDTH_20 = 1, IEEE80211_CHAN_WIDTH_40 = 2, IEEE80211_CHAN_WIDTH_80 = 3 };
+#define IEEE80211_IS_CHAN_2GHZ(c) (((c)->ic_flags & IEEE80211_CHAN_2GHZ) != 0)
+#define isclr(a, i) (((a)[(i) / 8] & 1 << (i) % 8) == 0)
+static int to, calls;
 struct iwx_softc { ieee80211com sc_ic; uint32_t sc_capaflags; };
 struct iwx_he_sta_context_cmd { uint32_t flags; uint8_t rand_alloc_ecwmin, rand_alloc_ecwmax; };
 #define RB_FOREACH(v, name, tree) for (size_t i_ = 0; i_ < (tree)->size() && ((v) = (*(tree))[i_], true); i_++)
@@ -76,7 +84,7 @@ int main()
     ieee80211_setup_he_extras(&ni, b.data(), b.data() + 3); assert(!ni.ni_uora && !ni.ni_narrow_ru);
 
     // to the firmware
-    ieee80211_channel radar = {IEEE80211_CHAN_DFS}, plain = {0};
+    ieee80211_channel radar = {IEEE80211_CHAN_DFS, 0, 0}, plain = {0, 0, 0};
     ieee80211_node near = {0, false, &radar}, far = {0, false, &plain};
     iwx_softc sc = {{true, {}}, IWX_UCODE_TLV_FLAGS_EBS_SUPPORT};
     const auto he = [&](ieee80211_channel *c) { ni.ni_chan = c; iwx_he_sta_context_cmd cmd = {1, 0, 0}; iwx_he_extras(&sc, &ni, &cmd); return cmd; };
@@ -94,6 +102,43 @@ int main()
     itlEbsFlag = false; assert(!iwx_scan_ebs_flags(&sc, false)); itlEbsFlag = true;
     sc.sc_capaflags = 0; assert(!iwx_scan_ebs_flags(&sc, false));
 
+    // Channel switches from channel 36, or 6: to 149, or 11. 0: not followed.
+    static ieee80211com ic;
+    static ieee80211_node bss;
+    for (int i = 1; i < 178; i++) {
+        ieee80211_channel &c = ic.ic_channels[i];
+        c.ic_flags = i <= 14 ? IEEE80211_CHAN_2GHZ : IEEE80211_CHAN_5GHZ; c.ic_freq = i <= 14 ? 2407 + 5 * i : 5000 + 5 * i;
+        c.ic_center_freq1 = i >= 149 && i <= 161 ? 5775 : i >= 36 && i <= 48 ? 5210 : 0;
+    }
+    memset(ic.ic_chan_active, 0xff, sizeof(ic.ic_chan_active));
+    ic.ic_bss = &bss;
+    ic.ic_chanswitch = [](ieee80211com *c, ieee80211_channel *chan, int, int) { calls++; to = chan ? int(chan - c->ic_channels) : 0; };
+    const auto follow = [&](int from, int width, std::vector<uint8_t> e) {
+        bss.ni_chan = &ic.ic_channels[from]; bss.ni_chw = width; ic.ic_csa_pending = 0; to = calls = 0;
+        const uint8_t *csa = nullptr;
+        for (size_t i = 0; i < e.size(); i += 2 + e[i + 1]) if (e[i] == 37) csa = e.data() + i;
+        ieee80211_recv_csa(&ic, csa, e.data(), e.data() + e.size());
+        return to;
+    };
+    enum { W20 = IEEE80211_CHAN_WIDTH_20, W40 = IEEE80211_CHAN_WIDTH_40, W80 = IEEE80211_CHAN_WIDTH_80 };
+    assert(follow(36, W20, {37, 3, 0, 149, 5}) == 149 && follow(36, W80, {37, 3, 0, 149, 5}) == 149 && !follow(36, W40, {37, 3, 0, 149, 5}));
+    // 20 MHz stays 20 MHz, or isn't followed
+    assert(follow(36, W20, {37, 3, 0, 149, 5, 62, 1, 0}) == 149 && follow(36, W20, {37, 3, 0, 149, 5, 62, 1, 0, 196, 5, 194, 3, 0, 0, 0}) == 149);
+    assert(!follow(36, W20, {37, 3, 0, 149, 5, 62, 1, 1}) && !follow(36, W20, {37, 3, 0, 149, 5, 196, 5, 194, 3, 1, 155, 0}) &&
+           !follow(36, W20, {37, 3, 0, 149, 5, 194, 3, 0, 151, 0}));
+    // and so with 80 MHz
+    assert(follow(36, W80, {37, 3, 0, 149, 5, 62, 1, 1, 196, 5, 194, 3, 1, 155, 0}) == 149);
+    assert(!follow(36, W80, {37, 3, 0, 149, 5, 62, 1, 1}) && !follow(36, W80, {37, 3, 0, 149, 5, 62, 1, 0}) &&
+           !follow(36, W80, {37, 3, 0, 149, 5, 194, 3, 1, 42, 0}) && !follow(36, W80, {37, 3, 0, 149, 5, 194, 3, 0, 151, 0}));
+    // the extended announcement: beside the other, alone, too short, at 6 GHz, and at 2.4 GHz
+    assert(follow(36, W20, {37, 3, 0, 149, 5, 60, 4, 0, 124, 149, 5}) == 149 && !follow(36, W20, {37, 3, 0, 149, 5, 60, 4, 0, 115, 40, 5}));
+    assert(follow(36, W80, {60, 4, 1, 128, 149, 5, 194, 3, 1, 155, 0}) == 149 && !follow(36, W20, {60, 3, 0, 124, 149}));
+    assert(!follow(36, W20, {60, 4, 0, 131, 149, 5}) && !follow(36, W20, {37, 3, 0, 149, 5, 60, 4, 0, 131, 149, 5}));
+    assert(follow(6, W20, {60, 4, 0, 81, 11, 5}) == 11 && !follow(6, W20, {60, 4, 0, 81, 149, 5}) && !follow(6, W20, {60, 4, 0, 131, 9, 5}));
+    // withdrawn, once
+    ic.ic_csa_pending = 1; calls = 0; ieee80211_recv_csa(&ic, nullptr, out, out); ieee80211_recv_csa(&ic, nullptr, out, out);
+    assert(calls == 1 && !ic.ic_csa_pending);
+
     // the thresholds are as long as their first byte says: two streams, two widths, twice 3 bits each, after 7 bits
     static_assert((ItlHeCaps::thresholds[0] & 7) == 1 && (ItlHeCaps::thresholds[0] >> 3 & 15) == 12, "NSS and widths");
     static_assert((7 + 2 * 2 * 6 + 7) / 8 == ItlHeCaps::kThresholds, "length");
@@ -103,7 +148,7 @@ int main()
 length = re.search(r"^#define\s+IEEE80211_TWT_XCAPS_LEN.*$", header + output, re.M)
 assert length
 program = program.replace("// XCAPS_LEN", length.group(0)).replace("// FLAGS", flags).replace("// FUNCTIONS", "\n".join(
-    [function(output, "ieee80211_add_xcaps"), function(inp, "ieee80211_setup_he_extras"),
+    [function(inp, "ieee80211_class_in_band"), function(inp, "ieee80211_recv_csa"), function(output, "ieee80211_add_xcaps"), function(inp, "ieee80211_setup_he_extras"),
      function(driver, "iwx_he_extras"), function(driver, "iwx_scan_ebs_flags")]))
 with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-he-extras-") as directory:
     src, out = Path(directory) / "test.cpp", Path(directory) / "test"

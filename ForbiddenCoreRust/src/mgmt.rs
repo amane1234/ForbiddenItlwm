@@ -92,7 +92,7 @@ pub struct Csa {
     pub channel: u8,
     pub count: u8,
     pub mode: u8,
-    /// 0: no word about the new width, 1: at most 40 MHz, 2: at least 80 MHz, `center` its 80 MHz group's
+    /// 0: no word about the new width, 1: at most 40 MHz, 2: at least 80 MHz, `center` its 80 MHz group's, 3: 20 MHz
     pub wide: u8,
     pub center: u8,
 }
@@ -184,8 +184,8 @@ fn edca(element: &[u8], wmm: bool) -> Option<Edca> {
 /// among them (or empty). As mac80211's ieee80211_parse_ch_switch_ie() for the widths used here.
 fn csa(elements: &[u8], csa: &[u8], is_2ghz: bool) -> Result<Csa, u32> {
     let mut left = elements;
-    let (mut other, mut offset) = (false, false);
-    let mut extended = None;
+    let mut other = false;
+    let (mut extended, mut offset) = (None, None);
     let (mut wide, mut center) = (0, 0);
     while let Some((&[id, length], rest)) = left.split_first_chunk() {
         let length = usize::from(length);
@@ -195,9 +195,12 @@ fn csa(elements: &[u8], csa: &[u8], is_2ghz: bool) -> Result<Csa, u32> {
             // Wrapper (the wide one among its elements)
             60 => {
                 other = true;
-                extended = body.get(2).copied();
+                extended = body.first_chunk::<4>();
             }
-            62 => (other, offset) = (true, true),
+            62 => {
+                other = true;
+                offset = body.first();
+            }
             194 => {
                 other = true;
                 (wide, center) = csa_width(body);
@@ -218,17 +221,35 @@ fn csa(elements: &[u8], csa: &[u8], is_2ghz: bool) -> Result<Csa, u32> {
         }
         left = next;
     }
-    if csa.is_empty() {
-        return Err(if other { CSA_IGNORE } else { CSA_NONE });
-    }
-    let Some(&[_, _, mode, channel, count]) = csa.first_chunk() else { return Err(CSA_IGNORE) };
+    // The extended announcement alone counts too: the Mac says that it knows it.
+    let (mode, channel, count) = match (csa.first_chunk(), extended) {
+        (Some(&[_, _, mode, channel, count]), _) => (mode, channel, count),
+        (None, Some(&[mode, _, channel, count])) if csa.is_empty() => (mode, channel, count),
+        _ => return Err(if other || !csa.is_empty() { CSA_IGNORE } else { CSA_NONE }),
+    };
     let in_band = if is_2ghz { (1..=14).contains(&channel) } else { (36..=177).contains(&channel) };
-    if extended.is_some_and(|e| e != channel) || mode > 1 || count < CSA_COUNT_MIN || !in_band {
+    let elsewhere = extended.is_some_and(|&[_, class, to, _]| to != channel || !class_in_band(class, is_2ghz));
+    if elsewhere || mode > 1 || count < CSA_COUNT_MIN || !in_band {
         return Err(CSA_IGNORE);
     }
-    // A secondary channel without a word about 80 MHz: 40 MHz or less.
-    let wide = if wide == 0 && offset { 1 } else { wide };
+    let wide = match (wide, offset) {
+        (2, _) => 2,
+        (_, Some(0)) => 3,
+        (1, _) | (_, Some(_)) => 1,
+        _ => 0,
+    };
     Ok(Csa { channel, count, mode, wide, center })
+}
+
+/// Whether an operating class may be of this band; its channel numbers are used again at 6 GHz. As cfg80211's
+/// ieee80211_operating_class_to_band(), and one that it doesn't know may.
+fn class_in_band(class: u8, is_2ghz: bool) -> bool {
+    match class {
+        81..=84 => is_2ghz,
+        112 | 115..=130 => !is_2ghz,
+        131..=137 | 180 => false,
+        _ => true,
+    }
 }
 
 /// A Wide Bandwidth Channel Switch element's body: Csa::wide and Csa::center
@@ -385,6 +406,15 @@ mod tests {
         let mut elsewhere = full;
         elsewhere[9] = 36;
         assert_eq!(csa(&elsewhere, &full[..5], false), Err(CSA_IGNORE));
+        // The extended one alone, and to the channel of the same number at 6 GHz
+        assert_eq!(csa(&full[5..], &[], false), Ok(Csa { channel: 149, count: 5, mode: 1, wide: 2, center: 155 }));
+        assert_eq!(csa(&[60, 4, 0, 131, 149, 5], &[], false), Err(CSA_IGNORE));
+        assert_eq!(csa(&[60, 4, 0, 81, 6, 5], &[], true).map(|c| c.channel), Ok(6));
+        assert_eq!(csa(&[60, 3, 0, 124, 149], &[], false), Err(CSA_IGNORE));
+        // 20 MHz: no secondary channel
+        let single = [37, 3, 0, 149, 5, 62, 1, 0, 196, 5, 194, 3, 0, 0, 0];
+        assert_eq!(csa(&single, &single[..5], false).map(|c| c.wide), Ok(3));
+        assert_eq!(csa(&single[..8], &single[..5], false).map(|c| c.wide), Ok(3));
         assert_eq!(csa(&ies, &ies[..5], true), Err(CSA_IGNORE));
         assert_eq!(csa(&ies[5..], &[], false), Err(CSA_NONE));
         assert_eq!(csa(&[62, 1, 0], &[], false), Err(CSA_IGNORE));

@@ -474,7 +474,8 @@ struct itl_edca {
 };
 struct itl_csa {
     uint8_t channel, count, mode;
-    uint8_t wide;     // 0: no word about the new width, 1: at most 40 MHz, 2: at least 80 MHz, `center` its 80 MHz group's
+    // 0: no word about the new width, 1: at most 40 MHz, 2: at least 80 MHz, `center` its 80 MHz group's, 3: 20 MHz
+    uint8_t wide;
     uint8_t center;
 };
 enum {

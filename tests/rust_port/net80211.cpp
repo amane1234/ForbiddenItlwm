@@ -354,6 +354,13 @@ static Input make(uint64_t seed) {
                         if (r.chance(10)) value.pop_back();
                     } else if (id == 194 && value.size() > 1 && r.chance(80)) {
                         value[0] = r.below(4); value[1] = 42 + 16 * r.below(9);
+                    } else if (id == 60 && r.chance(80)) {      // of the same channel, or alone
+                        value.clear();
+                        const uint32_t at = in.header ? b[in.header + 2] : r.chance(45) ? r.below(16) : 36 + 4 * r.below(36);
+                        add(value, {r.below(2), r.chance(30) ? 81 + r.below(5) : r.chance(80) ? 112 + r.below(30) : r.next(),
+                                    r.chance(85) ? at : r.next(), r.below(6)});
+                    } else if (id == 62 && r.chance(80)) {
+                        value.assign(1, uint8_t(r.below(4)));
                     }
                     element(b, id, value);
                 }
@@ -437,7 +444,7 @@ static Input make(uint64_t seed) {
                     const uint32_t channel = r.chance(45) ? r.below(16) : 36 + 4 * r.below(36);
                     b.resize(24);
                     if (r.chance(50)) add(b, {0, 4, 37, 3, r.below(2), channel, r.below(6)});
-                    else add(b, {4, 4, r.below(2), r.next(), channel, r.below(6)});
+                    else add(b, {4, 4, r.below(2), r.chance(30) ? r.next() : channel < 16 ? 81 : 115 + r.below(20), channel, r.below(6)});
                     if (r.chance(50)) add(b, {194, 3, r.below(3), 42 + 16 * r.below(9), 0});
                     break;
                 }

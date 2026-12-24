@@ -208,8 +208,7 @@ static ItlTxOffload::Proof itlTxProof;
 static bool itlEbsFlag = true, itlEbsWorked = true, itlTcmFlag = true;
 static ItlTraffic::Monitor itlTraffic;
 static bool itlLowLatencySent, itlLowLatencyRefused;
-static uint32_t itlLowLatencyFaults;
-static uint64_t itlLowLatencyUS;
+static uint64_t itlLowLatencyUS;        // when the firmware was last told, 0 never
 static CTimeout *linkTimer;
 static bool itlCoexHighSent;            // the MAC context says that the join has priority over Bluetooth
 static bool itlCsaQuiet;                // the access point asked for silence until it has switched
@@ -718,8 +717,12 @@ static uint64_t itlFwLastRestartUS, itlFwLastDisableUS, itlFwLastTimeoutUS, itlF
 static uint32_t itlFwFaultRestarts;
 static inline void itlFwNoteRestart(unsigned site)
 {
-    if (ItlAWDL::isFaultRestartSite(site))
+    if (ItlAWDL::isFaultRestartSite(site)) {
         ++itlFwFaultRestarts;
+        // Right after the low latency command: it isn't sent again. Noted here, the next join may take long.
+        if (itlLowLatencyUS && awdlUptimeUS() - itlLowLatencyUS < 5000000ULL)
+            itlLowLatencyRefused = true;
+    }
     if (!itlFwCrashRec)
         return;
     if (site < 16)
@@ -9657,39 +9660,35 @@ linkTimeout(void *arg)
         ic->ic_state != IEEE80211_S_RUN || ic->ic_opmode != IEEE80211_M_STA || ic->ic_bss == NULL)
         return;
     const uint64_t now = awdlUptimeUS();
-    if (itlCoexHighSent && ic->ic_bss->ni_port_valid) {
+    // Not before the first beacon: the task also ends the time the radio is kept on the channel for the join.
+    if (itlCoexHighSent && ic->ic_bss->ni_port_valid && ic->ic_bss->ni_dtimperiod) {
         itlCoexHighSent = false;
         that->iwx_add_task(sc, systq, &sc->mac_ctxt_task);
     }
     for (unsigned t = 0; t < nitems(sc->sc_stall); t++) {
         const int qid = t < IWX_MAX_TID_COUNT ? sc->sc_tid_data[t].qid : sc->first_data_qid;
         const bool valid = qid > 0 && qid != IWX_INVALID_QUEUE && qid < int(nitems(sc->txq));
-        if (!sc->sc_stall[t].stuck(valid && !itlCsaQuiet && sc->txq[qid].queued > 0, valid ? sc->txq[qid].tail : -1))
+        if (!sc->sc_stall[t].stuck(valid && !itlCsaQuiet && sc->txq[qid].queued > 0, valid ? sc->txq[qid].tail : -1, now))
             continue;
         XYLog("%s: queue %d sent nothing for %u s with %d packets waiting, restarting the card\n", DEVNAME(sc), qid,
-              ItlTraffic::Stall::kLimit, sc->txq[qid].queued);
+              ItlTraffic::Stall::kLimitSeconds, sc->txq[qid].queued);
         itlFwNoteRestart(13);
         task_add(systq, &sc->init_task);
         return;
     }
     itlTraffic.step(now);
-    if (itlTcmFlag && !itlLowLatencyRefused) {
-        // A firmware fault right after the command: it isn't sent again.
-        if (itlLowLatencyUS && itlFwFaultRestarts != itlLowLatencyFaults && now - itlLowLatencyUS < 20000000ULL) {
-            itlLowLatencyRefused = true;
-            XYLog("%s: a firmware fault after the low latency command, not used any more\n", DEVNAME(sc));
-        } else if (itlTraffic.lowLatency != itlLowLatencySent &&
-                   isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA)) {
-            struct iwx_mac_low_latency_cmd cmd = {};
-            const struct iwx_node *in = (const struct iwx_node *)ic->ic_bss;
-            cmd.mac_id = htole32(in->in_id);
-            cmd.low_latency_rx = cmd.low_latency_tx = itlTraffic.lowLatency;
+    if (itlTcmFlag && !itlLowLatencyRefused && itlTraffic.lowLatency != itlLowLatencySent &&
+        isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_DYNAMIC_QUOTA)) {
+        struct iwx_mac_low_latency_cmd cmd = {};
+        const struct iwx_node *in = (const struct iwx_node *)ic->ic_bss;
+        cmd.mac_id = htole32(in->in_id);
+        cmd.low_latency_rx = cmd.low_latency_tx = itlTraffic.lowLatency;
+        itlLowLatencyUS = now;
+        const int err = that->iwx_send_cmd_pdu(sc, iwx_cmd_id(kIwxLowLatencyCmd, IWX_MAC_CONF_GROUP, 0), IWX_CMD_ASYNC,
+                                               sizeof(cmd), &cmd);
+        if (!err) {     // else again in a second
             itlLowLatencySent = itlTraffic.lowLatency;
-            itlLowLatencyUS = now;
-            itlLowLatencyFaults = itlFwFaultRestarts;
-            const int err = that->iwx_send_cmd_pdu(sc, iwx_cmd_id(kIwxLowLatencyCmd, IWX_MAC_CONF_GROUP, 0), IWX_CMD_ASYNC,
-                                                   sizeof(cmd), &cmd);
-            XYLog("%s: low latency %s (error %d)\n", DEVNAME(sc), itlTraffic.lowLatency ? "on: voice or video" : "off", err);
+            XYLog("%s: low latency %s\n", DEVNAME(sc), itlLowLatencySent ? "on: voice or video" : "off");
         }
     }
     (*ic->ic_if.if_start)(&ic->ic_if);

@@ -2092,14 +2092,27 @@ ieee80211_update_he_params(struct ieee80211com *ic, struct ieee80211_node *ni,
  * [tlv] HT Capabilities (802.11n)
  * [tlv] HT Operation (802.11n)
  */
+/* Whether an operating class may be of this band; its channel numbers are used again at 6 GHz. As cfg80211's
+ * ieee80211_operating_class_to_band(), and one that it doesn't know may. */
+static bool
+ieee80211_class_in_band(u_int8_t opclass, bool is_2ghz)
+{
+    if (opclass >= 81 && opclass <= 84)
+        return is_2ghz;
+    if (opclass == 112 || (opclass >= 115 && opclass <= 130))
+        return !is_2ghz;
+    return !((opclass >= 131 && opclass <= 137) || opclass == 180);
+}
+
 /*
- * Channel Switch Announcement in a beacon of the BSS we are associated to (11.9.8): the driver is told when the access
+ * Channel Switch Announcement in a beacon or an action frame of the BSS we are associated to (11.9.8): the driver is told when the access
  * point is going to move to another channel, so that it can follow it (ic_chanswitch). Only the cases whose PHY
  * configuration is known from what the beacon says are passed on: the 20 MHz primary channel of a BSS that is 20 MHz
  * wide, and an 80 MHz BSS moving to a channel of a standard 80 MHz group, unless the elements beside the announcement
  * (Secondary Channel Offset, Wide Bandwidth Channel Switch, Channel Switch Wrapper) say that it gets narrower or moves to
- * another group, or the Extended Channel Switch Announcement names another channel. In every other case the driver is not told, and the missed beacons
- * after the switch take us through the usual rescan.
+ * another group, or the Extended Channel Switch Announcement names another channel or band; that one alone counts too.
+ * A 20 MHz BSS that gets wider isn't followed either: its packets could no longer be received. In every other case the
+ * driver is not told, and the missed beacons after the switch take us through the usual rescan.
  */
 static void
 ieee80211_recv_csa(struct ieee80211com *ic, const u_int8_t *csa, const u_int8_t *ies, const u_int8_t *efrm)
@@ -2111,7 +2124,8 @@ ieee80211_recv_csa(struct ieee80211com *ic, const u_int8_t *csa, const u_int8_t 
 	struct itl_csa found;
 #else
 	const u_int8_t *p;
-	int other = 0, offset = 0, extended = -1;
+	const u_int8_t *extended = NULL;
+	int other = 0, offset = -1;
 	u_int8_t wide = 0, center = 0;
 #endif
 
@@ -2141,11 +2155,12 @@ ieee80211_recv_csa(struct ieee80211com *ic, const u_int8_t *csa, const u_int8_t 
 	for (p = ies; p + 2 <= efrm && p + 2 + p[1] <= efrm; p += 2 + p[1]) {
 		switch (p[0]) {
 		case IEEE80211_ELEMID_XCSA:		/* Extended Channel Switch Announcement */
-			extended = p[1] >= 3 ? p[4] : -1;
+			extended = p[1] >= 4 ? p + 2 : NULL;	/* mode, operating class, channel, count */
 			other = 1;
 			break;
 		case 62:				/* Secondary Channel Offset */
-			other = offset = 1;
+			offset = p[1] >= 1 ? p[2] : -1;
+			other = 1;
 			break;
 		case 194:				/* Wide Bandwidth Channel Switch */
 		case 196: {				/* Channel Switch Wrapper */
@@ -2161,7 +2176,7 @@ ieee80211_recv_csa(struct ieee80211com *ic, const u_int8_t *csa, const u_int8_t 
 		}
 		}
 	}
-	if (csa == NULL) {
+	if (csa == NULL && extended == NULL) {
 		/* No announcement (any more): a pending one has been withdrawn. */
 		if (ic->ic_csa_pending && !other) {
 			ic->ic_csa_pending = 0;
@@ -2169,13 +2184,13 @@ ieee80211_recv_csa(struct ieee80211com *ic, const u_int8_t *csa, const u_int8_t 
 		}
 		return;
 	}
-	mode = csa[2];
-	nchan = csa[3];
-	count = csa[4];
-	/* A secondary channel without a word about 80 MHz: 40 MHz or less. */
-	if (wide == 0 && offset)
-		wide = 1;
-	if ((extended >= 0 && extended != nchan) || mode > 1 || count < IEEE80211_CSA_COUNT_MIN)
+	mode = csa != NULL ? csa[2] : extended[0];
+	nchan = csa != NULL ? csa[3] : extended[2];
+	count = csa != NULL ? csa[4] : extended[3];
+	if (wide != 2 && offset >= 0)
+		wide = offset == 0 ? 3 : 1;
+	if ((extended != NULL && (extended[2] != nchan || !ieee80211_class_in_band(extended[1], IEEE80211_IS_CHAN_2GHZ(cur)))) ||
+	    mode > 1 || count < IEEE80211_CSA_COUNT_MIN)
 		return;
 #if IEEE80211_CHAN_MAX < 255
 	if (nchan > IEEE80211_CHAN_MAX)
@@ -2192,6 +2207,8 @@ ieee80211_recv_csa(struct ieee80211com *ic, const u_int8_t *csa, const u_int8_t 
 	switch (ic->ic_bss->ni_chw) {
 	case IEEE80211_CHAN_WIDTH_20_NOHT:
 	case IEEE80211_CHAN_WIDTH_20:
+		if (wide == 1 || wide == 2)
+			return;
 		break;
 	case IEEE80211_CHAN_WIDTH_80:
 		/* The new primary channel has to sit in a 80 MHz group of the channel table, as the current one does. */
@@ -2199,7 +2216,7 @@ ieee80211_recv_csa(struct ieee80211com *ic, const u_int8_t *csa, const u_int8_t 
 		if (c->ic_center_freq1 == 0 || (i != -30 && i != -10 && i != 10 && i != 30))
 			return;
 		/* It says that the channel gets narrower, or another group. */
-		if (wide == 1 || (wide == 2 && ((int)c->ic_center_freq1 - 5000) / 5 != center))
+		if (wide == 1 || wide == 3 || (wide == 2 && ((int)c->ic_center_freq1 - 5000) / 5 != center))
 			return;
 		break;
 	default:
@@ -4434,7 +4451,8 @@ ieee80211_recv_csa_action(struct ieee80211com *ic, mbuf_t m, const struct ieee80
         return true;
     }
     if (body[0] == IEEE80211_CATEG_PUB && body[1] == 4) {
-        if (efrm - body >= 6 && !(ni->ni_flags & IEEE80211_NODE_MFP)) {
+        if (efrm - body >= 6 && !(ni->ni_flags & IEEE80211_NODE_MFP) && ni->ni_chan != IEEE80211_CHAN_ANYC &&
+            ieee80211_class_in_band(body[3], IEEE80211_IS_CHAN_2GHZ(ni->ni_chan))) {
             /* mode, operating class, channel, count */
             const u_int8_t csa[5] = { IEEE80211_ELEMID_CSA, 3, body[2], body[4], body[5] };
             ieee80211_recv_csa(ic, csa, body + 6, efrm);

@@ -33,7 +33,7 @@
 - **A join has priority over Bluetooth** until the keys are in, and TWT, which the MLD commands of firmware 77 left out, is on with them too.
 - **All of Linux's Wi-Fi 6 capabilities:** several traffic classes in one transmission, shorter padding, Intel's element for beamforming feedback, random access uploads (UORA). On radar channels the narrowest uploads are off while an access point there doesn't say it copes with them. `-itlwmhebasic` goes back.
 - **Wi-Fi 4 routers** may send longer A-MSDUs and use STBC both ways.
-- **Channel switches:** announcements in frames of their own are followed, those that also name the new width too, and the Mac is silent until the switch if the router asks for it.
+- **Channel switches:** announcements in frames of their own are followed, extended ones and those that also name the width too as long as the width stays the same, and the Mac is silent until the switch if the router asks for it.
 - **The router's own limits:** its notices of less channel width or fewer antennas change the rates (`-itlwmnoopmode`), and an access point with a sleeping second antenna is asked before two streams are sent.
 - **A send queue that stops for 10 seconds restarts the card.** Before, traffic on another queue hid it.
 - Management frames no longer wait behind a full data queue, the association request says how long the Mac may sleep (10 beacons, as the firmware was told, not 100), and probe requests say all of the Mac's capabilities at 5 GHz.

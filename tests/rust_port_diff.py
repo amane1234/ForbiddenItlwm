@@ -169,7 +169,7 @@ def net80211():
             "input_hwdecrypt", "decap", "amsdu_decap_validate", "amsdu_decap")),
         guarded(source, "\nieee80211_input_edca("),
         *(function(source, "ieee80211_" + name) for name in (
-            "recv_csa", "recv_auth", "recv_deauth", "recv_disassoc", "recv_addba_req", "addba_req_accept", "addba_req_refuse",
+            "class_in_band", "recv_csa", "recv_auth", "recv_deauth", "recv_disassoc", "recv_addba_req", "addba_req_accept", "addba_req_refuse",
             "recv_addba_resp", "addba_resp_accept", "addba_resp_refuse", "recv_delba", "recv_sa_query_req", "recv_peer_limit", "recv_csa_action", "recv_action", "recv_bar", "bar_tid")),
         *(function(setup, "ieee80211_setup_" + name) for name in (
             "htcaps", "htop", "vhtopmode", "vhtcaps", "hecaps", "heop", "rates")),

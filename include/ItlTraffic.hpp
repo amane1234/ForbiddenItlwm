@@ -70,19 +70,20 @@ inline ScanTiming scanTiming(const Monitor &m, bool canFragment)
     return {120, 30, false};
 }
 
-// A send queue that holds packets but completes none: the firmware lost it. Checked once a second for each.
+// A send queue that holds packets but completes none: the firmware lost it. Looked at every second or so for each, by the
+// clock: the timer comes sooner at times.
 struct Stall {
     int tail = -1;
-    unsigned seconds = 0;
-    static constexpr unsigned kLimit = 10;      // IWL_LONG_WD_TIMEOUT
-    bool stuck(bool waiting, int now)
+    uint64_t sinceUS = 0;
+    static constexpr unsigned kLimitSeconds = 10;       // IWL_LONG_WD_TIMEOUT
+    bool stuck(bool waiting, int now, uint64_t nowUS)
     {
-        if (!waiting || now != tail) {
+        if (!waiting || now != tail || !sinceUS || nowUS < sinceUS) {
             tail = now;
-            seconds = 0;
+            sinceUS = waiting ? nowUS : 0;
             return false;
         }
-        return ++seconds >= kLimit;
+        return nowUS - sinceUS >= kLimitSeconds * 1000000ULL;
     }
 };
 
