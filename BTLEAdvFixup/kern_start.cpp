@@ -23,6 +23,7 @@
 #include "BTLEAdvIrk.hpp"
 #include "BTLEAdvSwIrk.hpp"
 #include "BTLEAdvInquiry.hpp"
+#include "BTLEAdvSetup.hpp"
 
 // Patches bluetoothd's pages as they're validated, the same way BlueToolFixup does.
 // Lilu's onProcLoad route was tried first and didn't apply to this process.
@@ -167,6 +168,10 @@ static uint32_t eventPipes {};
 // A Bluetooth search that is still running when bluetoothd connects (BTLEAdvInquiry.hpp). Under lengthLock.
 static BTLEAdv::InquiryState inquiryState {};
 static uint32_t inquiryHolds {}, inquiryCancels {}, inquiryTimeouts {};
+// Linux's defaults for the controller (BTLEAdvSetup.hpp). Under lengthLock.
+static BTLEAdv::SetupState setupState {};
+static bool linuxSetup {};
+static uint32_t setupTimeouts {};
 
 static IOReturn patched_device_request(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
                                        IOMemoryDescriptor *descriptor, unsigned int &length,
@@ -306,6 +311,11 @@ static unsigned isIntelBluetooth(void *that) {
                                         number("bDeviceProtocol"));
 }
 
+static int usbProduct(void *that) {
+    auto *value = OSDynamicCast(OSNumber, static_cast<IORegistryEntry *>(that)->getProperty("idProduct"));
+    return value ? int(value->unsigned32BitValue()) : -1;
+}
+
 static IOReturn sendExtra(void *that, IOService *provider, const StandardUSB::DeviceRequest &request,
                           const uint8_t *bytes, size_t size, uint32_t timeout) {
     auto *extra = IOBufferMemoryDescriptor::withBytes(bytes, size, kIODirectionOut);
@@ -428,6 +438,44 @@ static void refreshOwnFal(void *that, IOService *provider, const StandardUSB::De
     }
     if (sent)
         waitOwnFalAnswered();   // bluetoothd's command doesn't follow ours back to back
+}
+
+// Before the first scan, connection or advertising after a reset: Linux's defaults that bluetoothd didn't set. One at a time,
+// each answered before the next, and bluetoothd's command after them (the controller drops a 4th command in a row).
+static void sendSetup(void *that, IOService *provider, const StandardUSB::DeviceRequest &request, uint32_t timeout) {
+    for (;;) {
+        IOSimpleLockLock(lengthLock);
+        const int n = BTLEAdv::setupNext(setupState, nowNanoseconds());
+        const uint32_t seen = setupState.seen;
+        const uint32_t theirs = setupState.theirs;
+        IOSimpleLockUnlock(lengthLock);
+        // Which of Linux's setup commands bluetoothd sends itself (kSetupNoted), and which of the defaults here.
+        static uint32_t published {};
+        if (__atomic_exchange_n(&published, seen | theirs << 16, __ATOMIC_RELAXED) != (seen | theirs << 16)) {
+            noteHook("BTLEAdvSetupSeen", seen);
+            noteHook("BTLEAdvSetupTheirs", theirs);
+        }
+        if (n < 0)
+            return;
+        bool answered = sendExtra(that, provider, request, BTLEAdv::kSetupCommand[n], BTLEAdv::kSetupLength[n], timeout) !=
+            kIOReturnSuccess;
+        if (answered) {
+            IOSimpleLockLock(lengthLock);
+            BTLEAdv::setupSendFailed(setupState);
+            IOSimpleLockUnlock(lengthLock);
+            noteHook("BTLEAdvExtraFailures", ++extraFailures);
+        }
+        for (uint32_t ms = 0; ms < BTLEAdv::kSetupWaitMS && !answered; ++ms) {
+            IOSleep(1);
+            IOSimpleLockLock(lengthLock);
+            answered = !setupState.waiting;
+            IOSimpleLockUnlock(lengthLock);
+        }
+        if (!answered) {
+            noteHook("BTLEAdvSetupTimeouts", bumpCounter(setupTimeouts));
+            return;     // the rest with the next command of that kind, once this one was answered or given up
+        }
+    }
 }
 
 // -btleadvirklist, at the same moments: LE Set Address Resolution Enable again when the controller refused it
@@ -916,6 +964,7 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
             // belonged to the old one (audit BT02). The pipe is kept: it's created before the controller's
             // first command, so forgetting it here left the data-length fix off for good (#71). A new
             // controller's pipe replaces it when that pipe is created.
+            const int product = usbProduct(that);   // not under the spinlock
             if (lengthLock) {
                 IOSimpleLockLock(lengthLock);
                 const uint32_t expired = lengthState.expired, aborts = lengthState.aborts;
@@ -923,6 +972,7 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
                 lengthState.expired = expired;
                 lengthState.aborts = aborts;
                 inquiryState = BTLEAdv::InquiryState{};
+                BTLEAdv::setupStart(setupState, linuxSetup, product);
                 BTLEAdv::clearIrkMarkers(irkQueue);
                 irkMarkerSinceNs = 0;
                 resolutionRetry.reset();
@@ -937,16 +987,19 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
         legacyScanAddress = BTLEAdv::wantsLegacyScanAddress(hciState, hci, hciLength);
         BTLEAdv::notePrivacy(privacyStats, hci, hciLength);
         privacyChanged = true;
-        action = BTLEAdv::onCommand(hciState, hci, hciLength, patchScanning, patchIrkList);
+        action = BTLEAdv::onCommand(hciState, hci, hciLength, patchScanning, patchIrkList, linuxSetup);
         if (advLogOn)
             advLog.onCommand(hci, hciLength, nowNanoseconds() / 1000000ULL);
         IOLockUnlock(hciLock);
         if (lengthLock) {
             IOSimpleLockLock(lengthLock);
             remoteReads = BTLEAdv::extraRemoteReads(lengthState, hci, hciLength, nowNanoseconds());
+            BTLEAdv::setupCommand(setupState, hci, hciLength);
             IOSimpleLockUnlock(lengthLock);
         }
     }
+    if (linuxSetup && lengthLock && BTLEAdv::setupDue(hci, hciLength))
+        sendSetup(that, provider, request, timeout);
     // What the controller refused, or couldn't be told, while it was busy goes out before bluetoothd makes it busy again.
     if (patchIrkList && lengthLock && BTLEAdv::startsActivity(hci, hciLength)) {
         if (patchSwIrk)
@@ -1169,6 +1222,7 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
         look = BTLEAdv::irkWantsEvents(irkQueue) || resolutionRetry.inFlight;
         IOSimpleLockUnlock(lengthLock);
     }
+    look |= linuxSetup && status == kIOReturnSuccess;
     if (!look && status == kIOReturnSuccess && lengthLock) {
         IOSimpleLockLock(lengthLock);
         look = BTLEAdv::inquiryActive(inquiryState);
@@ -1201,6 +1255,38 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
             IOSimpleLockUnlock(lengthLock);
             if (changed && buffer->writeBytes(0, event, size) == size && size == 3)
                 bytesTransferred = 3;
+        }
+    }
+    if (held && linuxSetup && bytesTransferred >= 3) {
+        uint8_t event[16] = {};
+        size_t size = min(size_t(bytesTransferred), sizeof(event));
+        const size_t before = size;
+        if (buffer->readBytes(0, event, size) == size && BTLEAdv::setupEventKind(event[0])) {
+            IOSimpleLockLock(lengthLock);
+            const uint32_t errors = setupState.hardwareErrors, hidden = setupState.codedHidden;
+            const bool changed = BTLEAdv::setupEvent(setupState, event, &size, nowNanoseconds());
+            const BTLEAdv::SetupState &now = setupState;
+            const uint32_t errorsNow = now.hardwareErrors, hiddenNow = now.codedHidden, coded = now.codedCommands;
+            const uint32_t lastError = now.lastHardwareError;
+            int statuses[BTLEAdv::kSetupCommands];
+            for (unsigned i = 0; i < BTLEAdv::kSetupCommands; ++i)
+                statuses[i] = now.status[i];
+            IOSimpleLockUnlock(lengthLock);
+            if (changed && buffer->writeBytes(0, event, size) == size && size < before) {
+                bytesTransferred = uint32_t(size);
+                static const char *const names[BTLEAdv::kSetupCommands] = {"BTLEAdvSetupDataLength", "BTLEAdvSetupPhy",
+                                                                           "BTLEAdvSetupLinkPolicy", "BTLEAdvSetupAccept"};
+                for (unsigned i = 0; i < BTLEAdv::kSetupCommands; ++i)
+                    if (statuses[i] >= 0)
+                        noteHook(names[i], uint32_t(statuses[i]));
+                noteHook("BTLEAdvCodedCommands", coded);
+            }
+            if (hiddenNow != hidden)
+                noteHook("BTLEAdvCodedHidden", hiddenNow);
+            if (errorsNow != errors) {
+                noteHook("BTLEAdvHardwareErrors", errorsNow);
+                noteHook("BTLEAdvLastHardwareError", lastError);
+            }
         }
     }
     if (held) {
@@ -1336,6 +1422,8 @@ static void rewriteCompletion(void *owner, void *parameter, IOReturn status, uin
                 }
                 if (!irkRewrote && delayed->lengthWrapped)
                     rewritten = BTLEAdv::rewriteEvent(lengthState, event, size);
+                if (linuxSetup && rewritten != size)
+                    BTLEAdv::setupRealValues(setupState, event, rewritten);
                 IOSimpleLockUnlock(lengthLock);
             }
             if (newlyResolved)
@@ -1557,6 +1645,8 @@ PluginConfiguration ADDPR(config) {
         patchLocalKeys = checkKernelArgument("-btleadvlocalkeys");
         patchIrkList = checkKernelArgument("-btleadvirklist");
         patchSwIrk = patchIrkList && checkKernelArgument("-btleadvswirk");
+        linuxSetup = !checkKernelArgument("-btleadvnolinux");
+        BTLEAdv::setupStart(setupState, linuxSetup, -1);
         if (patchSwIrk)
             noteHook("BTLEAdvSwIrkEnabled", 1);
         {

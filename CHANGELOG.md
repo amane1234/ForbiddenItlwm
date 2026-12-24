@@ -12,6 +12,7 @@
 - `tools/build.py` and `tools/build_btleadv.py` work with a relative `--out` again when they build the Rust core: its object went to a folder inside `ForbiddenCoreRust` and the link failed.
 
 **Bluetooth**
+- **BTLEAdvFixup sets what Linux sets on every Intel controller**, where `bluetoothd` doesn't: longer LE packets (251 bytes instead of 27), the 2M speed, sniff mode for classic devices from the start, and 20 seconds to accept a connection. LE Coded PHY, broken on the 9260, 9560, AX200 and AX201, is hidden from macOS. `-btleadvnolinux` turns it off. Not tested on hardware.
 - **`-btleadvswirk`: the Filter Accept List commands BTLEAdvFixup adds no longer confuse `bluetoothd`.** The controller's answers to BTLEAdvFixup's own LE Add/Remove Device To Filter Accept List commands reached `bluetoothd`, which then took one of them as the answer to its own next add or remove. They are now turned into a Command Complete for no command (opcode `0x0000`), and their status is checked: an add the controller refuses is no longer recorded as being in the list. BTLEAdvFixup's own commands also go out one at a time (each waits up to 30 ms for the previous answer), so an IRK clear no longer sends up to 16 removes back to back, past the controller's 3-command limit. New counters: `BTLEAdvSwIrkFalSwallowed`, `BTLEAdvSwIrkFalRefused`, `BTLEAdvSwIrkFalExpired`, `BTLEAdvSwIrkFalPaceTimeouts`.
 
 **From Linux's iwlwifi, for the AX200 and its relatives** (not tested on hardware)

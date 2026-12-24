@@ -51,7 +51,8 @@ inline bool same(const uint8_t *a, const uint8_t *b) {
 }
 // hci is the whole command, opcode first. Call this for every outgoing command. The returned
 // action must be sent after the command itself, since a set exists only after 0x2036.
-inline Action onCommand(State &s, const uint8_t *hci, size_t length, bool extendedScanning, bool irkList = false) {
+inline Action onCommand(State &s, const uint8_t *hci, size_t length, bool extendedScanning, bool irkList = false,
+                        bool linkEvents = false) {
     Action a{};
     if (!hci || length < 3) return a;
     const uint16_t op = uint16_t(hci[0] | hci[1] << 8);
@@ -142,10 +143,13 @@ inline Action onCommand(State &s, const uint8_t *hci, size_t length, bool extend
         // enhanced handler converts resolved Peer_Address_Type 0x02/0x03 into Public/Random identity
         // addresses instead of rejecting the resolved connection as an untracked Random address.
         const uint8_t want = uint8_t((extendedScanning ? 0x10 : 0) | (irkList ? 0x02 : 0));
-        if (want && length >= 11 && (hci[4] & want) != want) {
+        // linkEvents, as Linux (BTLEAdvSetup.hpp): bit 6, LE Data Length Change, and bit 11, LE PHY Update Complete.
+        const uint8_t want0 = linkEvents ? 0x40 : 0, want1 = uint8_t(want | (linkEvents ? 0x08 : 0));
+        if (length >= 11 && ((hci[3] & want0) != want0 || (hci[4] & want1) != want1)) {
             a.sendEventMask = true;
             for (unsigned i = 0; i < 11; ++i) a.output[i] = hci[i];
-            a.output[4] |= want;
+            a.output[3] |= want0;
+            a.output[4] |= want1;
             a.outputLength = 11;
         }
         break;
