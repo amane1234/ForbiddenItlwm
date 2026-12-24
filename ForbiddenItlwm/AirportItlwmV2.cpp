@@ -5138,7 +5138,7 @@ IOReturn AirportItlwm::outputStart(IONetworkInterface *interface, IOOptionBits o
     if (ifq_is_oactive(&ifp->if_snd) || queued >= capacity)
         return kIOReturnNoResources;
     // 32 packets, but not 32 times the 16 KB of TCP data that one can have (ItlTxOffload.hpp): the rest waits in macOS's
-    // queue, which sorts it. If the card took all of this, it is asked for at once.
+    // queue, which sorts it. macOS calls again as long as there is something in it.
     uint32_t left = MIN(32U, capacity - queued);
     size_t bytes = 0;
     while (left && bytes < 64 * 1024) {
@@ -5158,8 +5158,6 @@ IOReturn AirportItlwm::outputStart(IONetworkInterface *interface, IOOptionBits o
     (*ifp->if_start)(ifp);
     if (ifq_is_oactive(&ifp->if_snd))
         return kIOReturnNoResources;
-    if (left && bytes >= 64 * 1024)
-        interface->signalOutputThread();
     return kIOReturnSuccess;
 #else
     if (ifq_is_oactive(&ifp->if_snd))

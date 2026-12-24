@@ -64,6 +64,11 @@ Also unchecked: that the firmware's channel switch notifications have the layout
 3. **Fuzz the Rust code** (`cargo-fuzz` on the parsers) next to the differential tests, which only compare against the old C++.
 4. **Upstream questions.** The HE data policy word (OpenBSD writes a reciprocal into the field iwlwifi calls `data_policy`) and the beacon filter being left off upstream are worth asking the upstream projects; no PR, per the maintainer.
 
+## Asked for, not started
+
+- **RSS** (spreading received packets over several queues and processors). The AX200 and AX201 firmware supports it (capability 68, `RSS_CONFIG_CMD`, `RFH_QUEUE_CONFIG_CMD`). Here every received packet is handled on one work loop, so more queues alone would add interrupts and split each Block Ack session's order over the queues, and make it slower. It needs the receive path (reordering, replay checks, AirDrop's listener, net80211) to run on several threads first.
+- **TDLS** (devices on one access point talking directly). The firmware supports it, without channel switching. Linux's driver only adds the peer's station; the setup frames are mac80211's and the key handshake wpa_supplicant's, which macOS has no counterpart of, so the driver would need all three, plus a second encrypted station with its own queues, Block Ack sessions and replay counters, and a way to give way to AirDrop. Linux doesn't start it by itself either. Only a Windows or Android device could use it: Apple's don't support it.
+
 ## Decided against, for now
 
 - WoWLAN/D3, uAPSD by default, SAE parser port (nothing to port), porting the AWDL state machines or crypto to Rust.
