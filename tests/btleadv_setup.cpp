@@ -64,6 +64,17 @@ int main() {
     Bytes connect = {0x43, 0x20, 26, 0, 1, 0, 1, 2, 3, 4, 5, 6, 4}; command(connect); connect[12] = 3; command(connect);
     assert(s.codedCommands == 3);
 
+    // and out of the commands, on those controllers: the PHY and its parameters, nothing else
+    const auto strip = [](Bytes b) { uint8_t out[kCodedCommandMax]; size_t n = 0; b.shrink_to_fit(); return withoutCoded(b.data(), b.size(), out, &n) ? Bytes(out, out + n) : Bytes(); };
+    assert(strip({0x41, 0x20, 13, 1, 0, 5, 0, 16, 0, 16, 0, 1, 48, 0, 48, 0}) == (Bytes{0x41, 0x20, 8, 1, 0, 1, 0, 16, 0, 16, 0}));
+    assert(strip({0x41, 0x20, 8, 1, 0, 4, 1, 48, 0, 48, 0}).empty() && strip({0x41, 0x20, 8, 1, 0, 1, 0, 16, 0, 16, 0}).empty());   // only it, not it
+    assert(strip({0x41, 0x20, 13, 1, 0, 5, 0, 16, 0, 16, 0, 1, 48, 0, 48}).empty() && strip({0x41, 0x20, 8, 1, 0, 5, 0, 16, 0, 16, 0}).empty());
+    Bytes both = {0x43, 0x20, 58, 0, 1, 0, 1, 2, 3, 4, 5, 6, 7}; for (int i = 0; i < 48; ++i) both.push_back(uint8_t(i / 16 + 1));
+    Bytes less(both.begin(), both.end() - 16); less[2] = 42; less[12] = 3; assert(strip(both) == less);
+    assert(strip({0x31, 0x20, 3, 0, 7, 4}) == (Bytes{0x31, 0x20, 3, 0, 3, 1}) && strip({0x31, 0x20, 3, 0, 3, 3}).empty());
+    assert(strip({0x32, 0x20, 7, 0x40, 0, 0, 6, 4, 2, 0}) == (Bytes{0x32, 0x20, 7, 0x40, 0, 0, 2, 1, 2, 0}) && strip({0x32, 0x20, 7, 0x40, 0, 2, 0, 4, 0, 0}) == (Bytes{0x32, 0x20, 7, 0x40, 0, 2, 0, 1, 0, 0}));
+    { Bytes adv(28, 0); adv[0] = 0x36; adv[1] = 0x20; adv[2] = 25; adv[23] = 3; assert(strip(adv).empty()); }
+
     // the values the controller told go into the made-up events of the same link
     Bytes real = {0x3e, 11, 7, 0x40, 0x00, 0xfb, 0, 0x48, 8, 0xfb, 0, 0x48, 8}; const Bytes realWas = real;
     assert(!event(real) && real == realWas);

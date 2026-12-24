@@ -623,6 +623,43 @@ static void irkMarkerDone(void *owner, void *, IOReturn status, uint32_t bytesTr
         original.action(original.owner, original.parameter, status, reported);
 }
 
+// bluetoothd's own command with other bytes, in a buffer of its own (its descriptor is read-only). bluetoothd sees its
+// length and the controller's answer. False: nothing went out, the original goes instead.
+static bool sendReplaced(void *that, IOService *provider, const StandardUSB::DeviceRequest &request, const uint8_t *bytes,
+                         size_t size, size_t originalLength, unsigned int &length, IOUSBHostCompletion *completion,
+                         uint32_t timeout, IOReturn &result) {
+    auto *buffer = IOBufferMemoryDescriptor::withBytes(bytes, size, kIODirectionOut);
+    if (!buffer)
+        return false;
+    IrkMarkerCompletion *ctx = completion ? static_cast<IrkMarkerCompletion *>(IOMalloc(sizeof(IrkMarkerCompletion))) : nullptr;
+    if ((completion && !ctx) || buffer->prepare(kIODirectionOut) != kIOReturnSuccess) {
+        if (ctx)
+            IOFree(ctx, sizeof(*ctx));
+        buffer->release();
+        return false;
+    }
+    StandardUSB::DeviceRequest replaced = request;
+    replaced.wLength = uint16_t(size);
+    unsigned int sent = uint32_t(size);
+    if (ctx) {
+        ctx->original = *completion;
+        ctx->buffer = buffer;
+        ctx->originalLength = uint32_t(originalLength);
+        ctx->wrapped = {ctx, irkMarkerDone, nullptr};
+    }
+    result = FunctionCast(patched_device_request, orig_device_request)(that, provider, replaced, nullptr, buffer, sent,
+                                                                       ctx ? &ctx->wrapped : nullptr, timeout);
+    if (!ctx || result != kIOReturnSuccess) {   // else irkMarkerDone cleans up
+        buffer->complete(kIODirectionOut);
+        buffer->release();
+        if (ctx)
+            IOFree(ctx, sizeof(*ctx));
+    }
+    if (!ctx && result == kIOReturnSuccess)
+        length = uint32_t(originalLength);
+    return true;
+}
+
 static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
                                    IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion,
                                    uint32_t timeout, const uint8_t *hci, size_t hciLength) {
@@ -885,6 +922,35 @@ static IOReturn sendIrkTranslation(void *that, IOService *provider, StandardUSB:
     return result;
 }
 
+// The first bytes of an HCI command on its way out, and how many.
+static size_t readCommand(const StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor, uint8_t *out,
+                          size_t capacity) {
+    size_t size = 0;
+    if (data) {
+        size = min(size_t(request.wLength), capacity);
+        lilu_os_memcpy(out, data, size);
+    }
+#if defined(BTLEADV_VENTURA)
+    // Ventura: the command's descriptor reaches this hook already prepared, so it is read as it is.
+    // IntelBTPatcher reads it this way before Sequoia and prepares it only from Sequoia, where it comes
+    // unprepared (IntelBluetoothFirmware 50e971c5, 01cc1806: "reduce side effect for systems before
+    // Sequoia"). With the prepare and complete here, Ventura's bluetoothd got "Read Stored Keys failed
+    // STATUS 701" right after it opened the controller and restarted Bluetooth in a loop; IntelBTPatcher
+    // alone didn't. Whether this pair caused it is still to be tested on hardware.
+    else if (descriptor) {
+        size = min(size_t(request.wLength), min(size_t(descriptor->getLength()), capacity));
+        descriptor->readBytes(0, out, size);
+    }
+#else
+    else if (descriptor && descriptor->prepare(kIODirectionOut) == kIOReturnSuccess) {
+        size = min(size_t(request.wLength), min(size_t(descriptor->getLength()), capacity));
+        descriptor->readBytes(0, out, size);
+        descriptor->complete(kIODirectionOut);
+    }
+#endif
+    return size;
+}
+
 static IOReturn patched_device_request(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data,
                                        IOMemoryDescriptor *descriptor, unsigned int &length,
                                        IOUSBHostCompletion *completion, uint32_t timeout) {
@@ -894,28 +960,7 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
     // Class requests to the device carry HCI commands; bRequest isn't reliable for this.
     // HCI commands are class requests, host to device, addressed to the device (or its interface).
     if (hciLock && (request.bmRequestType == 0x20 || request.bmRequestType == 0x21) && isIntelBluetooth(that)) {
-        if (data) {
-            hciLength = min(size_t(request.wLength), sizeof(hci));
-            lilu_os_memcpy(hci, data, hciLength);
-        }
-#if defined(BTLEADV_VENTURA)
-        // Ventura: the command's descriptor reaches this hook already prepared, so it is read as it is.
-        // IntelBTPatcher reads it this way before Sequoia and prepares it only from Sequoia, where it comes
-        // unprepared (IntelBluetoothFirmware 50e971c5, 01cc1806: "reduce side effect for systems before
-        // Sequoia"). With the prepare and complete here, Ventura's bluetoothd got "Read Stored Keys failed
-        // STATUS 701" right after it opened the controller and restarted Bluetooth in a loop; IntelBTPatcher
-        // alone didn't. Whether this pair caused it is still to be tested on hardware.
-        else if (descriptor) {
-            hciLength = min(size_t(request.wLength), min(size_t(descriptor->getLength()), sizeof(hci)));
-            descriptor->readBytes(0, hci, hciLength);
-        }
-#else
-        else if (descriptor && descriptor->prepare(kIODirectionOut) == kIOReturnSuccess) {
-            hciLength = min(size_t(request.wLength), min(size_t(descriptor->getLength()), sizeof(hci)));
-            descriptor->readBytes(0, hci, hciLength);
-            descriptor->complete(kIODirectionOut);
-        }
-#endif
+        hciLength = readCommand(request, data, descriptor, hci, sizeof(hci));
     }
     if (patchIrkList && hciLength >= 3) {
         const uint16_t op = BTLEAdv::hciOpcode(hci, hciLength);
@@ -1093,7 +1138,21 @@ static IOReturn patched_device_request(void *that, IOService *provider, Standard
     } else if (lengthLock && forwardOp == BTLEAdv::kOpCreateConnection) {
         endInquiryBeforeConnect(that, provider, request, timeout);
     }
-    const IOReturn result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, data, descriptor, length, completion, timeout);
+    // LE Coded PHY out of a command on a controller where it doesn't work (BTLEAdvSetup.hpp). Rare, so it's read again whole.
+    IOReturn result = kIOReturnSuccess;
+    bool replaced = false;
+    if (linuxSetup && setupState.hideCoded && BTLEAdv::namesCoded(hci, hciLength) && request.wLength <= BTLEAdv::kCodedCommandMax) {
+        uint8_t whole[BTLEAdv::kCodedCommandMax] = {}, without[BTLEAdv::kCodedCommandMax] = {};
+        const size_t wholeLength = readCommand(request, data, descriptor, whole, sizeof(whole));
+        size_t withoutLength = 0;
+        if (wholeLength == request.wLength && BTLEAdv::withoutCoded(whole, wholeLength, without, &withoutLength) &&
+            sendReplaced(that, provider, request, without, withoutLength, wholeLength, length, completion, timeout, result)) {
+            replaced = true;
+            noteHook("BTLEAdvCodedRemoved", __atomic_add_fetch(&setupState.codedRemoved, 1, __ATOMIC_RELAXED));
+        }
+    }
+    if (!replaced)
+        result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, data, descriptor, length, completion, timeout);
     if (falTheirs && result != kIOReturnSuccess) {
         IOSimpleLockLock(lengthLock);
         falQueue.dropNewest(forwardOp, false);

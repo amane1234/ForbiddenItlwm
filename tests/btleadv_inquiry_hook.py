@@ -142,7 +142,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([str(exe)], check=True)
 
 # The state is changed before the command goes out, since its answer can arrive before the call returns.
-forward = request.index("const IOReturn result = FunctionCast(patched_device_request, orig_device_request)")
+forward = request.index("result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, data")
 for before in ("onInquiryCommand(inquiryState", "endInquiryBeforeConnect(that", "inquiryState = BTLEAdv::InquiryState{};"):
     assert 0 <= request.index(before) < forward, before
 assert request.index("onInquiryCommandFailed(inquiryState") > forward

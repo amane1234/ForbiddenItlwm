@@ -35,6 +35,28 @@ This beta has been tested on one hackintosh: an HP Envy x360 13-bf with an Intel
 
 If you only want the Wi-Fi driver and don't use `-btleadv`, leave BTLEAdvFixup out and keep IntelBTPatcher enabled (or use IntelBTUnified instead of IntelBluetoothFirmware and IntelBTPatcher), as with AirportItlwm.
 
+## Newer Bluetooth firmware (optional)
+
+IntelBluetoothFirmware's files for the AX201 are from the end of 2019; Linux uses a build of 2026. `tools/bt_firmware.py` puts Linux's files into a source tree of IntelBluetoothFirmware, which you then build yourself. Not tested on hardware: keep the kext you have, and go back to it if Bluetooth doesn't start or gets worse.
+
+```bash
+git clone https://github.com/OpenIntelWireless/IntelBluetoothFirmware
+```
+
+```bash
+git clone --depth=1 https://github.com/acidanthera/MacKernelSDK IntelBluetoothFirmware/MacKernelSDK
+```
+
+```bash
+python3 tools/bt_firmware.py IntelBluetoothFirmware
+```
+
+```bash
+cd IntelBluetoothFirmware && xcodebuild -target IntelBluetoothFirmware -configuration Release
+```
+
+The kext is in `build/Release`. The last step needs Xcode and follows that project's own build script; it hasn't been tried here. After a full shutdown (not a restart, the controller keeps its firmware) the new one is loaded. `--prefix ibt-20-` is for the AX200.
+
 ## Building
 
 You need the Xcode Command Line Tools (`xcode-select --install`). Full Xcode isn't needed. The build was tested with Python 3 on the Intel hackintosh it was developed on.

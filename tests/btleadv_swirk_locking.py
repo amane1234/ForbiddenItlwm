@@ -75,14 +75,14 @@ assert own.index("waitOwnFalAnswered()") < own.index("falQueue.push(") < own.ind
 assert "falQueue.dropNewest(op, true)" in own
 assert "sendExtra(that, provider, request, falCmd" not in src, "raw FAL extras bypass FalCommandQueue"
 assert "sendExtra(that, provider, request, rmCmd" not in src
-assert pdr.index("falQueue.push(forwardOp, false") < pdr.index("const IOReturn result = FunctionCast(patched_device_request")
+assert pdr.index("falQueue.push(forwardOp, false") < pdr.index("result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, data")
 assert "falQueue.take(event, &rewritten" in rc
 assert "swIrkTable.falAddRefused(own.idType, own.idAddr, own.rpa, falStatus)" in rc
 # 7. IRK clear removes are paced and the marker waits for them.
 assert sit.index("removeOwnFal(") < sit.index("waitOwnFalAnswered();") < sit.index("kIrkMarker")
 
 # 8. Owed commands go out before bluetoothd's own scan, connection or advertising start.
-forward = pdr.index("const IOReturn result = FunctionCast(patched_device_request")
+forward = pdr.index("result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, data")
 assert pdr.index("BTLEAdv::startsActivity(") < pdr.index("refreshOwnFal(") < pdr.index("retryResolution(") < forward
 assert forward < pdr.index("BTLEAdv::noteScan(")
 retry = extract("static void retryResolution(")

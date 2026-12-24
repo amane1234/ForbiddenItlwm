@@ -12,7 +12,7 @@ code = src[start:src.index("\n}\n", start) + 3]
 request = src[src.index("    bool legacyScanAddress = false;\n    unsigned remoteReads"):]
 # bluetoothd's command is noted first, the defaults go out next, then everything else and the command itself
 assert request.index("BTLEAdv::setupCommand(") < request.index("sendSetup(that, provider, request, timeout);") < \
-    request.index("retryResolution(that") < request.index("const IOReturn result = FunctionCast(patched_device_request")
+    request.index("retryResolution(that") < request.index("result = FunctionCast(patched_device_request, orig_device_request)(that, provider, request, data")
 assert request.index("const int product = usbProduct(that);") < request.index("IOSimpleLockLock(lengthLock);")   # it takes a lock
 done = src[src.index("static void rewriteCompletion("):]
 assert done.index("BTLEAdv::setupEvent(") < done.index("if (bytesTransferred >= 6) {") and \
@@ -81,6 +81,13 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-btsetup-") as directory:
     subprocess.run(["xcrun", "clang++", "-std=c++14", "-w", "-I" + str(root / "BTLEAdvFixup"), "-fsanitize=address,undefined",
                     str(test), "-o", str(output)], check=True)
     subprocess.run([str(output)], check=True)
+
+# A command without LE Coded PHY goes instead of the original, never beside it, and its buffer is freed exactly once
+assert request.index("sendReplaced(that, provider, request, without") < request.index("if (!replaced)\n        result = ")
+swap = src[src.index("static bool sendReplaced("):]
+swap = swap[:swap.index("\n}\n")]
+assert swap.index("if (!ctx || result != kIOReturnSuccess) {") < swap.index("IOFree(ctx, sizeof(*ctx));", swap.index("FunctionCast("))
+assert "ctx->originalLength = uint32_t(originalLength);" in swap and "length = uint32_t(originalLength);" in swap
 
 # -btleadvusbidle: off without its flag, asked before each read, and never with a lock held across a call into the USB stack
 idle = src[src.index("static void applyIdlePolicy("):]

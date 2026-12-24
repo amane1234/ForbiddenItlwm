@@ -41,7 +41,7 @@ struct SetupState {
     uint16_t waiting;           // ours without an answer, 0 none
     uint64_t sentNs;
     int status[kSetupCommands]; // the controller's answers to ours, -1 none
-    uint32_t seen, codedCommands, codedHidden, hardwareErrors;
+    uint32_t seen, codedCommands, codedHidden, codedRemoved, hardwareErrors;
     uint8_t lastHardwareError, replace;
     SetupLink links[kSetupLinks];
 };
@@ -70,6 +70,34 @@ inline bool namesCoded(const uint8_t *hci, size_t length) {
     case kOpExtAdvParams: return length >= 26 && (hci[23] == 3 || hci[25] == 3);    // primary and secondary PHY
     default: return false;
     }
+}
+// The same command without LE Coded PHY, as Linux never asks for it there: true and in `out` (as long as `hci`), with
+// *outLength. False: it isn't one of these, is cut short, or names nothing else.
+enum : size_t { kCodedCommandMax = 64 };
+inline bool withoutCoded(const uint8_t *hci, size_t length, uint8_t out[kCodedCommandMax], size_t *outLength) {
+    if (!namesCoded(hci, length) || length > kCodedCommandMax || length != size_t(hci[2]) + 3) return false;
+    for (size_t i = 0; i < length; ++i) out[i] = hci[i];
+    *outLength = length;
+    const uint16_t op = uint16_t(hci[0] | hci[1] << 8);
+    if (op == kOpLeDefaultPhy || op == kOpLeSetPhy) {
+        // All_PHYs, TX and RX. A direction with nothing left gets 1M.
+        const size_t at = op == kOpLeDefaultPhy ? 4 : 6;
+        for (size_t i = at; i < at + 2; ++i) {
+            const bool was = out[i] != 0;
+            out[i] &= 3;
+            if (was && !out[i]) out[i] = 1;
+        }
+        return true;
+    }
+    if (op == kOpExtAdvParams) return false;
+    // A block of parameters for each PHY named, Coded last: 5 bytes for a scan, 16 for a connection.
+    const size_t phys = op == kOpLeExtScanParams ? 5 : 12, block = op == kOpLeExtScanParams ? 5 : 16;
+    const unsigned rest = hci[phys] & 3u, blocks = (rest & 1) + (rest >> 1) + 1;
+    if (!rest || (hci[phys] & ~7u) || length != phys + 1 + blocks * block) return false;
+    out[phys] = uint8_t(rest);
+    *outLength = length - block;
+    out[2] = uint8_t(*outLength - 3);
+    return true;
 }
 // Every command of bluetoothd's, before it goes out.
 inline void setupCommand(SetupState &s, const uint8_t *hci, size_t length) {
