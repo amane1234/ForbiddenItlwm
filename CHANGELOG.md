@@ -27,8 +27,8 @@
 - **Moving between access points**, opt-in with `-itlwmroam`: 802.11v requests to move are followed and answered, 802.11k neighbor lists shorten the search, and on Sequoia and Tahoe the driver moves by itself, which it didn't before because macOS names one access point per join. 802.11r isn't part of it.
 
 **Battery and speed from iwlwifi, for the AX200 and AX201** (not tested on hardware; [flags](docs/BOOT-FLAGS.md))
-- **AirDrop's listener can rest while nothing uses it**, opt-in with `-itlwmawdlrest`. It kept the radio awake the whole time, so the firmware's power management never came on with AirDrop there, which is the default. With the flag it goes 30 s after macOS turned AWDL off and comes back when macOS turns it on.
-- **One receive antenna while idle**, opt-in with `-itlwmsmps` (dynamic SM power save, Linux's default with power saving).
+- **AirDrop's listener rests while nothing uses it.** It kept the radio awake the whole time, so the firmware's power management never came on with AirDrop there, which is the default. Now it goes 30 s after macOS turned AWDL off and comes back when macOS turns it on. `-itlwmnoawdlrest` keeps it there.
+- **One receive antenna while idle** (dynamic SM power save, Linux's default with power saving). `-itlwmnosmps` turns it off.
 - **Beacons with less power:** with the power management the firmware may receive a router's 1 and 6 Mbit/s beacons in its low-power mode. `-itlwmnolprx` turns it off.
 - **The card's checksums are used:** macOS no longer adds up every downloaded packet again. `-itlwmnorxcsum` turns it off.
 - **Longer uploads per transmission on 2.4 GHz with Wi-Fi 6:** up to 512 KB instead of 64 KB, as much as the router says it takes. With every router the limits are now the ones it announces, for the length and for the gap between frames; the gap was always the Mac's own.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """What the AX200 family gets from iwlwifi for battery and speed, in the driver's own code: when AirDrop's listener rests
-(-itlwmawdlrest), low-power beacons in the power command, checksums the card has checked, the A-MPDU limits of an access
+(off with -itlwmnoawdlrest), low-power beacons in the power command, checksums the card has checked, the A-MPDU limits of an access
 point, and the interrupt time."""
 from pathlib import Path
 import re
@@ -48,7 +48,9 @@ assert mpdu.index("if (iwx_rx_hwdecrypt(") < mpdu.index("iwx_rx_checksum(sc, m, 
 listener = source[source.index("int ItlIwx::\nawdlCoexListener("):source.index("int ItlIwx::\nawdlCoexListenerBody(")]
 assert "IWX_WRITE_1(sc, IWX_CSR_INT_COALESCING, itlIntCoalescing());" in listener
 assert source.count("IWX_CSR_INT_COALESCING, itlIntCoalescing()") == 2 and "INT_COALESCING, awdlIntCoalescing" not in source
-# -itlwmsmps only: firmware 68 gets the antennas in RLC_CONFIG
+# Both are on unless their flag says no
+assert 'awdlRest.enabled = !PE_parse_boot_argn("-itlwmnoawdlrest"' in source and 'itlSmpsFlag = !PE_parse_boot_argn("-itlwmnosmps"' in source
+# Firmware 68 gets the antennas in RLC_CONFIG as well, unless -itlwmnosmps
 assert "if (phyErr || !itlSmpsFlag || action == IWX_FW_CTXT_ACTION_REMOVE ||" in source
 
 program = r"""

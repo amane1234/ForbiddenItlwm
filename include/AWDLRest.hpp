@@ -1,4 +1,4 @@
-// -itlwmawdlrest: AirDrop's listener rests while macOS has AWDL off.
+// AirDrop's listener rests while macOS has AWDL off (-itlwmnoawdlrest keeps it there).
 //
 // The listener keeps the radio awake all the time, on AirDrop's channel or the Wi-Fi's, so the card's power management is
 // off while it is there, and Wi-Fi shares the airtime with it. macOS turns AWDL off when nothing uses it and on again when

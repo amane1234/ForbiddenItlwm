@@ -53,7 +53,7 @@ inline Smps wantedSmps(const Notif &n, bool usable, bool schema2, unsigned phyId
     return n.activity >= kLowTraffic ? Smps::Dynamic : Smps::Off;
 }
 
-// With the power management (-itlwmsmps): one antenna while idle, unless Bluetooth needs more than that already.
+// With the power management (off with -itlwmnosmps): one antenna while idle, unless Bluetooth needs more than that already.
 inline Smps withPowerSave(Smps bluetooth, bool powerSave)
 {
     return bluetooth == Smps::Off && powerSave ? Smps::Dynamic : bluetooth;

@@ -193,8 +193,9 @@ static bool itlLprxFlag = true, itlBeaconSeen, itlBeaconLowRate;
 // Checksums the card has checked (ItlRxCsum.hpp), and packets of the access point with them. ITLRxChecksum.
 static bool itlRxCsumFlag = true;
 static uint32_t itlRxCsumGood, itlRxCsumOther;
-// -itlwmsmps: with the power management, one receive antenna is on until a frame with two streams is announced (dynamic SM
-// power save, Linux's default with power saving). The access point is told so, as btCoexUpdate() does for Bluetooth.
+// With the power management, one receive antenna is on until a frame with two streams is announced (dynamic SM power save,
+// Linux's default with power saving). The access point is told so, as btCoexUpdate() does for Bluetooth. -itlwmnosmps turns
+// it off.
 static bool itlSmpsFlag;
 static bool itlPsmWanted();
 static ItlAWDL::ListenerRest awdlRest;
@@ -10827,7 +10828,7 @@ awdlCoexTxTimeout(void *arg)
         task_add(systq, &awdlCoexTxTaskEntry);
 }
 
-// -itlwmawdlrest: takes AirDrop's listener away while macOS has AWDL off, and brings it back (AWDLRest.hpp). In the gate.
+// Takes AirDrop's listener away while macOS has AWDL off, and brings it back (AWDLRest.hpp). In the gate.
 void ItlIwx::
 awdlCoexRest(struct iwx_softc *sc)
 {
@@ -31628,8 +31629,8 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         itlCsaFlag = !PE_parse_boot_argn("-itlwmnocsa", &dummy, sizeof(dummy));
         itlDtimSkipFlag = !PE_parse_boot_argn("-itlwmnodtimskip", &dummy, sizeof(dummy));
         itlLprxFlag = !PE_parse_boot_argn("-itlwmnolprx", &dummy, sizeof(dummy));
-        itlSmpsFlag = PE_parse_boot_argn("-itlwmsmps", &dummy, sizeof(dummy));
-        awdlRest.enabled = PE_parse_boot_argn("-itlwmawdlrest", &dummy, sizeof(dummy));
+        itlSmpsFlag = !PE_parse_boot_argn("-itlwmnosmps", &dummy, sizeof(dummy));
+        awdlRest.enabled = !PE_parse_boot_argn("-itlwmnoawdlrest", &dummy, sizeof(dummy));
         itlRxCsumFlag = !PE_parse_boot_argn("-itlwmnorxcsum", &dummy, sizeof(dummy));
         if (OSSerializer *live = OSSerializer::forTarget(nullptr, itlRxCsumSerialize)) {
             IORegistryEntry::getRegistryRoot()->setProperty("ITLRxChecksum", live);
