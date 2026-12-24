@@ -10,7 +10,7 @@
 //!
 //! The data of a PNVM section is copied once, into the DMA memory; the C collected it in a growing buffer first.
 
-use crate::ffi::{Bytes, BytesMut, Out};
+use crate::ffi::{write, Bytes, BytesMut, Out};
 use crate::fw::{check_header, le32, skip_length, tlv_header, EINVAL, HEADER_SIZE, TLV_HEADER};
 use crate::iwm_fw::{
     check_cipher_schemes, first_u32, only_u32, read_version, set_bits, store_calib, store_cmd_versions, store_section,
@@ -408,11 +408,11 @@ pub extern "C" fn itl_iwx_pnvm_copy(section: Bytes, to: BytesMut) -> bool {
     let mut fits = true;
     pnvm_section(section.or_empty(), |ty, value| {
         let Some(data) = pnvm_data(ty, value) else { return };
-        let Some((here, rest)) = core::mem::take(&mut to).split_at_mut_checked(data.len()) else {
+        let Some((here, rest)) = to.split_at_checked(data.len()) else {
             fits = false;
             return;
         };
-        here.copy_from_slice(data);
+        write(here, data);
         to = rest;
     });
     fits
@@ -549,8 +549,8 @@ mod tests {
             let p = pnvm_read(pnvm_next(&mut left, &sku).unwrap().unwrap(), 0x42, 6);
             assert_eq!((p.size, p.version, p.hw_match, p.damaged), (4, rf, hw_match, false));
             let mut data = [0; 4];
-            assert!(!itl_iwx_pnvm_copy(p.section, BytesMut::from(&mut data[..3])));
-            assert!(itl_iwx_pnvm_copy(p.section, BytesMut::from(&mut data[..])));
+            assert!(!itl_iwx_pnvm_copy(p.section, BytesMut::from(crate::ffi::cells(&mut data[..3]))));
+            assert!(itl_iwx_pnvm_copy(p.section, BytesMut::from(crate::ffi::cells(&mut data))));
             assert_eq!(data, [1, 2, rf as u8, 3]);
         }
         assert_eq!(pnvm_next(&mut left, &sku), Ok(None));

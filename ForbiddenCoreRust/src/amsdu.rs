@@ -2,7 +2,8 @@
 //! before it goes to the firmware, and the builder. The C++ these replace is the reference; the one difference is that a
 //! length that would overflow makes a result 0 (refused) instead of wrapping around.
 
-use crate::ffi::{Bytes, BytesMut, Slice};
+use crate::ffi::{write, Bytes, BytesMut, Slice};
+use core::cell::Cell;
 
 const SUB_HEADER: usize = 14; // DA, SA, length (big-endian)
 const QOS_HEADER: usize = 26; // 802.11 data header + QoS control
@@ -160,7 +161,7 @@ pub extern "C" fn itl_amsdu_build(frames: Slice<Bytes>, tid: u8, sequence: u16, 
 }
 
 /// Writes nothing when it returns 0
-fn build(frames: &[Bytes], tid: u8, sequence: u16, out: &mut [u8]) -> usize {
+fn build(frames: &[Bytes], tid: u8, sequence: u16, out: &[Cell<u8>]) -> usize {
     let Some(first) = frames.first().and_then(|f| f.or_empty().first_chunk::<DATA_HEADER>()) else { return 0 };
     for f in frames {
         // plain no-DS unicast data
@@ -175,25 +176,26 @@ fn build(frames: &[Bytes], tid: u8, sequence: u16, out: &mut [u8]) -> usize {
     }
     // 0 as well when a frame has no body
     let Some(length) = mpdu_length(frames.iter().map(|f| f.or_empty().len())).checked_sub(FCS) else { return 0 };
-    let Some((header, mut rest)) = out.get_mut(..length).and_then(|o| o.split_first_chunk_mut::<QOS_HEADER>()) else {
+    let Some((qos_header, mut rest)) = out.get(..length).and_then(|o| o.split_first_chunk::<QOS_HEADER>()) else {
         return 0;
     };
+    let mut header = [0; QOS_HEADER];
     header[..DATA_HEADER].copy_from_slice(first);
     header[0] = 0x88;
     header[22..24].copy_from_slice(&((sequence & 0xfff) << 4).to_le_bytes());
     header[24] = (tid & 7) | 0x80;
-    header[25] = 0;
+    write(qos_header, &header);
     let mut padding = 0;
     for f in frames {
         // these all succeed: `length` is the sum of what is taken here
         let Some((h, body)) = f.or_empty().split_first_chunk::<DATA_HEADER>() else { return 0 };
-        let Some((gap, after)) = rest.split_at_mut_checked(padding) else { return 0 };
-        let Some((sub, after)) = after.split_first_chunk_mut::<SUB_HEADER>() else { return 0 };
-        let Some((to, after)) = after.split_at_mut_checked(body.len()) else { return 0 };
-        gap.fill(0);
-        sub[..12].copy_from_slice(&h[4..16]); // DA = addr1 (no-DS), SA = addr2
-        sub[12..].copy_from_slice(&(body.len() as u16).to_be_bytes());
-        to.copy_from_slice(body);
+        let Some((gap, after)) = rest.split_at_checked(padding) else { return 0 };
+        let Some((sub, after)) = after.split_first_chunk::<SUB_HEADER>() else { return 0 };
+        let Some((to, after)) = after.split_at_checked(body.len()) else { return 0 };
+        gap.iter().for_each(|b| b.set(0));
+        write(&sub[..12], &h[4..16]); // DA = addr1 (no-DS), SA = addr2
+        write(&sub[12..], &(body.len() as u16).to_be_bytes());
+        write(to, body);
         rest = after;
         padding = pad(SUB_HEADER + body.len());
     }
@@ -218,12 +220,12 @@ mod tests {
         let frames = [Bytes::from(&a[..]), Bytes::from(&b[..])];
         let lens = [a.len(), b.len()];
         let mut out = [0u8; 400];
-        let n = build(&frames, 5, 7, &mut out);
+        let n = build(&frames, 5, 7, crate::ffi::cells(&mut out));
         assert_eq!(n, mpdu_length(lens.into_iter()) - FCS);
         assert!(well_formed(&out[..n], 2));
         assert!(!well_formed(&out[..n - 1], 2));
         assert!(!well_formed(&out[..n], 1));
-        assert_eq!(build(&frames, 5, 7, &mut out[..n - 1]), 0);
+        assert_eq!(build(&frames, 5, 7, crate::ffi::cells(&mut out[..n - 1])), 0);
     }
 
     #[test]

@@ -6,7 +6,8 @@
 //! (no capability, a channel that isn't valid), and a MAC override that doesn't fit is an invalid one. For sections that
 //! hold what is read from them the result is the same.
 
-use crate::ffi::{Bytes, BytesMut, Out};
+use crate::ffi::{write, Bytes, BytesMut, Out};
+use core::cell::Cell;
 use crate::fw::{le32, EINVAL};
 
 const ENOENT: i32 = 2;
@@ -331,7 +332,7 @@ pub extern "C" fn itl_iwm_nvm_read_response(resp: Bytes, offset: u16, out: Bytes
     0
 }
 
-fn read_response(resp: &[u8], offset: u16, out: &mut [u8]) -> Option<u16> {
+fn read_response(resp: &[u8], offset: u16, out: &[Cell<u8>]) -> Option<u16> {
     let (header, data) = resp.split_first_chunk::<8>()?;
     let head = le32(header);
     let (resp_offset, resp_length) = (head as u16, (head >> 16) as u16);
@@ -340,7 +341,7 @@ fn read_response(resp: &[u8], offset: u16, out: &mut [u8]) -> Option<u16> {
         return None;
     }
     let n = usize::from(resp_length);
-    out.get_mut(..n)?.copy_from_slice(data.get(..n)?);
+    write(out, data.get(..n)?)?;
     Some(resp_length)
 }
 
@@ -399,7 +400,7 @@ mod tests {
     #[test]
     fn read_response() {
         let mut out = [0u8; 4];
-        let mut run = |resp: &[u8], offset| super::read_response(resp, offset, &mut out);
+        let mut run = |resp: &[u8], offset| super::read_response(resp, offset, crate::ffi::cells(&mut out));
         assert_eq!(run(&[0, 0, 3, 0, 1, 0, 0, 0, 7, 8, 9], 0), Some(3));
         assert_eq!(run(&[0, 0, 3, 0, 1, 0, 0, 0, 7, 8], 0), None); // cut
         assert_eq!(run(&[0, 0, 5, 0, 1, 0, 0, 0, 7, 8, 9, 10, 11], 0), None); // more than asked for

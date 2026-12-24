@@ -2,7 +2,8 @@
 //! firmware command for the second. The Rust form of parseLimits(), parseGeo() and geoCommand() in include/ItlSar.hpp.
 //! AirportItlwmV2.cpp takes the numbers out of the ACPI package; one that isn't a number arrives as NOT_A_NUMBER.
 
-use crate::ffi::{BytesMut, Out, Slice};
+use crate::ffi::{write, BytesMut, Out, Slice};
+use core::cell::Cell;
 
 const DOMAIN_WIFI: u64 = 7;
 const NOT_A_NUMBER: u64 = u64::MAX;
@@ -91,7 +92,7 @@ fn geo(revision: u64, values: &[u64]) -> Option<Geo> {
 
 /// PER_CHAIN_LIMIT_OFFSET_CMD in version 2 (3 profiles, 2 bands), 4 (8, 2) or 5 (8, 3). None for another version or
 /// without room.
-fn geo_command(version: u8, geo: &Geo, out: &mut [u8]) -> Option<usize> {
+fn geo_command(version: u8, geo: &Geo, out: &[Cell<u8>]) -> Option<usize> {
     let (profiles, bands) = match version {
         2 => (3, 2),
         4 => (PROFILES, 2),
@@ -99,15 +100,16 @@ fn geo_command(version: u8, geo: &Geo, out: &mut [u8]) -> Option<usize> {
         _ => return None,
     };
     let length = 4 + profiles * bands * 4 + 4;
-    let out = out.get_mut(..length)?;
-    out.fill(0); // the first word: set the tables
-    let (_, records) = out.split_first_chunk_mut::<4>()?;
+    let mut all = [0; 4 + PROFILES * BANDS * 4 + 4]; // the first word 0: set the tables
+    let command = all.get_mut(..length)?;
+    let (_, records) = command.split_first_chunk_mut::<4>()?;
     let values = geo.profiles.iter().take(profiles).flat_map(|p| p.iter().take(bands));
     for (to, b) in records.chunks_exact_mut(4).zip(values) {
         to.copy_from_slice(&[b.max, 0, b.chain[0], b.chain[1]]);
     }
-    let (_, last) = out.split_last_chunk_mut::<4>()?;
+    let (_, last) = command.split_last_chunk_mut::<4>()?;
     last[0] = (geo.revision == 1).into(); // "South Korea", as iwlwifi
+    write(out, command)?;
     Some(length)
 }
 
@@ -137,6 +139,7 @@ pub extern "C" fn itl_sar_geo_command(version: u8, geo: Option<&Geo>, out: Bytes
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ffi::cells;
 
     fn numbers(head: &[u64], n: u64) -> Vec<u64> {
         head.iter().copied().chain(1..=n).collect()
@@ -162,9 +165,9 @@ mod tests {
         let g = geo(1, &numbers(&[7], 18)).unwrap();
         assert_eq!((g.count, g.profiles[0][2], g.profiles[2][1]), (3, Band { max: 4, chain: [5, 6] }, Band { max: 16, chain: [17, 18] }));
         let mut out = [0xee; 104];
-        assert_eq!(geo_command(4, &g, &mut out), Some(72));
+        assert_eq!(geo_command(4, &g, cells(&mut out)), Some(72));
         assert_eq!((&out[..8], out[68], out[72]), (&[0, 0, 0, 0, 1, 0, 2, 3][..], 1, 0xee));
-        assert!(geo_command(4, &g, &mut out[..71]).is_none() && geo_command(3, &g, &mut out).is_none());
+        assert!(geo_command(4, &g, cells(&mut out[..71])).is_none() && geo_command(3, &g, cells(&mut out)).is_none());
         assert!(geo(4, &numbers(&[7, 5], 96)).is_some() && geo(4, &numbers(&[7, 9], 96)).is_none() && geo(5, &numbers(&[7, 5], 96)).is_none());
     }
 }

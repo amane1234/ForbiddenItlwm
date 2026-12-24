@@ -8,7 +8,8 @@
 use crate::dot11::{
     header_length, move_header, tid, FC1_MORE_DATA, FC1_PROTECTED, FC1_PWR_MGT, FC1_RETRY, HEADER, TYPE_DATA, TYPE_MASK,
 };
-use crate::ffi::{Bytes, BytesMut, Out};
+use crate::ffi::{read, write, Bytes, BytesMut, Out};
+use core::cell::Cell;
 
 /// CCMP and TKIP headers: an IV and an extended IV
 const IV_SIZE: usize = 8;
@@ -40,6 +41,9 @@ pub struct Bip {
     pub mic: [u8; 8],
 }
 
+/// The longest header, with address 4, QoS and HT control fields, and the CCMP or TKIP header
+const LONGEST: usize = HEADER + 6 + 2 + 4 + IV_SIZE;
+
 /// The replay counter and the packet number of a frame with a CCMP or TKIP header
 fn packet_number(frame: &[u8], tkip: bool) -> Option<(i32, u64)> {
     let fc = *frame.first_chunk::<2>()?;
@@ -54,20 +58,25 @@ fn packet_number(frame: &[u8], tkip: bool) -> Option<(i32, u64)> {
 }
 
 /// ieee80211_input_hwdecrypt() for one key
-fn hwdecrypt(frame: &mut [u8], tkip: bool, same_pn: bool, tids: &mut [u64; 16], mgmt: &mut u64) -> i32 {
-    let Some(&fc) = frame.first_chunk::<2>() else { return HWDECRYPT_BAD };
+fn hwdecrypt(frame: &[Cell<u8>], tkip: bool, same_pn: bool, tids: &mut [u64; 16], mgmt: &mut u64) -> i32 {
+    let Some(fc) = read::<2>(frame) else { return HWDECRYPT_BAD };
     if fc[1] & FC1_PROTECTED == 0 {
         // the hardware has removed the IV and checked for replays
         return 0;
     }
-    let Some((counter, pn)) = packet_number(frame, tkip) else { return HWDECRYPT_BAD };
+    let mut front = [0; LONGEST];
+    for (to, from) in front.iter_mut().zip(frame) {
+        *to = from.get();
+    }
+    let front = front.get(..frame.len()).unwrap_or(&front);
+    let Some((counter, pn)) = packet_number(front, tkip) else { return HWDECRYPT_BAD };
     let last = usize::try_from(counter).ok().and_then(|c| tids.get_mut(c)).unwrap_or(mgmt);
     // the subframes of an A-MSDU that the hardware took apart have one PN
     if pn < *last || (pn == *last && !same_pn) {
         return HWDECRYPT_REPLAY;
     }
-    if let Some(flags) = frame.get_mut(1) {
-        *flags &= !FC1_PROTECTED;
+    if let Some(flags) = frame.get(1) {
+        flags.set(fc[1] & !FC1_PROTECTED);
     }
     if move_header(frame, header_length(fc), IV_SIZE).is_none() {
         return HWDECRYPT_BAD;
@@ -76,16 +85,16 @@ fn hwdecrypt(frame: &mut [u8], tkip: bool, same_pn: bool, tids: &mut [u64; 16], 
     IV_SIZE as i32
 }
 
-fn bip_open(frame: &mut [u8], last: u64) -> Result<Bip, i32> {
-    let Some((body, mmie)) = frame.split_last_chunk_mut::<MMIE_SIZE>() else { return Err(BIP_BAD) };
-    let Some(header) = body.first_chunk::<HEADER>() else { return Err(BIP_BAD) };
+fn bip_open(frame: &[Cell<u8>], last: u64) -> Result<Bip, i32> {
+    let Some((body, mmie_cells)) = frame.split_last_chunk::<MMIE_SIZE>() else { return Err(BIP_BAD) };
+    let (Some(header), Some(mmie)) = (read::<HEADER>(body), read::<MMIE_SIZE>(mmie_cells)) else { return Err(BIP_BAD) };
     let ipn = u64::from_le_bytes([mmie[4], mmie[5], mmie[6], mmie[7], mmie[8], mmie[9], 0, 0]);
     if ipn <= last {
         return Err(BIP_REPLAY);
     }
     let mut out = Bip { ipn, aad: [0; AAD_SIZE], mic: [0; 8] };
     out.mic.copy_from_slice(&mmie[10..]);
-    mmie[10..].fill(0);
+    write(&mmie_cells[10..], &[0; 8]);
     out.aad[0] = header[0];
     out.aad[1] = header[1] & !(FC1_RETRY | FC1_PWR_MGT | FC1_MORE_DATA);
     out.aad[2..].copy_from_slice(&header[4..22]);
@@ -138,6 +147,7 @@ pub extern "C" fn itl_bip_open(frame: BytesMut, last: u64, out: Option<Out<Bip>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ffi::cells;
 
     fn data_frame(pn: u8) -> Vec<u8> {
         let mut f = vec![0x88, 0x42];
@@ -152,12 +162,12 @@ mod tests {
     fn replays() {
         let (mut tids, mut mgmt) = ([0u64; 16], 0u64);
         let mut f = data_frame(7);
-        assert_eq!(hwdecrypt(&mut f, false, false, &mut tids, &mut mgmt), 8);
+        assert_eq!(hwdecrypt(cells(&mut f), false, false, &mut tids, &mut mgmt), 8);
         assert_eq!((tids[5], mgmt), (1 << 40 | 7, 0));
         assert_eq!((f[8], f[9], f[10], f[8 + 24], f[34]), (0x88, 0x02, 2, 5, 0xaa));
-        assert_eq!(hwdecrypt(&mut data_frame(7), false, false, &mut tids, &mut mgmt), HWDECRYPT_REPLAY);
-        assert_eq!(hwdecrypt(&mut data_frame(7), false, true, &mut tids, &mut mgmt), 8);
-        assert_eq!(hwdecrypt(&mut data_frame(6), false, true, &mut tids, &mut mgmt), HWDECRYPT_REPLAY);
+        assert_eq!(hwdecrypt(cells(&mut data_frame(7)), false, false, &mut tids, &mut mgmt), HWDECRYPT_REPLAY);
+        assert_eq!(hwdecrypt(cells(&mut data_frame(7)), false, true, &mut tids, &mut mgmt), 8);
+        assert_eq!(hwdecrypt(cells(&mut data_frame(6)), false, true, &mut tids, &mut mgmt), HWDECRYPT_REPLAY);
         // TKIP has the low bytes elsewhere
         assert_eq!(packet_number(&data_frame(7), true), Some((5, 1 << 40 | 7 << 8)));
     }
@@ -179,11 +189,11 @@ mod tests {
         f[1] = 0xff;
         f.extend([1, 2]);
         f.extend([76, 16, 4, 0, 9, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!(bip_open(&mut f.clone(), 9), Err(BIP_REPLAY));
+        assert_eq!(bip_open(cells(&mut f.clone()), 9), Err(BIP_REPLAY));
         for n in 0..42 {
-            assert_eq!(bip_open(&mut f.clone()[..n], 0), Err(BIP_BAD));
+            assert_eq!(bip_open(cells(&mut f.clone()[..n]), 0), Err(BIP_BAD));
         }
-        let b = bip_open(&mut f, 8).unwrap();
+        let b = bip_open(cells(&mut f), 8).unwrap();
         assert_eq!((b.ipn, b.mic, b.aad[1], b.aad[2], b.aad[19]), (9, [1, 2, 3, 4, 5, 6, 7, 8], 0xc7, 4, 21));
         assert_eq!(f[36..], [0; 8]);
     }

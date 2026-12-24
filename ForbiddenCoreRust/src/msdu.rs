@@ -3,7 +3,8 @@
 //! the packet and the packet's length.
 
 use crate::dot11::HEADER;
-use crate::ffi::{BytesMut, Out};
+use crate::ffi::{read, write, BytesMut, Out};
+use core::cell::Cell;
 
 const ETHERNET: usize = 14;
 /// An 802.2 LLC header with SNAP and an organisation code of 0; the EtherType follows
@@ -27,10 +28,10 @@ fn snap_type(llc: &[u8; SNAP_FRAME]) -> Option<[u8; 2]> {
 }
 
 /// Writes the Ethernet header over the end of the 802.11 header; returns where it starts
-fn decap(front: &mut [u8], header: usize, packet: usize) -> Option<usize> {
-    let llc = front.get(header..)?.first_chunk::<SNAP_FRAME>()?;
-    let mac = front.get(..header)?.first_chunk::<HEADER>()?;
-    let address = |at: usize| front.get(at..)?.first_chunk::<6>().copied();
+fn decap(front: &[Cell<u8>], header: usize, packet: usize) -> Option<usize> {
+    let llc = read::<SNAP_FRAME>(front.get(header..)?)?;
+    let mac = read::<HEADER>(front.get(..header)?)?;
+    let address = |at: usize| read::<6>(front.get(at..)?);
     let (to, from) = match mac[1] & 3 {
         0 => (4, 10),  // address 1 from address 2
         1 => (16, 10), // to the DS: address 3 from address 2
@@ -38,25 +39,26 @@ fn decap(front: &mut [u8], header: usize, packet: usize) -> Option<usize> {
         _ => (16, 24), // address 3 from address 4
     };
     let (to, from) = (address(to)?, address(from)?);
-    let (at, ether_type) = match snap_type(llc) {
+    let (at, ether_type) = match snap_type(&llc) {
         Some(t) => (header + SNAP_FRAME - ETHERNET, t),
         None => (header - ETHERNET, (packet.checked_sub(header)? as u16).to_be_bytes()),
     };
-    let ethernet = front.get_mut(at..)?.first_chunk_mut::<ETHERNET>()?;
+    let mut ethernet = [0; ETHERNET];
     ethernet[..6].copy_from_slice(&to);
     ethernet[6..12].copy_from_slice(&from);
     ethernet[12..].copy_from_slice(&ether_type);
+    write(front.get(at..)?, &ethernet)?;
     Some(at)
 }
 
 /// The A-MSDU subframe at the front of the packet, `packet` bytes with the ones after it
 fn next_subframe(
-    front: &mut [u8],
+    packet_front: &[Cell<u8>],
     packet: usize,
     receiver: Option<&[u8; 6]>,
     transmitter: Option<&[u8; 6]>,
 ) -> Option<Msdu> {
-    let front = front.first_chunk_mut::<{ ETHERNET + SNAP_FRAME }>()?;
+    let mut front = read::<{ ETHERNET + SNAP_FRAME }>(packet_front)?;
     let mut length = usize::from(u16::from_be_bytes([front[12], front[13]]));
     if length < SNAP_FRAME {
         return None;
@@ -66,6 +68,7 @@ fn next_subframe(
         front[12..14].copy_from_slice(&t);
         let ethernet = *front.first_chunk::<ETHERNET>()?;
         front[SNAP_FRAME..].copy_from_slice(&ethernet);
+        write(packet_front, &front)?;
         strip = SNAP_FRAME;
         length -= SNAP_FRAME;
     }
@@ -110,6 +113,7 @@ pub extern "C" fn itl_msdu_next(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ffi::cells;
 
     const ME: [u8; 6] = [2, 1, 1, 1, 1, 1];
     const PEER: [u8; 6] = [2, 2, 2, 2, 2, 2];
@@ -133,30 +137,30 @@ mod tests {
         for (direction, to, from) in [(0, 1, 2), (1, 3, 2), (2, 1, 3), (3, 3, 4)] {
             let mut f = frame(direction, [0xaa, 0xaa, 3, 0, 0, 0, 8, 0]);
             let (n, header) = (f.len(), if direction == 3 { 30 } else { 24 });
-            let at = decap(&mut f, header, n).unwrap();
+            let at = decap(cells(&mut f), header, n).unwrap();
             assert_eq!(at, header - 6);
             assert_eq!((f[at], f[at + 5], f[at + 6], f[at + 11], &f[at + 12..at + 15]), (to, to, from, from, &[8, 0, 9][..]));
         }
         let mut f = frame(2, [0x42, 0x42, 3, 0, 0, 0, 8, 0]);
-        assert_eq!(decap(&mut f, 24, 52), Some(10));
+        assert_eq!(decap(cells(&mut f), 24, 52), Some(10));
         assert_eq!(f[22..26], [0, 28, 0x42, 0x42]);
-        assert_eq!(decap(&mut f[..31], 24, 52), None);
-        assert_eq!(decap(&mut f, 23, 52), None);
+        assert_eq!(decap(cells(&mut f[..31]), 24, 52), None);
+        assert_eq!(decap(cells(&mut f), 23, 52), None);
     }
 
     #[test]
     fn subframes() {
         let mut f = [ME, PEER].concat();
         f.extend([0, 11, 0xaa, 0xaa, 3, 0, 0, 0, 8, 6, 1, 2, 3]);
-        let m = next_subframe(&mut f.clone(), 40, Some(&ME), None).unwrap();
+        let m = next_subframe(cells(&mut f.clone()), 40, Some(&ME), None).unwrap();
         assert_eq!(m, Msdu { strip: 8, length: 17, pad: 3 });
         let mut g = f.clone();
-        next_subframe(&mut g, 25, None, Some(&PEER)).unwrap();
+        next_subframe(cells(&mut g), 25, None, Some(&PEER)).unwrap();
         assert_eq!(g[8..22], [&ME[..], &PEER, &[8, 6]].concat());
-        assert_eq!(next_subframe(&mut f.clone(), 24, Some(&ME), None), None);
-        assert_eq!(next_subframe(&mut f.clone(), 40, Some(&PEER), None), None);
-        assert_eq!(next_subframe(&mut f.clone(), 40, None, Some(&ME)), None);
+        assert_eq!(next_subframe(cells(&mut f.clone()), 24, Some(&ME), None), None);
+        assert_eq!(next_subframe(cells(&mut f.clone()), 40, Some(&PEER), None), None);
+        assert_eq!(next_subframe(cells(&mut f.clone()), 40, None, Some(&ME)), None);
         f[..6].copy_from_slice(&LLC_SNAP);
-        assert_eq!(next_subframe(&mut f, 40, None, None), None);
+        assert_eq!(next_subframe(cells(&mut f), 40, None, None), None);
     }
 }

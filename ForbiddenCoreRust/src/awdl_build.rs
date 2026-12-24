@@ -7,7 +7,8 @@
 
 use crate::awdl::{NOT_AWDL, MALFORMED, UNSUPPORTED, VALID};
 use crate::dot11::take_tlv;
-use crate::ffi::{Bytes, BytesMut, Out};
+use crate::ffi::{read, write, Bytes, BytesMut, Out};
+use core::cell::Cell;
 
 /// BuildResult in AWDLFrameBuilder.hpp
 pub const INVALID: u32 = 0;
@@ -90,15 +91,14 @@ pub extern "C" fn itl_awdl_build_transport_probe(source: Option<&[u8; 6]>, time:
     finish(build_transport_probe(source, time, out), written)
 }
 
-fn build_transport_probe(local: &[u8; 6], time: u32, out: &mut [u8]) -> Result<usize, u32> {
+fn build_transport_probe(local: &[u8; 6], time: u32, out: &[Cell<u8>]) -> Result<usize, u32> {
     let nonzero = local.iter().any(|&b| b != 0);
     if !nonzero || local[0] & 1 != 0 {
         return Err(INVALID);
     }
     // broadcast: do not solicit an ACK from a peer
     let header = action_header(&[0xff; 6], local, 3, 0, time, time);
-    out.first_chunk_mut::<40>().ok_or(NO_SPACE)?.copy_from_slice(&header);
-    Ok(40)
+    put(out, &[&header])
 }
 
 /// An AWDL action frame up to its TLVs
@@ -118,12 +118,12 @@ fn action_header(receiver: &[u8; 6], source: &[u8; 6], subtype: u8, sequence: u1
 
 /// Writes the parts one after another to the start of `out` and returns their length. NO_SPACE, with nothing written, when
 /// they don't fit.
-fn put(out: &mut [u8], parts: &[&[u8]]) -> Result<usize, u32> {
+fn put(out: &[Cell<u8>], parts: &[&[u8]]) -> Result<usize, u32> {
     let length = parts.iter().map(|p| p.len()).sum();
-    let mut to = out.get_mut(..length).ok_or(NO_SPACE)?;
+    let mut to = out.get(..length).ok_or(NO_SPACE)?;
     for part in parts {
-        let (now, after) = to.split_at_mut_checked(part.len()).ok_or(NO_SPACE)?;
-        now.copy_from_slice(part);
+        let (now, after) = to.split_at_checked(part.len()).ok_or(NO_SPACE)?;
+        write(now, part);
         to = after;
     }
     Ok(length)
@@ -153,7 +153,7 @@ fn local_frame_valid(p: &LocalFrame) -> bool {
         || (p.static_tlvs.len() != 0 && p.static_tlvs.get().is_none()))
 }
 
-fn build_local_frame(p: &LocalFrame, sync: &[u8], tlvs: &[u8], out: &mut [u8]) -> Result<usize, u32> {
+fn build_local_frame(p: &LocalFrame, sync: &[u8], tlvs: &[u8], out: &[Cell<u8>]) -> Result<usize, u32> {
     // The dedicated synchronization payload is inserted once. Refuse malformed or duplicate synchronization TLVs in
     // the native static-template stream.
     let mut rest = tlvs;
@@ -173,13 +173,14 @@ pub extern "C" fn itl_awdl_set_sync_frame_channel(frame: BytesMut, channel: u8) 
     frame.get().is_some_and(|f| set_sync_frame_channel(f, channel))
 }
 
-fn set_sync_frame_channel(f: &mut [u8], channel: u8) -> bool {
-    let Some(f) = f.first_chunk_mut::<47>().filter(|_| channel != 0) else { return false };
+fn set_sync_frame_channel(f: &[Cell<u8>], channel: u8) -> bool {
+    let Some(cells) = f.first_chunk::<47>().filter(|_| channel != 0) else { return false };
+    let f = cells.each_ref().map(Cell::get);
     if f[0] != 0xd0 || f[24] != 0x7f || f[40] != 4 || u16::from_le_bytes([f[41], f[42]]) < 4 {
         return false;
     }
-    f[43] = channel;
-    f[46] = channel;
+    cells[43].set(channel);
+    cells[46].set(channel);
     true
 }
 
@@ -189,13 +190,12 @@ pub extern "C" fn itl_awdl_set_sync_frame_phy_time(frame: BytesMut, phy_time: u3
     frame.get().is_some_and(|f| set_sync_frame_phy_time(f, phy_time))
 }
 
-fn set_sync_frame_phy_time(f: &mut [u8], phy_time: u32) -> bool {
-    let Some(f) = f.first_chunk_mut::<40>() else { return false };
-    if f[0] != 0xd0 || f[24] != 0x7f {
+fn set_sync_frame_phy_time(f: &[Cell<u8>], phy_time: u32) -> bool {
+    let Some(head) = read::<40>(f) else { return false };
+    if head[0] != 0xd0 || head[24] != 0x7f {
         return false;
     }
-    f[32..36].copy_from_slice(&phy_time.to_le_bytes());
-    true
+    f.get(32..).and_then(|to| write(to, &phy_time.to_le_bytes())).is_some()
 }
 
 /// buildSyncPrefix(): the known 27-byte synchronization prefix
@@ -205,28 +205,28 @@ pub extern "C" fn itl_awdl_build_sync_prefix(p: Option<&SyncPrefix>, output: Byt
     finish(build_sync_prefix(p, out), written)
 }
 
-fn build_sync_prefix(p: &SyncPrefix, out: &mut [u8]) -> Result<usize, u32> {
+fn build_sync_prefix(p: &SyncPrefix, out: &[Cell<u8>]) -> Result<usize, u32> {
     let master_set = p.master.iter().any(|&b| b != 0);
     if !master_set || p.master[0] & 1 != 0 || p.next_channel == 0 || p.master_channel == 0 || p.aw_period == 0 || p.af_period == 0 {
         return Err(INVALID);
     }
-    let out = out.first_chunk_mut::<27>().ok_or(NO_SPACE)?;
-    out[0] = p.next_channel;
-    out[1..3].copy_from_slice(&p.tx_down_counter.to_le_bytes());
-    out[3] = p.master_channel;
-    out[4] = p.guard_time;
-    out[5..7].copy_from_slice(&p.aw_period.to_le_bytes());
-    out[7..9].copy_from_slice(&p.af_period.to_le_bytes());
-    out[9..11].copy_from_slice(&p.flags.to_le_bytes());
-    out[11..13].copy_from_slice(&p.extension_length.to_le_bytes());
-    out[13..15].copy_from_slice(&p.common_length.to_le_bytes());
-    out[15..17].copy_from_slice(&p.remaining_aw.to_le_bytes());
-    out[17] = p.min_extension;
-    out[18] = p.multicast_extension;
-    out[19] = p.unicast_extension;
-    out[20] = p.action_extension;
-    out[21..27].copy_from_slice(&p.master);
-    Ok(27)
+    let mut prefix = [0; 27];
+    prefix[0] = p.next_channel;
+    prefix[1..3].copy_from_slice(&p.tx_down_counter.to_le_bytes());
+    prefix[3] = p.master_channel;
+    prefix[4] = p.guard_time;
+    prefix[5..7].copy_from_slice(&p.aw_period.to_le_bytes());
+    prefix[7..9].copy_from_slice(&p.af_period.to_le_bytes());
+    prefix[9..11].copy_from_slice(&p.flags.to_le_bytes());
+    prefix[11..13].copy_from_slice(&p.extension_length.to_le_bytes());
+    prefix[13..15].copy_from_slice(&p.common_length.to_le_bytes());
+    prefix[15..17].copy_from_slice(&p.remaining_aw.to_le_bytes());
+    prefix[17] = p.min_extension;
+    prefix[18] = p.multicast_extension;
+    prefix[19] = p.unicast_extension;
+    prefix[20] = p.action_extension;
+    prefix[21..27].copy_from_slice(&p.master);
+    put(out, &[&prefix])
 }
 
 fn valid_ipv6(p: &[u8]) -> bool {
@@ -249,7 +249,7 @@ pub extern "C" fn itl_awdl_build_ipv6_data_payload(ip: Bytes, sequence: u16, out
     finish(build_ipv6_data_payload(ip, sequence, out), written)
 }
 
-fn build_ipv6_data_payload(ip: &[u8], sequence: u16, out: &mut [u8]) -> Result<usize, u32> {
+fn build_ipv6_data_payload(ip: &[u8], sequence: u16, out: &[Cell<u8>]) -> Result<usize, u32> {
     if !valid_ipv6(ip) {
         return Err(INVALID);
     }
@@ -265,7 +265,7 @@ pub extern "C" fn itl_awdl_build_plain_ipv6_data_payload(ip: Bytes, output: Byte
     finish(build_plain_ipv6_data_payload(ip, out), written)
 }
 
-fn build_plain_ipv6_data_payload(ip: &[u8], out: &mut [u8]) -> Result<usize, u32> {
+fn build_plain_ipv6_data_payload(ip: &[u8], out: &[Cell<u8>]) -> Result<usize, u32> {
     if !valid_ipv6(ip) {
         return Err(INVALID);
     }
@@ -334,7 +334,7 @@ pub extern "C" fn itl_awdl_copy_data_ethernet(p: Option<&DataFrameView>, out: By
     finish(copy_data_ethernet(dst, src, ip, out), written)
 }
 
-fn copy_data_ethernet(dst: &[u8; 6], src: &[u8; 6], ip: &[u8], out: &mut [u8]) -> Result<usize, u32> {
+fn copy_data_ethernet(dst: &[u8; 6], src: &[u8; 6], ip: &[u8], out: &[Cell<u8>]) -> Result<usize, u32> {
     if !valid_ipv6(ip) {
         return Err(INVALID);
     }
@@ -394,14 +394,14 @@ mod tests {
     #[test]
     fn transport_probe() {
         let mut out = [0u8; 40];
-        assert_eq!(build_transport_probe(&[2, 1, 2, 3, 4, 5], 7, &mut out), Ok(40));
+        assert_eq!(build_transport_probe(&[2, 1, 2, 3, 4, 5], 7, crate::ffi::cells(&mut out)), Ok(40));
         // the probe is a well-formed AWDL action frame without TLVs
         assert!(crate::awdl::parse_action(&out).is_ok());
     }
 
     #[test]
     fn short_buffers_are_refused() {
-        assert_eq!(build_transport_probe(&[2, 1, 2, 3, 4, 5], 7, &mut [0; 39]), Err(NO_SPACE));
+        assert_eq!(build_transport_probe(&[2, 1, 2, 3, 4, 5], 7, crate::ffi::cells(&mut [0; 39])), Err(NO_SPACE));
     }
 
     #[test]
@@ -410,7 +410,7 @@ mod tests {
             let mut f = vec![0xaau8; n];
             assert!(parse_ipv6_data_payload(&f).is_err());
             assert!(parse_data_frame(&f, false).is_err() && parse_data_frame(&f, true).is_err());
-            assert!(!set_sync_frame_channel(&mut f, 6) && !set_sync_frame_phy_time(&mut f, 1));
+            assert!(!set_sync_frame_channel(crate::ffi::cells(&mut f), 6) && !set_sync_frame_phy_time(crate::ffi::cells(&mut f), 1));
         }
     }
 }

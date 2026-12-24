@@ -14,7 +14,7 @@ extern "C" {
 #endif
 
 // A buffer and its length, always passed together: `length` (`count`) readable or writable elements, or null, which counts
-// as empty or is refused. ForbiddenCoreRust reads these structs as its Slice and SliceMut (src/ffi.rs).
+// as empty or is refused. ForbiddenCoreRust reads these structs as its Slice (src/ffi.rs).
 struct itl_bytes { const uint8_t *data; size_t length; };
 struct itl_bytes_mut { uint8_t *data; size_t length; };
 struct itl_sizes { const size_t *data; size_t count; };

@@ -3,7 +3,8 @@
 //! step. HCI commands are opcode (little-endian), a length byte and the parameters; events are code, length, then the
 //! parameters.
 
-use crate::ffi::{Bytes, Out, SliceMut};
+use crate::ffi::{Bytes, Out, Slice};
+use core::cell::Cell;
 
 const OP_VENDOR_LE_META: u16 = 0xfce9;
 const OP_RESOLVING_ADD: u16 = 0x2027;
@@ -114,11 +115,11 @@ fn is_rpa(addr: &[u8; 6]) -> bool {
 }
 
 /// the connectable random resolvable private addresses of an LE (Extended) Advertising Report, at most `rpas.len()`
-fn extract_adv_rpas(event: &[u8], rpas: &mut [[u8; 6]]) -> usize {
+fn extract_adv_rpas(event: &[u8], rpas: &[Cell<[u8; 6]>]) -> usize {
     let Some((&[EVT_LE_META, _, sub, num_reports], mut rest)) = event.split_first_chunk() else { return 0 };
     let mut found = 0;
     for _ in 0..num_reports {
-        let Some(slot) = rpas.get_mut(found) else { break };
+        let Some(slot) = rpas.get(found) else { break };
         // the address if the report is of a connectable device with a random one, where the length of the data is, and
         // how many bytes follow the data
         let (address, length_at, after) = match sub {
@@ -133,7 +134,7 @@ fn extract_adv_rpas(event: &[u8], rpas: &mut [[u8; 6]]) -> usize {
             _ => break,
         };
         if let Some(address) = address.filter(|a| is_rpa(a)) {
-            *slot = *address;
+            slot.set(*address);
             found += 1;
         }
         let Some(&data_len) = rest.get(length_at) else { break };
@@ -145,6 +146,6 @@ fn extract_adv_rpas(event: &[u8], rpas: &mut [[u8; 6]]) -> usize {
 
 /// extractAdvRpas(): `rpas` has room for `max_rpas` 6-byte addresses; returns how many were written
 #[no_mangle]
-pub extern "C" fn itl_btle_extract_adv_rpas(event: Bytes, rpas: SliceMut<[u8; 6]>) -> usize {
+pub extern "C" fn itl_btle_extract_adv_rpas(event: Bytes, rpas: Slice<Cell<[u8; 6]>>) -> usize {
     rpas.get().map_or(0, |rpas| extract_adv_rpas(event.or_empty(), rpas))
 }

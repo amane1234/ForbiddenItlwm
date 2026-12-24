@@ -10,7 +10,8 @@
 //!     and copied the buffer once more than needed
 
 use crate::dot11::{has_addr4, has_qos, header_length, le16_at, move_header, qos_offset, FC1_RETRY, TYPE_MASK};
-use crate::ffi::{Bytes, BytesMut, Out};
+use crate::ffi::{read, write, Bytes, BytesMut, Out};
+use core::cell::Cell;
 use crate::fw::le32;
 
 /// The length and flags word and the command header
@@ -152,8 +153,8 @@ const AMSDU_SUBFRAME: u8 = 0x7f;
 
 /// Moves the header (and the CCMP header) over the padding behind it. The bytes to cut off the front, None if the frame is
 /// too short.
-fn remove_padding(frame: &mut [u8], status: u32) -> Option<usize> {
-    let fc = *frame.first_chunk::<2>()?;
+fn remove_padding(frame: &[Cell<u8>], status: u32) -> Option<usize> {
+    let fc = read::<2>(frame)?;
     let mut header = match (fc[0] & TYPE_MASK, fc[0] & SUBTYPE_MASK) {
         (TYPE_CTL, SUBTYPE_CTS | SUBTYPE_ACK) => 10,
         (TYPE_CTL, _) => 16,
@@ -167,23 +168,25 @@ fn remove_padding(frame: &mut [u8], status: u32) -> Option<usize> {
 
 /// The hardware splits an A-MSDU but leaves the 'A-MSDU present' bit in the header of each part, and on some cards address
 /// 3 (and 4) reversed
-fn fix_amsdu_header(frame: &mut [u8], reversed: bool) {
-    let Some(&fc) = frame.first_chunk::<2>() else { return };
+fn fix_amsdu_header(frame: &[Cell<u8>], reversed: bool) {
+    let Some(fc) = read::<2>(frame) else { return };
     if !has_qos(fc) {
         return;
     }
     // with an address 4 that the frame doesn't have, the C goes on as if there were none
-    if let Some(h) = frame.first_chunk_mut::<32>().filter(|_| has_addr4(fc)) {
+    if let Some(mut h) = read::<32>(frame).filter(|_| has_addr4(fc)) {
         h[30] &= !QOS_AMSDU;
         if reversed {
             h[16..22].reverse();
             h[24..30].reverse();
         }
-    } else if let Some(h) = frame.first_chunk_mut::<26>() {
+        write(frame, &h);
+    } else if let Some(mut h) = read::<26>(frame) {
         h[24] &= !QOS_AMSDU;
         if reversed {
             h[16..22].reverse();
         }
+        write(frame, &h);
     }
 }
 
@@ -200,7 +203,7 @@ pub extern "C" fn itl_rx_mpdu_fix_header(frame: BytesMut, flags2: u8, status: u3
         0
     };
     if flags2 & FLAGS2_AMSDU != 0 {
-        fix_amsdu_header(frame.get_mut(cut..).unwrap_or(&mut []), reversed);
+        fix_amsdu_header(frame.get(cut..).unwrap_or(&[]), reversed);
     }
     cut as i32
 }
@@ -327,7 +330,7 @@ mod tests {
         (frame[0], frame[1], frame[24]) = (0x88, 0x41, 0x83);
         let fixed = |n: usize| {
             let mut f = frame[..n].to_vec();
-            let cut = itl_rx_mpdu_fix_header(BytesMut::from(&mut f[..]), FLAGS2_PAD | FLAGS2_AMSDU, STATUS_CCMP, true);
+            let cut = itl_rx_mpdu_fix_header(BytesMut::from(crate::ffi::cells(&mut f)), FLAGS2_PAD | FLAGS2_AMSDU, STATUS_CCMP, true);
             (cut, f)
         };
         let (cut, f) = fixed(37);

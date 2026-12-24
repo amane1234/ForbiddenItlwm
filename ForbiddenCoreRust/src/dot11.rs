@@ -1,5 +1,7 @@
 //! What the readers of received 802.11 frames share: the length of the MAC header and the little endian fields.
 
+use core::cell::Cell;
+
 pub(crate) const TYPE_MASK: u8 = 0x0c;
 pub(crate) const TYPE_MGT: u8 = 0x00;
 pub(crate) const TYPE_DATA: u8 = 0x08;
@@ -33,12 +35,11 @@ pub(crate) fn take_element<'a>(rest: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
 
 /// Moves the header, the first `length` bytes of `frame`, `by` bytes towards the end, over what is behind it. None, with
 /// nothing changed, when the frame is too short.
-pub(crate) fn move_header(frame: &mut [u8], length: usize, by: usize) -> Option<()> {
-    let front = frame.get_mut(..length + by)?;
+pub(crate) fn move_header(frame: &[Cell<u8>], length: usize, by: usize) -> Option<()> {
+    let front = frame.get(..length + by)?;
     // from the end, because the old and the new place overlap
     for i in (0..length).rev() {
-        let byte = *front.get(i)?;
-        *front.get_mut(i + by)? = byte;
+        front.get(i + by)?.set(front.get(i)?.get());
     }
     Some(())
 }
