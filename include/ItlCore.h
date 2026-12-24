@@ -521,6 +521,7 @@ struct itl_vht_own {
 struct itl_vht_caps {
     uint32_t caps;
     uint16_t rx_mcs_map, rx_highest, tx_mcs_map, tx_highest;
+    uint8_t peer_max_mpdu;   // the peer's own maximum MPDU length code (0 to 2), not the lower of both like in `caps`
 };
 struct itl_vht_operation {
     uint8_t width, segment0, segment1;

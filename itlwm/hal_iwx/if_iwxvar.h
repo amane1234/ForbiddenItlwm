@@ -358,6 +358,7 @@ struct iwx_tx_ring {
 	int			queued;
 	int			cur;
 	int			tail;
+	uint32_t		map_size;	/* smallest TX buffer of the ring's slots (bytes), 0 = default */
 };
 
 #define IWX_RX_MQ_RING_COUNT	512
@@ -750,6 +751,8 @@ struct iwx_softc {
     int sc_low_latency_xtal;
     
     int sc_uhb_supported;
+    uint16_t sc_amsdu_size;     /* the firmware's A-MSDU limit for the router's station, 0 = none */
+    uint16_t sc_amsdu_tids;     /* TIDs it enabled A-MSDU on */
 
 #if NBPFILTER > 0
 	caddr_t			sc_drvbpf;

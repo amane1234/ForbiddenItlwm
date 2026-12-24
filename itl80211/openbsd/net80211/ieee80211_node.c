@@ -2676,6 +2676,7 @@ ieee80211_setup_vhtcaps(struct ieee80211com *ic, struct ieee80211_node *ni, cons
     if (ie == NULL || !itl_vht_caps_read({ie, size_t(2) + ie[1]}, &own, &vht))
         return;
     ni->ni_vhtcaps = vht.caps;
+    ni->ni_vht_peer_max_mpdu = vht.peer_max_mpdu;
     ni->ni_vht_mcsinfo.rx_mcs_map = vht.rx_mcs_map;
     ni->ni_vht_mcsinfo.tx_mcs_map = vht.tx_mcs_map;
     ni->ni_vht_mcsinfo.tx_highest = vht.tx_highest;
@@ -2695,6 +2696,7 @@ ieee80211_setup_vhtcaps(struct ieee80211com *ic, struct ieee80211_node *ni, cons
         return;
     /* vht capability */
     peer_vhtcap = le32dec(ie + 2);
+    ni->ni_vht_peer_max_mpdu = peer_vhtcap & IEEE80211_VHTCAP_MAX_MPDU_MASK;
     /* suppmcs */
     rx_mcs_map = le16dec(ie + 6);
     rx_highest = le16dec(ie + 8);
@@ -2971,6 +2973,7 @@ void
 ieee80211_clear_vhtcaps(struct ieee80211_node *ni)
 {
     ni->ni_vhtcaps = 0;
+    ni->ni_vht_peer_max_mpdu = 0;
     memset(&ni->ni_vht_mcsinfo, 0, sizeof(ni->ni_vht_mcsinfo));
     
     ni->ni_flags &= ~(IEEE80211_NODE_VHT | IEEE80211_NODE_VHT_SGI80 |

@@ -105,6 +105,8 @@ pub struct VhtCaps {
     pub rx_highest: u16,
     pub tx_mcs_map: u16,
     pub tx_highest: u16,
+    /// the peer's own maximum MPDU length code, not the lower of both like in `caps`
+    pub peer_max_mpdu: u8,
 }
 
 /// struct itl_vht_operation
@@ -222,6 +224,7 @@ fn vht(element: &[u8], own: &VhtOwn) -> Option<VhtCaps> {
         rx_highest: word(6),
         tx_mcs_map: common_mcs(word(8), own.rx_mcs_map),
         tx_highest,
+        peer_max_mpdu: (le32(e) & VHT_MAX_MPDU) as u8,
     })
 }
 

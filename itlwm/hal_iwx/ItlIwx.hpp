@@ -427,6 +427,7 @@ public:
     void    iwx_toggle_tx_ant(struct iwx_softc *sc, uint8_t *ant);
     void    iwx_tx_update_byte_tbl(struct iwx_softc *, struct iwx_tx_ring *, int, uint16_t, uint16_t);
     int    iwx_tx(struct iwx_softc *, mbuf_t, struct ieee80211_node *, int, int = -1);
+    mbuf_t iwx_encap_amsdu(struct iwx_softc *, struct _ifnet *, mbuf_t, struct ieee80211_node **, int *);
     int iwx_tx_monitor_frame(struct iwx_softc *, mbuf_t, struct ieee80211_node *);
     int iwx_tx_monitor_burst(struct iwx_softc *, mbuf_t, struct ieee80211_node *);
 private:

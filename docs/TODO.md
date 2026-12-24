@@ -19,6 +19,7 @@ Each of these is on by default now, was never run on a card, and can be turned o
 | HE MAC context data policy | `-itlwmnotwt` does not cover it | Zero instead of 2^32/DTIM interval: compare Wi-Fi 6 drops with 0.7.0-beta.4 on a router with a DTIM interval over 100 ms | |
 | Following a router's channel switch | `-itlwmnocsa` | Change the router's channel by hand, or let a DFS channel move: how long the Mac is off line | "access point announces channel…", "firmware reports the channel switch", "switched to channel…" |
 | Sharing the 2.4 GHz antenna with Bluetooth (AX cards) | `-itlwmnobtcoex` | Bluetooth music during a large download on 2.4 GHz: dropouts and speed with and without it, and that the speed comes back when the music stops | `ITLBtCoexState` in the I/O Registry |
+| A-MSDU to the router, up to 8 packets per frame | `-itlwmnoamsdu` | Upload speed (iperf3) with and without it, AirDrop during an upload (they share the DMA pool), and that no firmware error follows | `ITLBssAmsduTx` in the I/O Registry |
 
 Also unchecked: DTIM skipping, on by default since this change (`-itlwmnodtimskip` turns it off), and the 30 s link-quality interval (`itlwm_lqmint=0` goes back to the old rule).
 
@@ -35,7 +36,7 @@ Also unchecked: that the firmware's channel switch notifications have the layout
 ## P2: what the AX200 would gain
 
 1. **Transmit power limits from the BIOS.** iwlwifi reads SAR, geographic SAR and PPAG tables (ACPI methods WRDS, EWRD, WGDS, PPAG) and sends them to the firmware; this driver sends none (only WRDD, the country, is read). The card runs at the firmware's default power, which on some laptops is above or below what the maker allows. Needs ACPI access from the kext and a card to check against, and a wrong table can exceed a regulatory limit: do this one slowly.
-2. **A-MSDU for the router's station.** The TLC command takes `max_mpdu_len`; iwlwifi sends it so that the firmware enables A-MSDU per TID. Here it is 0 for the router's station, and the transmit path doesn't build A-MSDUs for it (it does for AirDrop peers, `-itlawdlamsdutx`). Both halves are needed. Worth measuring first: A-MPDU already carries most of the gain.
+2. **A-MSDU for the router's station.** Done (`-itlwmnoamsdu` turns it off), not run on a card. To measure: upload speed with and without it, and `ITLBssAmsduTx`.
 3. **TWT completeness.** Read the access point's Extended Capabilities element (responder bit 78) instead of only its HE capabilities; protected and broadcast TWT; check how the firmware answers when the access point refuses.
 4. **TLC details.** `max_tx_op` (the access point's TXOP limit; 0 now), HE LDPC clause compared with iwlwifi's. (Static SMPS on HT is done, as iwlwifi: `ItlTlcRates.hpp`.)
 5. **uAPSD** (iwlwifi leaves it off for a station by default; it needs the association request to announce it and the misbehaving-AP notification handled): only as an experimental flag.

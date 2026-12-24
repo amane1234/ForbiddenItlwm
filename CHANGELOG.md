@@ -27,8 +27,9 @@
 - AirDrop without a router, opt-in with `-itlawdlunassoc`; Continuity Camera options `-itlawdlrtgate` and `-itlawdlrtnoch6`.
 - `ITLStationTx` counts how uploads leave for the router.
 - **BTLEAdvFixup:** a running device search is ended before a classic Bluetooth connection (headphones that needed several clicks).
+- **Larger A-MSDUs to the router** (upstream's `-itlwmamsdutx`, on by default here; `-itlwmnoamsdu` turns it off): up to 8 packets per frame instead of 2. The fork read the router's maximum MPDU length after it was lowered to the driver's own, so it was always 3895 on 5 GHz. It now keeps the router's own value, and Wi-Fi send queues get 12 KB buffers while 12 MB of the DMA pool stays free. An HT-only router's limit is sent to the firmware as 4095 instead of 7935, and A-MSDU is only offered with firmware that supports checksum offload, both as iwlwifi. New counters: `ITLBssAmsduTx`.
 - `tw` and `tr` in `tools/compat/awdl_timeline.sh` show the width and rate AirDrop frames were sent at, from the card's block-ack reports. They came from the firmware's rate notices, which could still say 20 MHz while frames went out at 80.
-- Not ported: Meteor Lake (MLD) support, A-MSDU to the router (`-itlwmamsdutx`), AirDrop on the older iwm cards.
+- Not ported: Meteor Lake (MLD) support, AirDrop on the older iwm cards.
 
 ## 0.7.0-beta.4
 

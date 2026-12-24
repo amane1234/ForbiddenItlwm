@@ -27,7 +27,7 @@ struct ieee80211_node {
     // what the elements set, up to ni_rates
     uint16_t ni_htcaps; uint8_t ni_ampdu_param, ni_rxmcs[10]; uint16_t ni_max_rxrate; uint8_t ni_tx_mcs_set;
     uint16_t ni_htxcaps; uint32_t ni_txbfcaps; uint8_t ni_aselcaps, ni_primary_chan, ni_htop0; uint16_t ni_htop1, ni_htop2;
-    uint8_t ni_basic_mcs[16]; uint32_t ni_vhtcaps; uint16_t ni_vht_basicmcs; ieee80211_vht_mcs_info ni_vht_mcsinfo;
+    uint8_t ni_basic_mcs[16]; uint32_t ni_vhtcaps; uint8_t ni_vht_peer_max_mpdu; uint16_t ni_vht_basicmcs; ieee80211_vht_mcs_info ni_vht_mcsinfo;
     uint8_t ni_vht_chan1, ni_vht_chan2, ni_vht_chanwidth; ieee80211_he_cap_elem ni_he_cap_elem;
     ieee80211_he_mcs_nss_supp ni_he_mcs_nss_supp; uint8_t ni_ppe_thres[IEEE80211_HE_PPE_THRES_MAX_LEN];
     uint32_t ni_he_oper_params; uint16_t ni_he_oper_nss_set; uint8_t ni_he_optional[9]; ieee80211_rateset ni_rates;
