@@ -123,7 +123,7 @@ remove_peer = block("awdlCoexBaRemovePeer(struct iwx_softc *sc, ItlAWDL::PeerSlo
 assert "awdlTlcSlot0Rate = 0;" in remove_peer
 ba_handle = block("awdlCoexBaHandle(struct iwx_softc *sc)")
 assert "awdlTlcSlot0Rate = 0;" in ba_handle
-coex_listener = block("awdlCoexListener(struct iwx_softc *sc, bool add)")
+coex_listener = block("awdlCoexListenerBody(struct iwx_softc *sc, bool add)\n{")
 assert "awdlTlcSlot0Rate = 0;" in coex_listener
 # Also verify atomic load/store on awdlCoexLlwUntilUS and session-gated awdlSchedSyncTxInSession.
 assert "__atomic_load_n(&awdlCoexLlwUntilUS" in source
