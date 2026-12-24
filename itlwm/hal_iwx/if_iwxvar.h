@@ -360,8 +360,6 @@ struct iwx_tx_ring {
 	int			cur;
 	int			tail;
 	uint32_t		queued_bytes;	/* of the packets for the router (ItlTxLimit.hpp) */
-	uint8_t			fw_station;	/* 1 + the station of the firmware's queue, 0: none (iwx_fw77.h) */
-	uint8_t			fw_tid;
 	uint32_t		map_size;	/* smallest TX buffer of the ring's slots (bytes), 0 = default */
 };
 

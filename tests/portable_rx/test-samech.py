@@ -136,10 +136,13 @@ import hashlib
 # iwx_auth's wait (itlSpStarted), after the existing length check (added lines only).
 # Bluetooth coexistence: its profile notification goes to iwx_rx_bt_coex_notif, and its two commands join the command
 # responses (added cases only).
+# Firmware 77 (-itlwmfw77): its queue, Block Ack session, key and antenna commands join the command responses, and so
+# does REDUCE_TX_POWER_CMD, which was sent but never completed; statistics notifications of version 15 on, another
+# structure, are not read for the noise (added lines only).
 import re
 a=s.index('iwx_rx_pkt(struct');b=s.index("\nvoid ItlIwx::",a)
 wcl_dispatch=re.sub(r'#ifndef AIRPORT_WCL\n.*?#endif\n','',s[a:b],flags=re.S)
-assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='d49bd8682ae20a6c79aece78d6f20b207114c0fb94c60e0e6931f7a4496f845f'
+assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='81fb2f8fdb989c6639c2cdf5d6300596efd490cf856ead90e8580dadf03096b6'
 # iwx_rx_mpdu_mq: the next release adds only a read-only per-antenna signal tap (ITLAWDLChainRssi) after the RSSI,
 # and a read-only count of A-MSDU subframes with AWDL's BSSID inside the existing A-MSDU branch (ITLAWDLAmsduRx).
 # -itlrxdiag adds read-only counts of the frames already dropped as too short or failing hardware decryption.

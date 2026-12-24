@@ -4093,7 +4093,6 @@ iwx_tx_ring_init(struct iwx_softc *sc, struct iwx_tx_ring *ring, int size)
         high_mark = 2;
     ring->hi_mark = ring->ring_count - high_mark;
     ring->queued = 0;
-    ring->fw_station = 0;
     ring->queued_bytes = 0;
     ring->cur = 0;
     ring->tail = 0;
@@ -4255,7 +4254,6 @@ iwx_reset_tx_ring(struct iwx_softc *sc, struct iwx_tx_ring *ring)
     //        ring->desc_dma.size, BUS_DMASYNC_PREWRITE);
     sc->qfullmsk.clear(ring->qid);
     ring->queued = 0;
-    ring->fw_station = 0;
     ring->queued_bytes = 0;
     ring->cur = 0;
     ring->tail = 0;
@@ -5004,8 +5002,6 @@ iwx_enable_txq(struct iwx_softc *sc, int sta_id, int qid, int tid,
         err = EIO;
         goto out;
     }
-    ring->fw_station = uint8_t(sta_id + 1);
-    ring->fw_tid = uint8_t(tid);
 out:
     iwx_free_resp(sc, &hcmd);
     return err;
@@ -5346,8 +5342,6 @@ iwx_tvqm_enable_txq(struct iwx_softc *sc, int tid, int ssn, uint32_t size, int s
     iwx_reset_tx_ring(sc, &sc->txq[fwqid]);
     iwx_free_tx_ring(sc, &sc->txq[fwqid]);
     memcpy(&sc->txq[fwqid], ring, sizeof(*ring));
-    sc->txq[fwqid].fw_station = uint8_t(stationId + 1);
-    sc->txq[fwqid].fw_tid = uint8_t(tid);
 #ifdef AIRPORT_VTD
     delete ring;
 #endif
@@ -16808,18 +16802,29 @@ iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *hcmd)
         if (!IwxFw77::queueCommand(&queue, enable, old->sta_id, old->tid, le32toh(old->cb_size),
                                    le64toh(old->byte_cnt_addr), le64toh(old->tfdq_addr)))
             return EINVAL;
-        // A queue that this station and TID still have (a Block Ack session that ended) has to go first.
+        uint16_t *held = &sc->sc_fw_held.queues[old->sta_id];
+        const uint16_t bit = uint16_t(1U << old->tid);
+        const int generation = sc->sc_generation;
         if (enable) {
-            const int err = iwx_fw_queue_remove(sc, old->sta_id, old->tid);
+            // A queue that this station and TID still have (a Block Ack session that ended) has to go first.
+            const int err = iwx_fw_queue_remove(sc, old->sta_id, old->tid, true);
             if (err)
                 return err;
-        }
+            *held |= bit;
+        } else if (!(*held & bit))
+            return 0;   // it went with its station meanwhile
         struct iwx_host_cmd translated = *hcmd;
         translated.id = IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SCD_QUEUE_CONFIG);
         translated.data[0] = &queue;
         translated.len[0] = sizeof(queue);
         const int err = iwx_send_cmd(sc, &translated);
         hcmd->resp_pkt = translated.resp_pkt;
+        if (generation == sc->sc_generation && !err) {
+            const bool refused = hcmd->resp_pkt && (hcmd->resp_pkt->hdr.group_id & IWX_CMD_FAILED_MSK);
+            if (refused == enable)
+                *held &= ~bit;
+        } else if (enable && generation == sc->sc_generation && err != EWOULDBLOCK && err != EINTR)
+            *held &= ~bit;   // never sent; after a timeout the firmware may have it
         return err;
     }
 
@@ -17044,29 +17049,29 @@ out:
 
 // Firmware 77: ends the queue of a station's TID, if the firmware has one (iwx_fw77.h). The host's ring stays as it is.
 int ItlIwx::
-iwx_fw_queue_remove(struct iwx_softc *sc, unsigned station, unsigned tid)
+iwx_fw_queue_remove(struct iwx_softc *sc, unsigned station, unsigned tid, bool flush)
 {
-    for (int qid = 0; qid < nitems(sc->txq); qid++) {
-        struct iwx_tx_ring *ring = &sc->txq[qid];
-        if (ring->fw_station != station + 1 || ring->fw_tid != tid)
-            continue;
-        const int generation = sc->sc_generation;
-        struct iwx_mld_txq_cfg_cmd cmd;
-        if (!IwxFw77::queueCommand(&cmd, false, station, tid, 0, 0, 0))
-            return EINVAL;
-        (void)iwx_flush_sta_tids(sc, int(station), uint16_t(1U << tid));
-        int err = generation == sc->sc_generation ?
-            iwx_send_cmd_pdu(sc, IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SCD_QUEUE_CONFIG), 0, sizeof(cmd), &cmd) :
-            ENXIO;
-        if (generation != sc->sc_generation)
-            return ENXIO;
-        if (err) {
-            XYLog("%s: could not end queue %d of station %u TID %u (error %d)\n", DEVNAME(sc), qid, station, tid, err);
-            return err;
-        }
-        ring->fw_station = 0;
+    const int generation = sc->sc_generation;
+    const uint16_t bit = uint16_t(1U << tid);
+    struct iwx_mld_txq_cfg_cmd cmd;
+    
+    if (station >= IwxFw77::Held::kStations || !(sc->sc_fw_held.queues[station] & bit) ||
+        !IwxFw77::queueCommand(&cmd, false, station, tid, 0, 0, 0))
+        return 0;
+    sc->sc_fw_held.queues[station] &= ~bit;
+    if (flush)
+        (void)iwx_flush_sta_tids(sc, int(station), bit);
+    if (generation != sc->sc_generation)
+        return ENXIO;
+    const int err = iwx_send_cmd_pdu(sc, IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SCD_QUEUE_CONFIG), 0,
+                                     sizeof(cmd), &cmd);
+    if (generation != sc->sc_generation)
+        return ENXIO;
+    if (err) {
+        sc->sc_fw_held.queues[station] |= bit;
+        XYLog("%s: could not end the queue of station %u TID %u (error %d)\n", DEVNAME(sc), station, tid, err);
     }
-    return 0;
+    return err;
 }
 
 // Firmware 77: a station's queues, receive sessions and keys end before the station. Older firmware drops them with it.
@@ -17074,40 +17079,46 @@ int ItlIwx::
 iwx_fw_station_release(struct iwx_softc *sc, unsigned station)
 {
     const int generation = sc->sc_generation;
+    IwxFw77::Held *held = &sc->sc_fw_held;
     int err;
     
     if (station >= IwxFw77::Held::kStations)
         return 0;
-    if (iwx_data_path_cmd(sc, IWX_MLD_SCD_QUEUE_CONFIG)) {
+    // Nothing is held with older firmware.
+    if (held->queues[station]) {
+        (void)iwx_flush_sta_tids(sc, int(station), 0xffff);
+        if (generation != sc->sc_generation)
+            return ENXIO;
         for (unsigned tid = 0; tid < 16; tid++)
-            if ((err = iwx_fw_queue_remove(sc, station, tid)))
+            if ((err = iwx_fw_queue_remove(sc, station, tid, false)))
                 return err;
     }
-    if (iwx_data_path_cmd(sc, IWX_MLD_RX_BAID_CONFIG)) {
-        for (unsigned tid = 0; tid < 16; tid++) {
-            struct iwx_mld_rx_baid_cfg_cmd cmd;
-            if (!(sc->sc_fw_held.sessions[station] & (1U << tid)) ||
-                !IwxFw77::sessionCommand(&cmd, false, station, tid, 0, 0))
-                continue;
-            err = iwx_send_cmd_pdu(sc, IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_RX_BAID_CONFIG), 0, sizeof(cmd), &cmd);
-            if (generation != sc->sc_generation)
-                return ENXIO;
-            if (err)
-                return err;
-            sc->sc_fw_held.sessions[station] &= ~(1U << tid);
+    for (unsigned tid = 0; tid < 16; tid++) {
+        const uint16_t bit = uint16_t(1U << tid);
+        struct iwx_mld_rx_baid_cfg_cmd cmd;
+        if (!(held->sessions[station] & bit) || !IwxFw77::sessionCommand(&cmd, false, station, tid, 0, 0))
+            continue;
+        held->sessions[station] &= ~bit;
+        err = iwx_send_cmd_pdu(sc, IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_RX_BAID_CONFIG), 0, sizeof(cmd), &cmd);
+        if (generation != sc->sc_generation)
+            return ENXIO;
+        if (err) {
+            held->sessions[station] |= bit;
+            return err;
         }
     }
-    if (station == IWX_STATION_ID && iwx_data_path_cmd(sc, IWX_MLD_SEC_KEY)) {
-        for (unsigned slot = 0; slot < nitems(sc->sc_fw_held.keys); slot++) {
-            struct iwx_mld_sec_key_cmd cmd;
-            if (!sc->sc_fw_held.keys[slot] || !IwxFw77::keyRemove(&cmd, station, slot & 3, sc->sc_fw_held.keys[slot]))
-                continue;
-            err = iwx_send_cmd_pdu(sc, IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SEC_KEY), 0, sizeof(cmd), &cmd);
-            if (generation != sc->sc_generation)
-                return ENXIO;
-            if (err)
-                return err;
-            sc->sc_fw_held.keys[slot] = 0;
+    for (unsigned slot = 0; station == IWX_STATION_ID && slot < nitems(held->keys); slot++) {
+        const uint8_t flags = held->keys[slot];
+        struct iwx_mld_sec_key_cmd cmd;
+        if (!flags || !IwxFw77::keyRemove(&cmd, station, slot & 3, flags))
+            continue;
+        held->keys[slot] = 0;
+        err = iwx_send_cmd_pdu(sc, IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_SEC_KEY), 0, sizeof(cmd), &cmd);
+        if (generation != sc->sc_generation)
+            return ENXIO;
+        if (err) {
+            held->keys[slot] = flags;
+            return err;
         }
     }
     return 0;
@@ -17190,39 +17201,38 @@ iwx_send_cmd_pdu_status(struct iwx_softc *sc, uint32_t id, uint16_t len,
                                      le16toh(sta->rx_ba_window)))
             return EINVAL;
         uint16_t *held = &sc->sc_fw_held.sessions[sta->sta_id];
+        const uint16_t bit = uint16_t(1U << tid);
         const auto end = [&]() -> int {
             struct iwx_mld_rx_baid_cfg_cmd remove;
+            if (!(*held & bit))
+                return 0;   // it went with its station meanwhile
             if (!IwxFw77::sessionCommand(&remove, false, sta->sta_id, tid, 0, 0))
                 return EINVAL;
+            *held &= ~bit;
             const int err = iwx_send_cmd_pdu(sc, IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_RX_BAID_CONFIG), 0,
                                              sizeof(remove), &remove);
-            if (!err && generation == sc->sc_generation)
-                *held &= ~uint16_t(1U << tid);
+            if (err && generation == sc->sc_generation)
+                *held |= bit;
             return generation != sc->sc_generation ? ENXIO : err;
         };
         // One the driver gave up without telling the firmware would make a second one for the TID.
-        if (start && (*held & (1U << tid))) {
-            const int err = end();
-            if (err)
-                return err;
-        }
-        if (!start && !(*held & (1U << tid))) {
+        const int endErr = end();
+        if (endErr || !start) {
             *status = IwxFw77::sessionStatus(false, 0);
-            return 0;
+            return endErr;
         }
+        *held |= bit;
         cmd.id = IWX_WIDE_ID(IWX_MLD_DATA_PATH_GROUP, IWX_MLD_RX_BAID_CONFIG);
         cmd.data[0] = &session;
         cmd.len[0] = sizeof(session);
         const int err = iwx_send_cmd_status(sc, &cmd, &answer);
+        if (err && generation == sc->sc_generation && err != EWOULDBLOCK && err != EINTR)
+            *held &= ~bit;   // never sent, or refused; after a timeout the firmware may have it
         if (err || generation != sc->sc_generation)
             return err;
-        *status = IwxFw77::sessionStatus(start, answer);
-        if (start) {
-            *held |= uint16_t(1U << tid);
-            if (*status == IwxFw77::kAddStaBaFailure)   // a number the driver has no place for
-                return end();
-        } else
-            *held &= ~uint16_t(1U << tid);
+        *status = IwxFw77::sessionStatus(true, answer);
+        if (*status == IwxFw77::kAddStaBaFailure)
+            *held &= ~bit;   // refused: there is none to end (as iwlwifi)
         return 0;
     }
     return iwx_send_cmd_status(sc, &cmd, status);
@@ -28431,6 +28441,10 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_STATISTICS_NOTIFICATION: {
                 struct iwx_notif_statistics *stats;
                 struct iwx_notif_statistics_v11 *stats_v11;
+                // From version 15 on (firmware 77) it is another structure, without the noise.
+                const uint8_t version = iwx_lookup_notif_ver(sc, IWX_LEGACY_GROUP, IWX_STATISTICS_NOTIFICATION);
+                if (version != IWX_FW_CMD_VER_UNKNOWN && version >= 15)
+                    break;
                 if (isset(sc->sc_ucode_api, IWX_UCODE_TLV_API_NEW_RX_STATS)) {
                     if (iwx_rx_packet_payload_len(pkt) < sizeof(*stats))
                         break;
@@ -28492,6 +28506,12 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
             case IWX_MCC_UPDATE_CMD:
             case IWX_TIME_EVENT_CMD:
             case IWX_STATISTICS_CMD:
+            // firmware 77 (iwx_fw77.h)
+            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_MLD_SCD_QUEUE_CONFIG):
+            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_MLD_RX_BAID_CONFIG):
+            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_MLD_SEC_KEY):
+            case IWX_WIDE_ID(IWX_DATA_PATH_GROUP, IWX_RLC_CONFIG_CMD):
+            case IWX_REDUCE_TX_POWER_CMD:
             case IWX_SCD_QUEUE_CFG: {
                 size_t pkt_len;
                 

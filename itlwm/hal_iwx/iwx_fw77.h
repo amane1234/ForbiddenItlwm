@@ -8,6 +8,8 @@
 //
 // This firmware also sets the capability bit of the MLD commands (MAC, link and station by address), but on the AX200
 // they don't work: OpenBSD's iwx(4), which runs this firmware on it, keeps the old MAC_CONTEXT, BINDING and ADD_STA there.
+//
+// Every command has its answer in iwx_rx_pkt()'s switch: without a case there it never completes (tests/iwx_fw77.py).
 // Pure code, host-tested; the layouts are in iwx_mld_data.h.
 #pragma once
 
@@ -15,9 +17,12 @@
 
 namespace IwxFw77 {
 
-// What the firmware holds for each station and has to be told to give up before the station goes.
+// What the firmware holds for each station and has to be told to give up before the station goes. A command waits in the
+// command gate, and AirDrop may remove the peer meanwhile: so a queue or session counts from the moment it is asked for
+// (the firmware takes commands in order), and as gone from the moment its end is asked for.
 struct Held {
     static constexpr unsigned kStations = 32;
+    uint16_t queues[kStations];     // TIDs with a transmit queue
     uint16_t sessions[kStations];   // TIDs with a receive Block Ack session
     uint8_t keys[8];                // the flags of the router's keys, 0 none: 0 to 3 pairwise, 4 to 7 group
 

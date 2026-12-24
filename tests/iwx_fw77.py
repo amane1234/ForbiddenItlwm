@@ -41,6 +41,23 @@ data_path = {key: new.get(key) for key in ((5, 0x16), (5, 0x17), (5, 0x18))}
 assert data_path == {(5, 0x16): 2, (5, 0x17): 3, (5, 0x18): 1} and not any(key in old for key in data_path)
 assert (1, 0x1d) in old and (1, 0x1d) not in new
 
+# Every command that is sent has a case in iwx_rx_pkt(): one without it is "unhandled", never completes, and its sender
+# gives up after a second. One whose answer is read is in the group that copies the answer.
+switch = source[source.index("            case IWX_REPLY_RX_PHY_CMD:"):source.index('unhandled firmware response')]
+cases = set(re.findall(r"case (?:IWX_WIDE_ID\(\s*IWX_\w+,\s*)?(IWX_\w+)\)?:", switch))
+copied = re.search(r"((?:^ +(?:case .*?:|//.*|IWX_\w+\):)\n)+) +case IWX_SCD_QUEUE_CFG: \{", switch, re.M).group(1)
+identifier = r"(?:IWX_WIDE_ID|iwx_cmd_id)\(([^()]*)\)|(IWX_\w+)"
+sent, answered = set(), {"IWX_ADD_STA", "IWX_MLD_RX_BAID_CONFIG", "IWX_MLD_SCD_QUEUE_CONFIG"}
+for match in re.finditer(r"iwx_send_cmd_pdu(?:_status)?\(sc,\s*(?:" + identifier + r")|(?:\.id = |\bcmd_id = |const uint32_t id = |cmd\.id = )(?:"
+                         + identifier + ")", source):
+    text = next(g for g in match.groups() if g)
+    sent.update(n for n in re.findall(r"IWX_\w+", text) if not n.endswith("_GROUP"))
+sent = {n for n in sent if not n.startswith(("IWX_FW_", "IWX_TE_", "IWX_INVALID", "IWX_STA_", "IWX_MGMT"))} | \
+    ({"IWX_STA_HE_CTXT_CMD"})
+assert {"IWX_MLD_SEC_KEY", "IWX_RLC_CONFIG_CMD", "IWX_PHY_CONTEXT_CMD", "IWX_MAC_CONTEXT_CMD", "IWX_REDUCE_TX_POWER_CMD"} | answered <= sent, sent
+assert sent <= cases, ("commands without a case for their answer", sorted(sent - cases))
+assert all(n in copied for n in answered), "answers that are read but not copied"
+
 send = function("iwx_send_cmd")
 translation = send[send.index("    if (hcmd->id == IWX_SCD_QUEUE_CFG &&"):send.index("    struct iwx_tx_ring *ring")]
 
@@ -50,6 +67,7 @@ program = r"""
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <set>
 #include <vector>
@@ -75,6 +93,7 @@ program = r"""
 #define IWX_STA_MODIFY_ADD_BA_TID 0x10
 #define IWX_STA_MODIFY_REMOVE_BA_TID 0x08
 #define IWX_CMD_ASYNC 1
+#define IWX_CMD_FAILED_MSK 0x40
 #define IWX_STA_KEY_FLG_CCM 2
 #define IWX_STA_KEY_FLG_WEP_KEY_MAP 8
 #define IWX_STA_KEY_FLG_KEYID_POS 8
@@ -91,10 +110,9 @@ struct __attribute__((packed)) iwx_tx_queue_cfg_cmd { uint8_t sta_id, tid; uint1
 struct iwx_rm_sta_cmd { uint8_t sta_id, reserved[3]; };
 struct iwx_add_sta_cmd { uint8_t add_modify, sta_id, modify_mask, add_immediate_ba_tid, remove_immediate_ba_tid; uint16_t add_immediate_ba_ssn, rx_ba_window; };
 struct iwx_add_sta_key_cmd { struct { uint8_t sta_id, key_offset; uint16_t key_flags; uint8_t key[32]; } common; uint64_t transmit_seq_cnt; };
-struct iwx_rx_packet { int x; };
+struct iwx_rx_packet { struct { uint8_t group_id; } hdr; };
 struct iwx_host_cmd { uint32_t id = 0; uint16_t len[2] = {}; const void *data[2] = {}; uint32_t flags = 0; iwx_rx_packet *resp_pkt = nullptr; };
 struct iwx_fw_cmd_version { uint8_t cmd, group, cmd_ver, notif_ver; };
-struct iwx_tx_ring { uint8_t fw_station = 0, fw_tid = 0; };
 struct ieee80211_key { unsigned k_cipher = IEEE80211_CIPHER_CCMP, k_flags = 0; int k_len = 16; uint8_t k_id = 0, k_key[32] = {}; uint64_t k_tsc = 0; };
 struct ieee80211_node { uint32_t ni_flags = 0; };
 struct ieee80211com { void *ic_softc; };
@@ -102,7 +120,7 @@ static int ieee80211_set_key(ieee80211com *, ieee80211_node *, ieee80211_key *) 
 static void ieee80211_delete_key(ieee80211com *, ieee80211_node *, ieee80211_key *) {}
 struct iwx_softc {
     ieee80211com sc_ic; int sc_generation = 1, n_cmd_versions = 0; iwx_fw_cmd_version cmd_versions[8];
-    iwx_tx_ring txq[16]; IwxFw77::Held sc_fw_held = {};
+    IwxFw77::Held sc_fw_held = {};
 };
 
 // The firmware: what it was told, and what it holds. It stops (fault) where the real one asserts.
@@ -113,13 +131,16 @@ struct Firmware {
     std::vector<uint32_t> seen;
     unsigned nextSession = 3;
     uint32_t refuse = 0;     // this command fails
+    int error = EIO;
+    bool deny = false;       // the firmware answers a queue command with a failure
+    std::function<void()> meanwhile;   // what else runs while a command waits in the gate
 } fw;
 static unsigned bitOf(uint32_t mask) { assert(mask && !(mask & (mask - 1))); return unsigned(__builtin_ctz(mask)); }
 
 struct ItlIwx {
     iwx_softc com;
     int iwx_send_cmd(iwx_softc *, iwx_host_cmd *);
-    int iwx_fw_queue_remove(iwx_softc *, unsigned, unsigned);
+    int iwx_fw_queue_remove(iwx_softc *, unsigned, unsigned, bool);
     int iwx_fw_station_release(iwx_softc *, unsigned);
     int iwx_send_cmd_pdu(iwx_softc *, uint32_t, uint32_t, uint16_t, const void *);
     int iwx_send_cmd_pdu_status(iwx_softc *, uint32_t, uint16_t, const void *, uint32_t *);
@@ -132,14 +153,26 @@ struct ItlIwx {
         if (!err) *status = answer;
         return err;
     }
-    int transport(iwx_softc *, iwx_host_cmd *cmd) {
+    // The command reaches the firmware at once; its sender hears of it later, after `meanwhile`.
+    int transport(iwx_softc *sc, iwx_host_cmd *cmd) {
+        const int err = take(sc, cmd);
+        const uint32_t mine = answer;
+        if (fw.meanwhile) { auto run = fw.meanwhile; fw.meanwhile = nullptr; run(); }
+        answer = mine;
+        return err;
+    }
+    int take(iwx_softc *, iwx_host_cmd *cmd) {
+        static iwx_rx_packet packet;
+        packet.hdr.group_id = uint8_t(cmd->id >> 8 | (fw.deny ? IWX_CMD_FAILED_MSK : 0));
         fw.seen.push_back(cmd->id);
-        if (fw.refuse && cmd->id == fw.refuse) return EIO;
+        if (fw.refuse && cmd->id == fw.refuse) return fw.error;
         const uint8_t *d = static_cast<const uint8_t *>(cmd->data[0]);
         switch (cmd->id) {
         case 0x0517: {
             assert(cmd->len[0] == 36);
             const auto *q = reinterpret_cast<const iwx_mld_txq_cfg_cmd *>(d);
+            cmd->resp_pkt = &packet;
+            if (fw.deny) return 0;
             if (q->operation == 0) {
                 const auto who = std::make_pair(bitOf(q->u.add.sta_mask), unsigned(q->u.add.tid));
                 assert(fw.stations.count(who.first) && fw.queues.insert(who).second);   // a second queue for one TID is an assert
@@ -207,7 +240,6 @@ static int queue(unsigned station, unsigned tid, int qid, bool enable = true) {
     const iwx_tx_queue_cfg_cmd cmd = {uint8_t(station), uint8_t(tid), uint16_t(enable), 5, 0x1122334455ULL, 0x66778899aaULL};
     iwx_host_cmd h; h.id = IWX_SCD_QUEUE_CFG; h.data[0] = &cmd; h.len[0] = sizeof(cmd);
     const int err = driver.iwx_send_cmd(&sc, &h);
-    if (!err && enable) { sc.txq[qid].fw_station = uint8_t(station + 1); sc.txq[qid].fw_tid = uint8_t(tid); }
     return err;
 }
 static int session(unsigned station, unsigned tid, bool start, uint32_t *status) {
@@ -237,7 +269,8 @@ int main() {
     fw.nextSession = 9;
     assert(!session(3, 0, true, &status) && status == (1 | 0x8000 | 9 << 8));
     fw.nextSession = 40;                        // a number the driver has no slot for counts as no session
-    assert(!session(3, 5, true, &status) && status == 4 && !(sc.sc_fw_held.sessions[3] & 0x20) && !fw.sessions.count({3, 5}));
+    assert(!session(3, 5, true, &status) && status == 4 && !(sc.sc_fw_held.sessions[3] & 0x20));
+    fw.sessions.erase({3, 5});                  // refused: the firmware has none
     fw.nextSession = 7;
     ieee80211_key ptk = key(0, false), gtk1 = key(1, true), gtk2 = key(2, true);
     ni.ni_flags = IEEE80211_NODE_MFP;
@@ -250,9 +283,9 @@ int main() {
     ItlIwx::iwx_delete_key(&sc.sc_ic, nullptr, &gtk2);   // once only
     assert(fw.keys.size() == 2);
     // a Block Ack session that ended leaves its queue in the firmware: the next one replaces it
-    assert(!queue(0, 5, 6) && fw.queues.size() == 5 && sc.txq[3].fw_station == 0 && sc.txq[6].fw_station == 1);
+    assert(!queue(0, 5, 6) && fw.queues.size() == 5);
     assert(!queue(3, 0, 0, false) && !fw.queues.count({3, 0}));   // the driver's own way back from a failed setup
-    sc.txq[4].fw_station = 0;
+    assert(!queue(3, 0, 0, false));                               // and once only
     assert(!session(0, 0, false, &status) && status == 1 && !sc.sc_fw_held.sessions[0]);
     assert(!session(0, 0, false, &status) && status == 1);         // it had none: nothing to tell
     assert(!session(0, 6, true, &status) && !session(0, 6, true, &status) && status == (1 | 0x8000 | 7 << 8));
@@ -264,7 +297,49 @@ int main() {
     boot(true);
     assert(!queue(0, 0, 2));
     fw.refuse = 0x0517;
-    assert(removeStation(0) == EIO && fw.stations.count(0) && sc.txq[2].fw_station == 1);
+    assert(removeStation(0) == EIO && fw.stations.count(0) && sc.sc_fw_held.queues[0] == 1);
+    fw.refuse = 0;
+    assert(!removeStation(0));                                    // the next try ends it
+
+    // AirDrop removes a peer while the command for its queue, or for its session, waits for an answer
+    boot(true);
+    fw.meanwhile = [] { assert(!removeStation(3)); };
+    assert(!queue(3, 0, 4) && fw.queues.empty() && !sc.sc_fw_held.queues[3]);
+    const size_t told = fw.seen.size();
+    assert(!queue(3, 0, 4, false) && fw.seen.size() == told);     // the owner's way back finds nothing to end
+    boot(true);
+    fw.meanwhile = [] { assert(!removeStation(3)); };
+    assert(!session(3, 0, true, &status) && fw.sessions.empty() && !sc.sc_fw_held.sessions[3]);
+    // the peer goes while its session is being ended
+    boot(true);
+    assert(!session(3, 0, true, &status));
+    fw.meanwhile = [] { assert(!removeStation(3)); };
+    assert(!session(3, 0, false, &status) && status == 1 && fw.sessions.empty());
+    // a queue that the firmware refused isn't there to end
+    boot(true);
+    fw.deny = true;
+    assert(!queue(3, 0, 4) && !sc.sc_fw_held.queues[3]);
+    fw.deny = false;
+    assert(!removeStation(3));
+
+    // a command that never left isn't there to end; one without an answer may be
+    boot(true);
+    fw.refuse = 0x0517; assert(queue(3, 0, 4) == EIO && !sc.sc_fw_held.queues[3]);
+    fw.refuse = 0x0516; assert(session(3, 0, true, &status) == EIO && !sc.sc_fw_held.sessions[3]);
+    fw.error = EWOULDBLOCK;
+    assert(session(3, 0, true, &status) == EWOULDBLOCK && sc.sc_fw_held.sessions[3] == 1);
+
+    // an AirDrop session as the driver runs it: listener (13) and channel 6 (4) with their queues, a peer with receive
+    // sessions and queues for several TIDs, a session that starts over, and the listener leaves
+    boot(true);
+    fw.stations = {0, 3, 4, 13};
+    assert(!queue(0, 15, 1) && !queue(13, 15, 2) && !queue(4, 15, 3));
+    fw.nextSession = 1;
+    assert(!session(3, 0, true, &status) && !session(3, 0, false, &status) && !session(3, 0, true, &status));
+    fw.nextSession = 2;
+    assert(!session(3, 6, true, &status) && !queue(3, 0, 4) && !queue(3, 5, 5) && !queue(3, 6, 6));
+    assert(!removeStation(3) && !removeStation(4) && !removeStation(13));
+    assert(fw.queues.size() == 1 && fw.queues.count({0, 15}) && fw.sessions.empty());
     // nothing the new commands can't say reaches the firmware
     boot(true);
     assert(queue(40, 0, 2) == EINVAL && queue(0, 16, 2) == EINVAL && fw.seen.empty());
