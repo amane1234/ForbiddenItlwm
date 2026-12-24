@@ -8335,9 +8335,12 @@ static void awdlSlotDiagPublish()
 // The per-second data-path record (AWDLStallTimeline.hpp), sampled from the coex task. ITLAWDLTimeline holds the
 // last kLive seconds, newest last; ITLAWDLTimelineStall1..3 the seconds around the last three busy-then-quiet
 // moments; tools/compat/awdl_timeline.sh prints them with wall-clock times. Diagnostic only.
+static bool awdlSchedKeepalive;   // -itlschedkeepalive, see awdlPeerOnOurChannel
+static uint64_t awdlKeepaliveLastPresentUS;
+static uint32_t awdlSync149Sent, awdlSync149Present, awdlKeepaliveSends;
 static ItlAWDL::StallTimeline awdlTimeline;
 static uint64_t awdlTimelineNextUS;
-static char awdlTimelineText[8192];   // 40 lines of up to ~190 characters
+static char awdlTimelineText[10240];   // 40 lines of up to ~240 characters
 static constexpr unsigned kAwdlTimelineLive = 20;
 
 static void awdlTimelineFormat(const ItlAWDL::StallTimeline::Entry *const *entries, unsigned count)
@@ -8349,11 +8352,13 @@ static void awdlTimelineFormat(const ItlAWDL::StallTimeline::Entry *const *entri
         const T::Entry &e = *entries[i];
         awdlAppendFmt(awdlTimelineText, sizeof(awdlTimelineText), used,
                       "%s%u: tx %u ok %u f %u rx %u rr %u ba %u aw %u ska %u ses %u del %u n %u n80 %u air %u ack %u full %u"
-                      " | st %u q %u aq %u pl %u v %u p %u",
+                      " sy %u syp %u ka %u a149 %u a6 %u | st %u q %u aq %u pl %u v %u p %u",
                       i ? "; " : "", e.second, e.delta[T::kTx], e.delta[T::kTxOk], e.delta[T::kTxFail],
                       e.delta[T::kRx], e.delta[T::kRxRetry], e.delta[T::kBaTx], e.delta[T::kAway],
                       e.delta[T::kAskAway], e.delta[T::kSessions], e.delta[T::kDelba], e.delta[T::kBaNotif],
                       e.delta[T::kBaNotif80], e.delta[T::kAir], e.delta[T::kAcked], e.delta[T::kFullDefer],
+                      e.delta[T::kSync], e.delta[T::kSyncPresent], e.delta[T::kKeepalive], e.delta[T::kAf149],
+                      e.delta[T::kAf6],
                       e.state[T::kBaTxState], e.state[T::kQueued], e.state[T::kAggQueued], e.state[T::kPlanSlots], e.state[T::kPlanVersion], e.state[T::kPeer]);
     }
 }
@@ -8371,7 +8376,8 @@ static void awdlTimelineSample(struct iwx_softc *sc)
         awdlCoexDataTx, awdlCoexUcastOK, awdlCoexUcastFailed, awdlCoexDataRxUcast, awdlCoexDataRxRetry,
         awdlCoexBaTxFrames, awdlCoexGateAwayTicks, awdlCoexBaAsksSkippedAway, awdlSchedSpStarts,
         awdlCoexBaDelbas + awdlCoexBaTxDelbas, awdlCoexBaTxNotifs, awdlCoexBaTxVht80TwoStreamNotifs,
-        awdlCoexBaTxSentAir, awdlCoexBaTxAcked, awdlCoexBaTxPausedFullDeferrals,
+        awdlCoexBaTxSentAir, awdlCoexBaTxAcked, awdlCoexBaTxPausedFullDeferrals, awdlSync149Sent,
+        awdlSync149Present, awdlKeepaliveSends, awdlCoexTxOK, awdlCh6TxOK,
     };
     unsigned planSlots = 0;
     const uint32_t version = itlAWDLPlanVersion;
@@ -9834,14 +9840,12 @@ static bool awdlSchedSyncTxGated()
         awdlSchedSp && !awdlSchedSpOff && !awdlSchedSharedChannel && !awdlSchedPaused;
 }
 
-// Ported from upstream 9596331e (without its timeline columns). -itlschedkeepalive (-itlschedkeepaliveoff turns it
+// Ported from upstream 9596331e. -itlschedkeepalive (-itlschedkeepaliveoff turns it
 // off): Apple's peer code judges a peer by the RSSI of its action frames and stops routing to one below its edge for
 // about 12 s. An iPhone in its Idle schedule is on our channel in few entries, so our sync frames, held to the
 // follower's sessions, missed it and it removed the Mac mid-send. Each sync frame sent while the peer's schedule has
 // it on our channel is noted; after kAwdlKeepaliveGapUS without one, the next start of its AW there gets a sync
 // frame even outside a session.
-static bool awdlSchedKeepalive;
-static uint64_t awdlKeepaliveLastPresentUS;
 constexpr uint64_t kAwdlKeepaliveGapUS = 250000;
 // whether the schedule peer's sequence has it on our channel at `t` (offset 0 assumed until calibrated).
 static bool awdlPeerOnOurChannel(uint64_t t)
@@ -10412,8 +10416,13 @@ awdlCoexTxTask(void *arg)
         if (!syncHold && awdlCoexTxStaAdded && !awdlCoexInFlight && !awdlCoexTxHalted && !awdlStopping && awdlCoexAdded &&
             taskNowUS >= awdlCoexTxPauseUntilUS && (syncDue || keepaliveDue) && (keepaliveDue || inTxWindow)) {
             awdlCoexLastSyncUS = taskNowUS;
-            if (awdlPeerOnOurChannel(taskNowUS))
+            ++awdlSync149Sent;
+            if (keepaliveDue)
+                ++awdlKeepaliveSends;
+            if (awdlPeerOnOurChannel(taskNowUS)) {
+                ++awdlSync149Present;
                 awdlKeepaliveLastPresentUS = taskNowUS;
+            }
             // upstream e3656687: not for out-of-session keepalives
             if (awdlSchedSyncTxGated() && inTxWindow)
                 ++awdlSchedSyncTxInSession;

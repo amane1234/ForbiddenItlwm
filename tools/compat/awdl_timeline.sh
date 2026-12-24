@@ -15,6 +15,9 @@
 # booked on the listener's channel, del DELBAs, n block-ack reports for the aggregation queue, n80 of those sent
 # at VHT 80 MHz on two streams (the rest went narrower or on one stream), air frames those reports say went on
 # air (retries included), ack of them acknowledged, full sends deferred because the aggregation queue was full.
+# sy sync frames sent on the listener's channel, syp of those while the peer's own schedule had it there, ka of
+# those keepalives sent outside a radio session (see -itlschedkeepalive), a149 our frames on the listener's channel
+# completed OK, a6 our channel-6 frames completed OK.
 # Then states at the sample: st block-ack TX state, q frames on the listener's queue, aq frames on the
 # aggregation queue, pl slots of macOS's 16-slot plan on the listener's channel, v macOS's plan version, p 1 while
 # the peer's station is added.

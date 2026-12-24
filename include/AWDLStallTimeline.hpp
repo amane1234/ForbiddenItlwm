@@ -28,6 +28,11 @@ struct StallTimeline {
         kAir,          // frames the reports say went on air, retries included
         kAcked,        // frames the reports say were acknowledged
         kFullDefer,    // sends deferred because the aggregation queue was full
+        kSync,         // sync frames submitted on the listener's channel
+        kSyncPresent,  // of those, while the peer's schedule had it on that channel
+        kKeepalive,    // of those, keepalives sent outside a session (-itlschedkeepalive)
+        kAf149,        // our frames on the listener's channel completed OK (sync and other action frames)
+        kAf6,          // our channel-6 frames completed OK
         kCounters
     };
     // States, as they are at the sample.
