@@ -26980,8 +26980,6 @@ iwx_init(struct _ifnet *ifp)
         return 0;
     }
     
-    if (iwx_mld_api(sc))
-        awdlUnassoc = false;
     ic->ic_awdl_unassoc_idle_scan = awdlUnassoc;
     ic->ic_wcl_scan_in_progress = false;
     ieee80211_begin_scan(ifp);
@@ -30565,7 +30563,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         awdlCoexStation44 = PE_parse_boot_argn("-itlawdlsta44", &dummy, sizeof(dummy));
         awdlCoexNoSharedBa = PE_parse_boot_argn("-itlawdlnosharedba", &dummy, sizeof(dummy));
 #ifdef AIRPORT_WCL
-        awdlUnassoc = awdlCoexMulti && !sc->sc_mtl && itlResFlag("-itlawdlunassoc", 0);
+        awdlUnassoc = awdlCoexMulti && itlResFlag("-itlawdlunassoc", 0);
 #endif
         awdlCoexMultiState = awdlCoexMulti ? "not-added" : "off";
         if (awdlCoexTx) {
