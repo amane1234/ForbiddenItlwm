@@ -1544,9 +1544,10 @@ ieee80211_roam_action(struct ieee80211com *ic, const u_int8_t *body, size_t leng
     
     if (!roam->enabled || ni != ic->ic_bss || !ieee80211_roam_ready(ic))
         return 0;
-    if (ItlRoam::parseReport(body, length, roam->token, roam->request.candidates, &count)) {
+    /* Not into roam->request: that is the list of a request which may still be being answered. */
+    if (ItlRoam::parseReport(body, length, roam->token, request.candidates, &count)) {
         for (i = 0; !roam->asked && i < count; i++)
-            roam->add(roam->request.candidates[i].channel);
+            roam->add(request.candidates[i].channel);
         roam->reports++;
         return 1;
     }

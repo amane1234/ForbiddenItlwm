@@ -31,7 +31,15 @@ notice = notice[:notice.index("case IWX_WIDE_ID(IWX_LEGACY_GROUP, IWX_BAR_FRAME_
 notice = notice[notice.index("                        awdlSchedSpAwaitStart = false;\n                    }\n                    break;\n                }\n"):]
 notice = notice[notice.index("break;\n                }\n") + len("break;\n                }\n"):notice.rindex("}")]
 update = method("iwx_rs_update", "void")
-legacy = update[update.index("        uint8_t rval = 0;"):update.rindex("    }\n}")]
+legacy = update[update.index("        uint8_t rval = rate.legacy;"):update.rindex("    }\n}")]
+
+
+def helper(name):
+    return block(source.rindex("\nstatic ", 0, source.index("\n" + name + "(")) + 1)
+
+
+readers = "#if !defined(ITL_RUST)\n" + helper("iwx_he_rate_kbps") + "\n#endif\n" + helper("iwx_read_rate") + "\n" + \
+    helper("iwx_read_tx_fifos")
 # The answer of a command that is read has to be copied: the cases that end in SCD_QUEUE_CFG
 copies = source[:source.index("case IWX_SCD_QUEUE_CFG: {")]
 copies = copies[copies.rindex("break;"):]
@@ -42,6 +50,8 @@ rates = source[source.index("const struct iwx_rate {"):]
 rates = rates[:rates.index("};\n") + 3]
 register = (root / "itlwm/hal_iwx/if_iwxreg.h").read_text()
 defines = "\n".join(line for line in register.splitlines() if line.startswith("#define IWX_RATE_") and "\\" not in line)
+at = register.index("#define IWX_RATE_HT_MCS_INDEX(r)")
+defines += "\n" + register[at:register.index("\n\n", at)]
 defines += "\n" + "\n".join(line for line in register.splitlines()
                             if line.startswith(("#define IWX_FW_CTXT_ACTION_", "#define IWX_SESSION_PROTECT_CONF_ASSOC")))
 structs = ""
@@ -111,7 +121,9 @@ static bool itlSpStarted, itlPsmWaitsDtim, answersAreCopied;
 static int itlSpIdent;
 static void wakeupOn(void *) {}
 namespace ItlPower { static bool dtimKnown(int) { return false; } }
+#include <ItlCore.h>
 @RATES@
+@READERS@
 
 struct Loop { bool inGate() { return true; } };
 struct Gate { template <typename F> int runAction(F, void *) { return 0; } };
@@ -164,8 +176,10 @@ struct ItlIwx {
         struct { uint32_t rate; } note = {rate_n_flags}, *notif = &note;
         ieee80211_node *ni = sc->sc_ic.ic_bss;
         ieee80211_rateset *rs = &ni->ni_rates;
-        const uint32_t format = rate_n_flags & IWX_RATE_MCS_MOD_TYPE_MSK;
         size_t i;
+        itl_iwx_rate rate;
+        iwx_read_rate(rate_n_flags, &rate);
+        assert(oldFormat || !rate.has_mcs);
         ni->ni_txrate = -1;
 @LEGACY@
         (void)oldFormat;
@@ -260,6 +274,7 @@ int main()
 """
 task = block(source.index("void ItlIwx::\niwx_mac_ctxt_task(")).replace("ItlIwx::\n", "ItlIwx::", 1)
 for name, text in (("DEFINES", defines), ("STRUCTS", structs), ("RATES", rates), ("NOTICE", notice), ("LEGACY", legacy),
+                   ("READERS", readers),
                    ("SCHEDULE", method("iwx_schedule_protect_session")), ("CANCEL", method("iwx_cancel_session_protection")),
                    ("SHARED", method("iwx_get_shared_mem")), ("TASK", task), ("DURATION", duration),
                    ("ANSWERED", "true" if answered else "false")):
@@ -269,6 +284,7 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-join-") as directory:
     program = Path(directory) / "join.cpp"
     program.write_text(harness)
     output = Path(directory) / "join"
-    subprocess.run(["xcrun", "clang++", "-std=c++14", "-Wno-deprecated-declarations", "-fsanitize=address,undefined",
-                    str(program), "-o", str(output)], check=True)
-    subprocess.run([str(output)], check=True)
+    for flags in ([], ["-DITL_RUST", str(root / "ForbiddenCoreRust/target/obj/itl_core.o")]):
+        subprocess.run(["xcrun", "clang++", "-std=c++14", "-Wno-deprecated-declarations", "-fsanitize=address,undefined",
+                        "-I" + str(root / "include"), str(program), *flags, "-o", str(output)], check=True)
+        subprocess.run([str(output)], check=True)

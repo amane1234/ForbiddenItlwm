@@ -1,10 +1,13 @@
 // Moving to a better access point of the same network, with the access points' help (-itlwmroam):
 // 802.11k neighbor reports name the channels to look at, 802.11v BSS transition requests ask the Mac to move.
-// Pure code over bytes from the air, host-tested; net80211 (ieee80211_node.c) does the scanning and joining.
+// Host-tested; net80211 (ieee80211_node.c) does the scanning and joining.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h> // the readers are in ForbiddenCoreRust (roam.rs); the C++ stays under #else
+#endif
 
 namespace ItlRoam {
 
@@ -30,6 +33,26 @@ struct Request {
     Candidate candidates[kMaxCandidates];
 };
 
+#if defined(ITL_RUST)
+static_assert(sizeof(Candidate) == sizeof(itl_roam_candidate) && offsetof(Candidate, channel) == offsetof(itl_roam_candidate, channel) &&
+              offsetof(Candidate, preference) == offsetof(itl_roam_candidate, preference) && sizeof(Request) == sizeof(itl_roam_request) &&
+              offsetof(Request, listed) == offsetof(itl_roam_request, listed) &&
+              offsetof(Request, onlyListed) == offsetof(itl_roam_request, only_listed) &&
+              offsetof(Request, leaving) == offsetof(itl_roam_request, leaving) && offsetof(Request, count) == offsetof(itl_roam_request, count) &&
+              offsetof(Request, candidates) == offsetof(itl_roam_request, candidates) && sizeof(bool) == 1 &&
+              sizeof(unsigned) == sizeof(uint32_t) && kMaxCandidates == 16 && kNoPreference == 256, "ItlRoam layouts (itl_core ABI)");
+inline bool parseRequest(const uint8_t *body, size_t length, Request *out)
+{
+    return itl_roam_request_read({body, length}, reinterpret_cast<itl_roam_request *>(out));
+}
+// `out` has room for kMaxCandidates.
+inline bool parseReport(const uint8_t *body, size_t length, uint8_t token, Candidate *out, unsigned *count)
+{
+    return itl_roam_report_read({body, length}, token, reinterpret_cast<itl_roam_candidate *>(out), count);
+}
+// Whether an access point answers neighbor report requests: bit 1 of the RM Enabled Capabilities in its beacon.
+inline bool reportsNeighbors(const uint8_t *elements, size_t length) { return itl_roam_reports_neighbors({elements, length}); }
+#else
 // The neighbor report elements in `data`; the BSS transition request and the neighbor report have the same ones.
 inline unsigned neighbors(const uint8_t *data, size_t length, Candidate *out, unsigned room)
 {
@@ -101,6 +124,7 @@ inline bool reportsNeighbors(const uint8_t *elements, size_t length)
     }
     return false;
 }
+#endif
 
 constexpr size_t kResponseSize = 11, kNeighborRequestSize = 3;
 inline size_t response(uint8_t *out, uint8_t token, uint8_t status, const uint8_t *target)

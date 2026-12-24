@@ -224,6 +224,19 @@ def iwx_nvm():
         function(source, "iwx_mcc_request"), function(source, "iwx_send_update_mcc_cmd")])
 
 
+def iwx_notif():
+    source, header = read("itlwm/hal_iwx/ItlIwx.cpp"), read("itl80211/openbsd/net80211/ieee80211.h")
+    return "\n".join([
+        '#include "%s"\n' % (root / "itlwm/hal_iwx/if_iwxreg.h"),
+        defines(header, "IEEE80211_HE_"), defines(read("itl80211/openbsd/net80211/ieee80211_node.h"), "IEEE80211_NODE_HE"),
+        defines(read("itlwm/hal_iwx/if_iwxvar.h"), "IWX_STATION_ID"),
+        "#include CLASS\n",
+        between(source, "static uint8_t iwx_mvm_mac80211_ac_to_ucode_ac(", "\nvoid ItlIwx::"),
+        *(function(source, "iwx_" + name) for name in (
+            "read_tx_fifos", "read_ba_notif", "ba_notif_queue", "he_rate_kbps", "read_rate")),
+        guarded(source, "are read in ForbiddenCoreRust (iwx_he.rs)")])
+
+
 def iwm_nvm():
     source, setup = read("itlwm/hal_iwm/nvm.cpp"), read("itlwm/hal_iwm/mac80211.cpp")
     variables, tables = read("itlwm/hal_iwm/if_iwmvar.h"), read("itlwm/hal_iwm/itlhdr.h")
@@ -248,6 +261,7 @@ TESTS = {
     "iwx_fw": ("iwx_fw.cpp", iwx_fw),
     "iwx_nvm": ("iwx_nvm.cpp", iwx_nvm),
     "iwm_nvm": ("iwm_nvm.cpp", iwm_nvm),
+    "iwx_notif": ("iwx_notif.cpp", iwx_notif),
 }
 
 
@@ -260,6 +274,11 @@ def run(name, directory):
         flags.append("-fno-sanitize=signed-integer-overflow")
     if name.startswith("rx_desc"):  # the C reads the status word after a frame of any length
         flags.append("-fno-sanitize=alignment")
+    if name == "iwx_notif":   # what both versions of the rates share
+        shared = directory / "ratesets.inc"
+        shared.write_text("".join(re.findall(r"^const struct ieee80211_rateset ieee80211_std_rateset_11[ab] =\n.*?;\n",
+                                             read("itl80211/openbsd/net80211/ieee80211.c"), re.M | re.S)))
+        flags.append(f'-DRATESETS="{shared}"')
     built = subprocess.run(
         ["xcrun", "clang++", "-std=c++14", "-O1", "-g", "-w", f'-DEXTRACTED="{extracted}"', "-I" + str(root / "include"),
          "-I" + str(root / "tests/rust_port"), "-fsanitize=address,undefined", "-fno-sanitize-recover=all", *flags,

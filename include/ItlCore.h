@@ -1,6 +1,6 @@
 // The C ABI of ForbiddenCoreRust (itl_core.o): code that decodes bytes received from other devices, in Rust.
 // Built into the kext when ITL_RUST is defined (tools/build.py; `--no-rust` builds the C++ originals, which stay
-// in the headers under #else). Every function is the same as the C++ one it replaces, step for step;
+// in the headers under #else; those of ItlIwx.cpp use some of the structs here too). Every function is the same as the C++ one it replaces, step for step;
 // tests/awdl_parser_diff.cpp compares them.
 // A null pointer is refused or read as an empty buffer. Rust takes the others as references, so they must be aligned, and
 // what a function writes through one pointer must not overlap what another one points to.
@@ -18,6 +18,7 @@ extern "C" {
 struct itl_bytes { const uint8_t *data; size_t length; };
 struct itl_bytes_mut { uint8_t *data; size_t length; };
 struct itl_sizes { const size_t *data; size_t count; };
+struct itl_numbers { const uint64_t *data; size_t count; };
 struct itl_byte_lists { const struct itl_bytes *data; size_t count; };
 struct itl_addresses_mut { uint8_t *data; size_t count; }; // `count` 6-byte addresses
 // the bytes of a NUL-terminated string, without the NUL
@@ -501,6 +502,78 @@ bool itl_edca_read(struct itl_bytes element, bool wmm, struct itl_edca *out);
 bool itl_mu_edca_valid(const uint8_t *params);
 // All elements of a beacon, and its Channel Switch Announcement (or none)
 uint32_t itl_csa_read(struct itl_bytes elements, struct itl_bytes element, bool is_2ghz, struct itl_csa *out);
+
+// Moving between access points (ItlRoam.hpp, which checks that the layouts are those of its Candidate and Request). `body`
+// starts at the category of the action frame. False: another frame, or one cut short, and nothing is written.
+struct itl_roam_candidate {
+    uint8_t bssid[6], channel;
+    uint16_t preference;
+};
+struct itl_roam_request {
+    uint8_t token;
+    bool listed, only_listed, leaving;
+    uint32_t count;
+    struct itl_roam_candidate candidates[16];
+};
+bool itl_roam_request_read(struct itl_bytes body, struct itl_roam_request *out);
+// `out`: 16 candidates, all of them written; the first `count` are used
+bool itl_roam_report_read(struct itl_bytes body, uint8_t token, struct itl_roam_candidate *out, uint32_t *count);
+bool itl_roam_reports_neighbors(struct itl_bytes elements);
+
+// The BIOS's transmit power tables (ItlSar.hpp): the numbers of the Wi-Fi package, one that isn't a number as ~0.
+struct itl_sar_geo_band { uint8_t max, chain[2]; };
+struct itl_sar_geo {
+    uint8_t revision, count;
+    struct itl_sar_geo_band profiles[8][3];
+};
+bool itl_sar_limits_read(uint64_t revision, struct itl_numbers values, uint8_t (*out)[2][5]);
+bool itl_sar_geo_read(uint64_t revision, struct itl_numbers values, struct itl_sar_geo *out);
+size_t itl_sar_geo_command(uint8_t version, const struct itl_sar_geo *geo, struct itl_bytes_mut out);
+
+// The reports of the hal_iwx firmware (ItlIwx.cpp).
+// COMPRESSED_BA_RES: frames were sent in an A-MPDU and acknowledged. False: shorter than the queues it says it has.
+struct itl_iwx_ba_notif {
+    struct itl_bytes queues;   // for itl_iwx_ba_notif_queue()
+    uint32_t flags, airtime, rate;
+    uint16_t txed, done, query_frames, queue_count;
+    uint8_t station, retries;
+};
+bool itl_iwx_ba_notif_read(struct itl_bytes payload, struct itl_iwx_ba_notif *out);
+bool itl_iwx_ba_notif_queue(const struct itl_iwx_ba_notif *ba, uint32_t n, uint16_t *queue, uint16_t *index);
+// The answer to SHARED_MEM_CFG: the transmit FIFO sizes by LMAC. False: too short.
+bool itl_iwx_tx_fifos_read(struct itl_bytes answer, uint32_t (*out)[2][15]);
+// A rate word (RATE_MCS_*, version 2)
+struct itl_iwx_rate {
+    uint32_t he_kbps;     // 0: not HE, or not known
+    bool has_mcs;         // `mcs` counts, else `legacy`
+    uint8_t mcs;          // HT: 8 and up with two streams
+    uint8_t he_streams;   // 0: not HE
+    uint8_t legacy;       // in 500 kbit/s, 0 none
+};
+void itl_iwx_rate_read(uint32_t rate, struct itl_iwx_rate *out);
+uint32_t itl_iwx_rate_kbps(uint32_t rate);
+
+// STA_HE_CTXT_CMD for an access point (iwx_build_he_sta()). The result is struct iwx_he_sta_context_cmd, with the
+// station's number left 0.
+struct itl_iwx_he_ap {
+    uint32_t operation;
+    uint8_t mac[6], phy[11], ppe[25], mu_edca[13];
+    bool has_mu_edca;
+};
+struct itl_iwx_he_sta {
+    uint8_t sta_id, tid_limit, reserved1[2];
+    uint32_t flags;
+    uint8_t ref_bssid[6];
+    uint16_t reserved0;
+    uint32_t htc_flags;
+    uint8_t fragments[4], packet_ext[2][4][2], bss_color, default_pe;
+    uint16_t rts_threshold;
+    uint8_t random_access[2];
+    uint16_t reserved3;
+    struct { uint16_t cwmin, cwmax, aifsn, mu_time; } backoff[4];
+    uint8_t multi_bssid[8];
+};
+void itl_iwx_he_sta_build(const struct itl_iwx_he_ap *ap, struct itl_iwx_he_sta *out);
 
 // The elements of an access point (ieee80211_setup_htcaps() and the like in ieee80211_node.c). `data` is the value of the
 // element (for HE what follows the extension ID), `element` starts at the element ID. False: it is too short.

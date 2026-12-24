@@ -130,6 +130,13 @@ int main() {
     assert(ic.ic_roam.narrow && ic.ic_roam.knows(40) && ic.ic_roam.knows(36) && !ic.ic_roam.knows(44));
     assert(choose(&ic, current) == near && gSent.size() == 1 && gSent[0].category == 10 && gSent[0].action == 8 &&
            gSent[0].arg == 0 && gSent[0].target[5] == 2 && !ic.ic_roam.asked && !ic.ic_roam.narrow);
+    // a neighbor report that arrives while the request is being answered doesn't replace its list
+    current = start(); near = add(2, 35, 40); add(3, 39, 44);
+    assert(request(3, list));
+    ic.ic_roam.token = 6;
+    const uint8_t late[] = {5, 5, 6, 52, 13, 2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 128, 44, 9};
+    assert(ieee80211_roam_action(&ic, late, sizeof(late), &bss) && ic.ic_roam.reports == 1 && !ic.ic_roam.knows(44));
+    assert(choose(&ic, current) == near && gSent.size() == 1 && gSent[0].arg == 0 && gSent[0].target[5] == 2);
     // the listed one can't be heard: all channels next, and then the answer is no
     current = start();
     assert(request(3, list));
@@ -188,6 +195,7 @@ code = program.replace("// FUNCTIONS", functions).replace("// NEWSTATE", state).
 with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-roam-") as directory:
     src, out = Path(directory) / "test.cpp", Path(directory) / "test"
     src.write_text(code)
-    subprocess.run(["xcrun", "clang++", "-std=c++14", "-w", "-I" + str(root / "include"), "-fsanitize=address,undefined",
-                    str(src), "-o", str(out)], check=True)
-    subprocess.run([str(out)], check=True)
+    for flags in ([], ["-DITL_RUST", str(root / "ForbiddenCoreRust/target/obj/itl_core.o")]):
+        subprocess.run(["xcrun", "clang++", "-std=c++14", "-w", "-I" + str(root / "include"), "-fsanitize=address,undefined",
+                        str(src), *flags, "-o", str(out)], check=True)
+        subprocess.run([str(out)], check=True)

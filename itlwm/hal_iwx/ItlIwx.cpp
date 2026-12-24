@@ -116,9 +116,7 @@ extern bool itlAWDLDefaults();
 #include <linux/types.h>
 #include <linux/kernel.h>
 #include <FwData.h>
-#if defined(ITL_RUST)
-#include <ItlCore.h>
-#endif
+#include <ItlCore.h>   // also without ITL_RUST: the C++ originals fill the same structs
 #include <AWDLFrameParser.hpp>
 #include <AWDLStallTimeline.hpp>
 #include <AWDLFrameBuilder.hpp>
@@ -9753,7 +9751,7 @@ iwx_send_sar_cmd(struct iwx_softc *sc)
     if (err || !itlSarGeoValid)
         return err;
     // As iwl_mvm_up(): the corrections per region only after the limits they belong to.
-    uint8_t table[ItlSar::kGeoCommandMax];
+    uint8_t table[ItlSar::kGeoCommandMax] = {};
     const uint8_t geoVersion = iwx_lookup_cmd_ver(sc, IWX_PHY_OPS_GROUP, IWX_PER_CHAIN_LIMIT_OFFSET_CMD);
     const size_t length = ItlSar::geoCommand(geoVersion, itlSarGeo, table);
     if (length == 0) {
@@ -9772,6 +9770,31 @@ static uint32_t itlTxFifoSize[2][15];
 
 // Reads the TX FIFO sizes once per firmware start, as iwl_get_shared_mem_conf. Best effort: without them an A-MSDU is
 // limited by the firmware's own size alone.
+// The sizes in the answer. False: it is too short, and `sizes` stays as it is.
+static bool
+iwx_read_tx_fifos(const struct iwx_rx_packet *pkt, uint32_t (*sizes)[2][15])
+{
+#if defined(ITL_RUST)
+    return itl_iwx_tx_fifos_read({pkt->data, iwx_rx_packet_payload_len(pkt)}, sizes);
+#else
+    const size_t kLmacOffset = 36, kLmacSize = 72, kFifos = 15;
+    if (iwx_rx_packet_payload_len(pkt) < kLmacOffset + 2 * kLmacSize)
+        return false;
+    memset(*sizes, 0, sizeof(*sizes));
+    uint32_t lmacs;
+    memcpy(&lmacs, pkt->data + 32, 4);
+    lmacs = le32toh(lmacs);
+    for (unsigned lmac = 0; lmac < 2 && lmac < lmacs; ++lmac) {
+        for (size_t i = 0; i < kFifos; ++i) {
+            uint32_t v;
+            memcpy(&v, pkt->data + kLmacOffset + lmac * kLmacSize + 4 + i * 4, 4);
+            (*sizes)[lmac][i] = le32toh(v);
+        }
+    }
+    return true;
+#endif
+}
+
 int ItlIwx::
 iwx_get_shared_mem(struct iwx_softc *sc)
 {
@@ -9781,25 +9804,13 @@ iwx_get_shared_mem(struct iwx_softc *sc)
         .id = uint32_t(isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_EXTEND_SHARED_MEM_CFG) ?
             IWX_WIDE_ID(IWX_SYSTEM_GROUP, IWX_SHARED_MEM_CFG_CMD) : IWX_SHARED_MEM_CFG),
     };
-    const size_t kLmacOffset = 36, kLmacSize = 72, kFifos = 15;   // SHARED_MEM_ALLOC_API_S_VER_4
-    hcmd.resp_pkt_len = sizeof(struct iwx_rx_packet) + kLmacOffset + 3 * kLmacSize + 8;
+    hcmd.resp_pkt_len = sizeof(struct iwx_rx_packet) + 260;   // SHARED_MEM_ALLOC_API_S_VER_4
     int err = iwx_send_cmd(sc, &hcmd);
     if (err)
         return err;
-    if (!hcmd.resp_pkt || iwx_rx_packet_payload_len(hcmd.resp_pkt) < kLmacOffset + 2 * kLmacSize) {
+    if (!hcmd.resp_pkt || !iwx_read_tx_fifos(hcmd.resp_pkt, &itlTxFifoSize)) {
         iwx_free_resp(sc, &hcmd);
         return EIO;
-    }
-    const uint8_t *data = hcmd.resp_pkt->data;
-    uint32_t lmacs;
-    memcpy(&lmacs, data + 32, 4);
-    lmacs = le32toh(lmacs);
-    for (unsigned lmac = 0; lmac < 2 && lmac < lmacs; ++lmac) {
-        for (size_t i = 0; i < kFifos; ++i) {
-            uint32_t v;
-            memcpy(&v, data + kLmacOffset + lmac * kLmacSize + 4 + i * 4, 4);
-            itlTxFifoSize[lmac][i] = le32toh(v);
-        }
     }
     iwx_free_resp(sc, &hcmd);
     XYLog("%s: TX FIFO sizes, LMAC %u: BK %u BE %u VI %u VO %u; LMAC 1: BK %u BE %u VI %u VO %u\n", DEVNAME(sc), 0,
@@ -15959,63 +15970,85 @@ iwx_txq_reclaim_ok(const struct iwx_tx_ring *ring, int idx)
 }
 
 
+// A report about sent A-MPDUs (COMPRESSED_BA_RES_API_S_VER_4). False: it is shorter than the queues it says it has.
+static bool
+iwx_read_ba_notif(const struct iwx_rx_packet *pkt, struct itl_iwx_ba_notif *out)
+{
+    const size_t payload = iwx_rx_packet_payload_len(pkt);
+#if defined(ITL_RUST)
+    return itl_iwx_ba_notif_read({pkt->data, payload}, out);
+#else
+    const struct iwx_compressed_ba_notif *res = (const struct iwx_compressed_ba_notif *)pkt->data;
+    if (payload < offsetof(struct iwx_compressed_ba_notif, tfd))
+        return false;
+    const size_t queues = le16toh(res->tfd_cnt) * sizeof(res->tfd[0]);
+    if (payload < offsetof(struct iwx_compressed_ba_notif, tfd) + queues)
+        return false;
+    *out = {{(const uint8_t *)res->tfd, queues}, le32toh(res->flags), le32toh(res->wireless_time), le32toh(res->tx_rate),
+            le16toh(res->txed), le16toh(res->done), le16toh(res->query_frame_cnt), le16toh(res->tfd_cnt), res->sta_id, res->retry_cnt};
+    return true;
+#endif
+}
+
+// Its n-th queue, and the sequence number up to which that queue's frames are done.
+static bool
+iwx_ba_notif_queue(const struct itl_iwx_ba_notif *ba, unsigned n, uint16_t *queue, uint16_t *index)
+{
+#if defined(ITL_RUST)
+    return itl_iwx_ba_notif_queue(ba, n, queue, index);
+#else
+    if (n >= ba->queue_count)
+        return false;
+    const struct iwx_compressed_ba_tfd *tfd = (const struct iwx_compressed_ba_tfd *)ba->queues.data + n;
+    *queue = le16toh(tfd->q_num);
+    *index = le16toh(tfd->tfd_index);
+    return true;
+#endif
+}
+
 void ItlIwx::
 iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_rx_data *data)
 {
     struct ieee80211com *ic = &sc->sc_ic;
-    struct iwx_compressed_ba_notif *ba_res = (struct iwx_compressed_ba_notif *)pkt->data;
-    uint8_t tid;
-    uint16_t qid; // The full TVQM queue number; 8 bits would alias queue 256 onto queue 0.
+    struct itl_iwx_ba_notif ba;
+    uint16_t qid, tfdIndex; // The full TVQM queue number; 8 bits would alias queue 256 onto queue 0.
     int i;
     struct iwx_tx_ring *ring;
 
     // The firmware's entry count says how many TFD records follow. Nothing is read, the station watchdog
     // isn't touched and no ring changes unless the payload holds them all and every record names an
     // allocated queue with a boundary that is safe to reclaim. (The TID isn't used as an index here.)
-    {
-        const size_t payload = iwx_rx_packet_payload_len(pkt);
-        if (payload < offsetof(struct iwx_compressed_ba_notif, tfd))
+    if (!iwx_read_ba_notif(pkt, &ba))
+        return;
+    for (unsigned n = 0; n < ba.queue_count; ++n) {
+        uint16_t q, index;
+        if (!iwx_ba_notif_queue(&ba, n, &q, &index) || q >= nitems(sc->txq))
             return;
-        const size_t count = le16toh(ba_res->tfd_cnt);
-        if (payload < offsetof(struct iwx_compressed_ba_notif, tfd) + count * sizeof(ba_res->tfd[0]))
+        const struct iwx_tx_ring *r = &sc->txq[q];
+        if (!iwx_txq_reclaim_ok(r, int(IWX_AGG_SSN_TO_TXQ_IDX(index, r->ring_count)))) {
+            ++awdlReclaimRefused;
             return;
-        for (size_t n = 0; n < count; ++n) {
-            const uint16_t q = le16toh(ba_res->tfd[n].q_num);
-            if (q >= nitems(sc->txq))
-                return;
-            const struct iwx_tx_ring *r = &sc->txq[q];
-            if (!iwx_txq_reclaim_ok(r, int(IWX_AGG_SSN_TO_TXQ_IDX(le16toh(ba_res->tfd[n].tfd_index),
-                                                                   r->ring_count)))) {
-                ++awdlReclaimRefused;
-                return;
-            }
         }
     }
 
-    if (le32toh(ba_res->flags) != IWX_BA_RESP_TX_BAR && le32toh(ba_res->flags) != IWX_BA_RESP_TX_AGG){
+    if (ba.flags != IWX_BA_RESP_TX_BAR && ba.flags != IWX_BA_RESP_TX_AGG){
         DPRINTFN(3, ("BA_NOTIFICATION flags %x, sent:%d, acked:%d, tfd_cnt:%d, query_frame_cnt:%d, retry_cnt:%d\n",
-              le32toh(ba_res->flags),
-              le16toh(ba_res->txed),
-              le16toh(ba_res->done),
-                     le16toh(ba_res->tfd_cnt),
-              ba_res->query_frame_cnt,
-              ba_res->retry_cnt));
+              ba.flags, ba.txed, ba.done, ba.queue_count, ba.query_frames, ba.retries));
     }
 
     if (!awdlCoexStateReady(ic))
         return;
 
-    if (!le16toh(ba_res->tfd_cnt))
+    if (!ba.queue_count)
         return;
 
     bool coexReclaimed = false, coexNotified = false, flowReclaimed = false;
     ItlAWDL::PeerSlot *peerReclaimed = nullptr;   // a further slot whose aggregation queue just drained some
     bool stationCounted = false;   // the report's packet counts are for all its queues together
     /* Free per TID */
-    for (i = 0; i < le16toh(ba_res->tfd_cnt); i++) {
-        struct iwx_compressed_ba_tfd *ba_tfd = &ba_res->tfd[i];
-
-        qid = le16toh(ba_tfd->q_num);
+    for (i = 0; i < ba.queue_count; i++) {
+        if (!iwx_ba_notif_queue(&ba, i, &qid, &tfdIndex))
+            break;
         if (qid >= nitems(sc->txq) || !sc->txq[qid].ring_count)
             continue;
         ring = &sc->txq[qid];
@@ -16030,50 +16063,50 @@ iwx_rx_tx_ba_notif(struct iwx_softc *sc, struct iwx_rx_packet *pkt, struct iwx_r
         const bool coexBaQueue = notifSlot == &awdlPeers[0];
         if (notifSlot && !coexBaQueue) {
             notifSlot->txLastNotifUS = awdlUptimeUS();
-            awdlPeerBaTxSentAir += le16toh(ba_res->txed);
-            awdlPeerBaTxAcked += le16toh(ba_res->done);
+            awdlPeerBaTxSentAir += ba.txed;
+            awdlPeerBaTxAcked += ba.done;
         }
         const int peerQueuedBefore = notifSlot && !coexBaQueue ? ring->queued : 0;
         if (coexBaQueue) {
             coexNotified = true;
             ++awdlCoexBaTxNotifs;
             awdlPeer.txLastNotifUS = awdlUptimeUS();
-            awdlCoexBaTxSentAir += le16toh(ba_res->txed);
-            awdlCoexBaTxAcked += le16toh(ba_res->done);
-            awdlCoexBaTxLastRate = le32toh(ba_res->tx_rate);
-            awdlCoexBaTxPeakReportedFrames = MAX(awdlCoexBaTxPeakReportedFrames, uint32_t(le16toh(ba_res->txed)));
+            awdlCoexBaTxSentAir += ba.txed;
+            awdlCoexBaTxAcked += ba.done;
+            awdlCoexBaTxLastRate = ba.rate;
+            awdlCoexBaTxPeakReportedFrames = MAX(awdlCoexBaTxPeakReportedFrames, uint32_t(ba.txed));
             if (awdlVht80TwoStream(awdlCoexBaTxLastRate))
                 ++awdlCoexBaTxVht80TwoStreamNotifs;
         }
         const int queuedBefore = ring->queued;
         if (notifFlow) {
             notifFlow->lastNotifUS = awdlUptimeUS();
-            awdlFlowTxAcked += le16toh(ba_res->done);
+            awdlFlowTxAcked += ba.done;
         }
         if (awdlBaQueue) {
             ++awdlBaTxNotifs;
-            awdlBaTxSentAir += le16toh(ba_res->txed);
-            awdlBaTxAcked += le16toh(ba_res->done);
+            awdlBaTxSentAir += ba.txed;
+            awdlBaTxAcked += ba.done;
             awdlKickTransmit = true;
         }
 
-        if (!awdlBaQueue && !coexQueue && !stationCounted && ba_res->sta_id == IWX_STATION_ID) {
+        if (!awdlBaQueue && !coexQueue && !stationCounted && ba.station == IWX_STATION_ID) {
             stationCounted = true;
-            stationTx.group(stationTx.tidOfQueue(qid), le16toh(ba_res->txed), le16toh(ba_res->done), ba_res->retry_cnt,
-                            le32toh(ba_res->tx_rate));
-            itlTxLimit.sentAt(ItlTxLimit::rateKbps(le32toh(ba_res->tx_rate)));
+            stationTx.group(stationTx.tidOfQueue(qid), ba.txed, ba.done, ba.retries,
+                            ba.rate);
+            itlTxLimit.sentAt(ItlTxLimit::rateKbps(ba.rate));
         }
         // Only progress on a station queue says the station's transmit path is alive.
         if (!awdlBaQueue && !coexQueue &&
-            int(IWX_AGG_SSN_TO_TXQ_IDX(le16toh(ba_tfd->tfd_index), ring->ring_count)) != ring->tail)
+            int(IWX_AGG_SSN_TO_TXQ_IDX(tfdIndex, ring->ring_count)) != ring->tail)
             sc->sc_tx_timer = 0;
 
-        iwx_ampdu_txq_advance(sc, ring, IWX_AGG_SSN_TO_TXQ_IDX(le16toh(ba_tfd->tfd_index), ring->ring_count));
+        iwx_ampdu_txq_advance(sc, ring, IWX_AGG_SSN_TO_TXQ_IDX(tfdIndex, ring->ring_count));
         if (awdlBaQueue || (coexBaQueue && awdlCoexBaTraceEnabled)) {
             auto &trace = awdlBaQueue ? awdlBaTrace : awdlCoexBaTrace;
-            trace.note(awdlUptimeUS(), le32toh(ba_res->wireless_time), le32toh(ba_res->tx_rate),
-                       le16toh(ba_res->txed), le16toh(ba_res->done), ba_res->retry_cnt,
-                       unsigned(queuedBefore), unsigned(ring->queued), le32toh(ba_res->flags));
+            trace.note(awdlUptimeUS(), ba.airtime, ba.rate,
+                       ba.txed, ba.done, ba.retries,
+                       unsigned(queuedBefore), unsigned(ring->queued), ba.flags);
         }
         if (coexBaQueue && ring->queued < queuedBefore)
             coexReclaimed = true;
@@ -22066,6 +22099,34 @@ iwx_rs_fw_he_set_enabled_rates(struct iwx_softc *sc,
     }
 }
 
+#if defined(ITL_RUST)
+/* The capabilities, PPE thresholds and MU EDCA of the access point are read in ForbiddenCoreRust (iwx_he.rs). */
+static void
+iwx_build_he_sta(const struct ieee80211_node *ni, struct iwx_he_sta_context_cmd *cmd)
+{
+    struct itl_iwx_he_ap ap;
+    struct itl_iwx_he_sta sta;
+    static_assert(sizeof(sta) == sizeof(*cmd) && offsetof(struct itl_iwx_he_sta, flags) == offsetof(struct iwx_he_sta_context_cmd, flags) &&
+                  offsetof(struct itl_iwx_he_sta, htc_flags) == offsetof(struct iwx_he_sta_context_cmd, htc_flags) &&
+                  offsetof(struct itl_iwx_he_sta, packet_ext) == offsetof(struct iwx_he_sta_context_cmd, pkt_ext) &&
+                  offsetof(struct itl_iwx_he_sta, bss_color) == offsetof(struct iwx_he_sta_context_cmd, bss_color) &&
+                  offsetof(struct itl_iwx_he_sta, rts_threshold) == offsetof(struct iwx_he_sta_context_cmd, frame_time_rts_th) &&
+                  offsetof(struct itl_iwx_he_sta, backoff) == offsetof(struct iwx_he_sta_context_cmd, trig_based_txf) &&
+                  offsetof(struct itl_iwx_he_sta, multi_bssid) == offsetof(struct iwx_he_sta_context_cmd, max_bssid_indicator) &&
+                  sizeof(ap.mac) == sizeof(ni->ni_he_cap_elem.mac_cap_info) && sizeof(ap.phy) == sizeof(ni->ni_he_cap_elem.phy_cap_info) &&
+                  sizeof(ap.ppe) == sizeof(ni->ni_ppe_thres) && sizeof(ap.mu_edca) == sizeof(ni->ni_he_mu_edca),
+                  "HE station layouts (itl_core ABI)");
+    ap.operation = ni->ni_he_oper_params;
+    memcpy(ap.mac, ni->ni_he_cap_elem.mac_cap_info, sizeof(ap.mac));
+    memcpy(ap.phy, ni->ni_he_cap_elem.phy_cap_info, sizeof(ap.phy));
+    memcpy(ap.ppe, ni->ni_ppe_thres, sizeof(ap.ppe));
+    memcpy(ap.mu_edca, ni->ni_he_mu_edca, sizeof(ap.mu_edca));
+    ap.has_mu_edca = (ni->ni_flags & IEEE80211_NODE_HE_MU_EDCA) != 0;
+    itl_iwx_he_sta_build(&ap, &sta);
+    memcpy(cmd, &sta, sizeof(*cmd));
+    cmd->sta_id = IWX_STATION_ID;
+}
+#else
 static uint8_t
 iwx_he_ppe_value(const uint8_t *ppe, unsigned bit)
 {
@@ -22136,6 +22197,7 @@ iwx_build_he_sta(const struct ieee80211_node *ni, struct iwx_he_sta_context_cmd 
     }
     cmd->flags = htole32(flags);
 }
+#endif
 
 int ItlIwx::
 iwx_config_he_sta(struct iwx_softc *sc, struct ieee80211_node *ni)
@@ -22397,6 +22459,7 @@ static uint32_t iwx_new_rate_from_v1(uint32_t rate_v1)
     return rate_v2;
 }
 
+#if !defined(ITL_RUST)
 /* HE SU bitrate from firmware-selected MCS/NSS/BW/GI, in kbit/s.
  * MU/TB needs an RU allocation absent from TLC notifications: report unknown. */
 static uint32_t
@@ -22421,6 +22484,36 @@ iwx_he_rate_kbps(uint32_t rate)
     if (rate & IWX_RATE_HE_DUAL_CARRIER_MODE_MSK) divisor *= 2;
     return nsd * nss * bits[mcs] * num[mcs] * 10000 / divisor;
 }
+#endif
+
+/* What macOS shows of a rate word in the format of firmware 68. */
+static void
+iwx_read_rate(uint32_t rate, struct itl_iwx_rate *out)
+{
+#if defined(ITL_RUST)
+    itl_iwx_rate_read(rate, out);
+#else
+    const uint32_t format = rate & IWX_RATE_MCS_MOD_TYPE_MSK;
+    memset(out, 0, sizeof(*out));
+    out->he_kbps = iwx_he_rate_kbps(rate);
+    if (format == IWX_RATE_MCS_HE_MSK)
+        out->he_streams = ((rate & IWX_RATE_MCS_NSS_MSK) >> IWX_RATE_MCS_NSS_POS) + 1;
+    if (format == IWX_RATE_MCS_VHT_MSK || format == IWX_RATE_MCS_HE_MSK || format == IWX_RATE_MCS_EHT_MSK) {
+        out->has_mcs = true;
+        out->mcs = rate & IWX_RATE_MCS_CODE_MSK;
+    } else if (format == IWX_RATE_MCS_HT_MSK) {
+        out->has_mcs = true;
+        out->mcs = IWX_RATE_HT_MCS_INDEX(rate);
+    } else {
+        /* The number of the rate, not its PLCP code. */
+        const struct ieee80211_rateset *legacy = format == IWX_RATE_MCS_LEGACY_OFDM_MSK ?
+            &ieee80211_std_rateset_11a : &ieee80211_std_rateset_11b;
+        const uint32_t ridx = rate & IWX_RATE_LEGACY_RATE_MSK;
+        if (ridx < legacy->rs_nrates)
+            out->legacy = legacy->rs_rates[ridx] & IEEE80211_RATE_VAL;
+    }
+#endif
+}
 
 void ItlIwx::
 iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
@@ -22432,7 +22525,6 @@ iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
     int i;
     char pretty_rate[100];
     uint8_t notifver;
-    uint32_t format;
 
     // An AWDL peer station's rate, kept for ITLAWDLPeerTlc. The rate itself stays the firmware's business.
     if (notif->sta_id != IWX_STATION_ID && (le32toh(notif->flags) & IWX_TLC_NOTIF_FLAG_RATE)) {
@@ -22492,33 +22584,24 @@ iwx_rs_update(struct iwx_softc *sc, struct iwx_tlc_update_notif *notif)
                                  rate_n_flags);
     }
     XYLog("%s new rate: %s\n", __FUNCTION__, pretty_rate);
-    format = rate_n_flags & IWX_RATE_MCS_MOD_TYPE_MSK;
-    ni->ni_he_txrate_kbps = iwx_he_rate_kbps(rate_n_flags);
-    ni->ni_he_tx_nss = format == IWX_RATE_MCS_HE_MSK ?
-        ((rate_n_flags & IWX_RATE_MCS_NSS_MSK) >> IWX_RATE_MCS_NSS_POS) + 1 : 0;
-    if (format == IWX_RATE_MCS_VHT_MSK ||
-        format == IWX_RATE_MCS_HE_MSK ||
-        format == IWX_RATE_MCS_EHT_MSK) {
-        ni->ni_txmcs = rate_n_flags & IWX_RATE_MCS_CODE_MSK;
-    } else if (format == IWX_RATE_MCS_HT_MSK) {
-        ni->ni_txmcs = IWX_RATE_HT_MCS_INDEX(rate_n_flags);
+    struct itl_iwx_rate rate;
+    iwx_read_rate(rate_n_flags, &rate);
+    ni->ni_he_txrate_kbps = rate.he_kbps;
+    ni->ni_he_tx_nss = rate.he_streams;
+    if (rate.has_mcs) {
+        ni->ni_txmcs = rate.mcs;
     } else {
-        uint8_t rval = 0;
+        uint8_t rval = rate.legacy;
         if (oldFormat) {
+            /* which had the PLCP code */
             const uint8_t plcp = le32toh(notif->rate) & IWX_RATE_LEGACY_RATE_MSK_V1;
+            rval = 0;
             for (i = IWX_RATE_1M_INDEX; i < nitems(iwx_rates); i++) {
                 if (iwx_rates[i].plcp == plcp) {
                     rval = iwx_rates[i].rate;
                     break;
                 }
             }
-        } else {
-            // The number of the rate, not its PLCP code.
-            const struct ieee80211_rateset *legacy = format == IWX_RATE_MCS_LEGACY_OFDM_MSK ?
-                &ieee80211_std_rateset_11a : &ieee80211_std_rateset_11b;
-            const uint32_t ridx = rate_n_flags & IWX_RATE_LEGACY_RATE_MSK;
-            if (ridx < legacy->rs_nrates)
-                rval = legacy->rs_rates[ridx] & IEEE80211_RATE_VAL;
         }
         if (rval) {
             uint8_t rv;

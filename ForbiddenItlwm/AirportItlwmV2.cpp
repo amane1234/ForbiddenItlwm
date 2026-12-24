@@ -4512,6 +4512,19 @@ static void itlMccProbeReadBios(IOPCIDevice *pci)
 // Only the first two chains' first five sub-bands go to the firmware, as Linux's version 5 command takes them.
 extern void itlSarSetBios(const uint8_t sub[2][5]);
 extern void itlSarSetGeo(const ItlSar::Geo &geo);
+// The numbers of an ACPI package, ItlSar::kNotANumber for a member that isn't one. Returns 0 when there are more than `room`.
+static unsigned itlSarNumbers(OSObject *package, uint64_t *numbers, unsigned room)
+{
+    auto *entry = OSDynamicCast(OSArray, package);
+    const unsigned count = entry ? entry->getCount() : 0;
+    if (count > room)
+        return 0;
+    for (unsigned n = 0; n < count; n++) {
+        auto *number = OSDynamicCast(OSNumber, entry->getObject(n));
+        numbers[n] = number ? number->unsigned64BitValue() : ItlSar::kNotANumber;
+    }
+    return count;
+}
 // WGDS, the corrections of these limits per region: (revision, (domain 7, numbers...)). Returns its revision, -1 none.
 static int itlSarReadGeo(IOACPIPlatformDevice *acpi)
 {
@@ -4522,18 +4535,10 @@ static int itlSarReadGeo(IOACPIPlatformDevice *acpi)
     auto *data = OSDynamicCast(OSArray, value);
     auto *revision = data && data->getCount() >= 2 ? OSDynamicCast(OSNumber, data->getObject(0)) : nullptr;
     for (unsigned i = 1; revision && i < data->getCount() && found < 0; i++) {
-        auto *entry = OSDynamicCast(OSArray, data->getObject(i));
         uint64_t numbers[2 + 8 * 4 * 3];
-        const unsigned count = entry ? entry->getCount() : 0;
-        bool ok = count >= 2 && count <= sizeof(numbers) / sizeof(numbers[0]);
-        for (unsigned n = 0; ok && n < count; n++) {
-            auto *number = OSDynamicCast(OSNumber, entry->getObject(n));
-            ok = number != nullptr;
-            if (ok)
-                numbers[n] = number->unsigned64BitValue();
-        }
+        const unsigned count = itlSarNumbers(data->getObject(i), numbers, sizeof(numbers) / sizeof(numbers[0]));
         ItlSar::Geo geo;
-        if (ok && ItlSar::parseGeo(revision->unsigned64BitValue(), numbers, count, &geo)) {
+        if (count && ItlSar::parseGeo(revision->unsigned64BitValue(), numbers, count, &geo)) {
             itlSarSetGeo(geo);
             found = geo.revision;
         }
@@ -4555,43 +4560,25 @@ static void itlSarReadBios(IOPCIDevice *pci)
     auto *data = OSDynamicCast(OSArray, value);
     auto *revision = data && data->getCount() >= 2 ? OSDynamicCast(OSNumber, data->getObject(0)) : nullptr;
     if (revision) {
-        static const struct { unsigned count, chains, bands, rev; } layouts[] = {
-            {50, 4, 12, 3}, {46, 4, 11, 2}, {24, 2, 11, 1}, {12, 2, 5, 0}};
-        for (const auto &layout : layouts) {
-            OSArray *wifi = nullptr;
-            for (unsigned i = 1; i < data->getCount() && !wifi; i++) {
-                auto *entry = OSDynamicCast(OSArray, data->getObject(i));
-                auto *domain = entry && entry->getCount() == layout.count ? OSDynamicCast(OSNumber, entry->getObject(0)) : nullptr;
-                if (domain && domain->unsigned64BitValue() == 7)
-                    wifi = entry;
+        // The Wi-Fi package with the most values decides, the first of them if there are more; one that doesn't have the
+        // shape of the table's revision is not read at all.
+        uint64_t wifi[ItlSar::kLimitsMax], numbers[ItlSar::kLimitsMax];
+        unsigned found = 0;
+        for (unsigned i = 1; i < data->getCount(); i++) {
+            const unsigned count = itlSarNumbers(data->getObject(i), numbers, ItlSar::kLimitsMax);
+            if (count > found && ItlSar::limitsShape(count) >= 0 && numbers[0] == 7) {
+                memcpy(wifi, numbers, count * sizeof(numbers[0]));
+                found = count;
             }
-            if (!wifi)
-                continue;
-            // The first package of the right size decides; a revision that doesn't match it is not read at all.
-            auto *flags = OSDynamicCast(OSNumber, wifi->getObject(1));
-            if (revision->unsigned64BitValue() == layout.rev && flags && (flags->unsigned64BitValue() & 1)) {
-                uint8_t sub[2][5] = {};
-                bool ok = true;
-                for (unsigned chain = 0; chain < layout.chains && ok; chain++)
-                    for (unsigned band = 0; band < layout.bands && ok; band++) {
-                        auto *number = OSDynamicCast(OSNumber, wifi->getObject(2 + chain * layout.bands + band));
-                        if (!number || number->unsigned64BitValue() > 255) {
-                            ok = false;
-                            break;
-                        }
-                        if (chain < 2 && band < 5)
-                            sub[chain][band] = uint8_t(number->unsigned64BitValue());
-                    }
-                if (ok) {
-                    itlSarSetBios(sub);
-                    const int geo = itlSarReadGeo(acpi);
-                    char text[96];
-                    snprintf(text, sizeof(text), "limits (WRDS revision %u), corrections per region (WGDS) %s%d", layout.rev,
-                             geo < 0 ? "none: " : "revision ", geo);
-                    pci->setProperty("ItlwmBiosPower", text);
-                }
-            }
-            break;
+        }
+        uint8_t sub[2][5];
+        if (found && ItlSar::parseLimits(revision->unsigned64BitValue(), wifi, found, &sub)) {
+            itlSarSetBios(sub);
+            const int geo = itlSarReadGeo(acpi);
+            char text[96];
+            snprintf(text, sizeof(text), "limits (WRDS revision %d), corrections per region (WGDS) %s%d", ItlSar::limitsShape(found),
+                     geo < 0 ? "none: " : "revision ", geo);
+            pci->setProperty("ItlwmBiosPower", text);
         }
     }
     value->release();

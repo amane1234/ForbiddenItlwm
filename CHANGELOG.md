@@ -6,6 +6,7 @@
 
 **Rust**
 - ADDBA/DELBA frame readers, the AWDL service update indicator reader and BTLEAdvFixup's HCI readers (IRK vendor command translation, command completion status, advertising report RPAs) and Boot KC symbol lookup are now in ForbiddenCoreRust, each with a differential test against the C++ it replaces. `tools/build_btleadv.py` links the Rust object like `tools/build.py` does (`--no-rust` builds the C++ originals).
+- The readers of 802.11k/v frames (`-itlwmroam`), of the BIOS's transmit power tables, of the iwx firmware's block ack reports, FIFO sizes and rates, and of an access point's Wi-Fi 6 parameters are in ForbiddenCoreRust too, compared with the C++ on generated input. `--no-rust` still builds the C++.
 - Less `unsafe` in ForbiddenCoreRust: 5 blocks are left of 78. Pointers to single objects and results are `Option` references in the entry points' signatures, and a buffer goes through the C ABI as one struct with its length (`struct itl_bytes` in `ItlCore.h`), so only `ffi.rs`, the Boot KC reader callback, the A-MSDU builder's frame pointers and the panic handler still need it. The results are the same.
 - `tools/build.py` and `tools/build_btleadv.py` no longer fall back to the C++ originals on a machine that has Rust: they also look in `~/.cargo/bin` when `PATH` has no usable Rust, and install the `x86_64-apple-darwin` target with rustup when it's missing (`tools/rust_toolchain.py`).
 - `tools/build.py` and `tools/build_btleadv.py` work with a relative `--out` again when they build the Rust core: its object went to a folder inside `ForbiddenCoreRust` and the link failed.
@@ -29,6 +30,7 @@
 - **Joining a network no longer reserves the radio for minutes.** For a join the driver asks the firmware to stay on the access point's channel. It gave the time in the wrong unit, about 3.5 minutes with a usual router, and nothing ended it after the join, so it competed with AirDrop's listener and scans. It now asks for 10 seconds, and the first beacon after the join ends it. The upstream drivers have the same error.
 - A late notice about AirDrop's own radio time is no longer taken for one about the join.
 - **The card's transmit buffer sizes are read again.** The firmware's answer was thrown away, so the check that keeps a packed frame to the router (A-MSDU) within the buffer never applied.
+- With `-itlwmroam`, a neighbor report that comes while a request to move is being answered no longer replaces the list of access points in that request.
 - The transmit rate is right with 802.11a/b/g access points, where it kept an old value.
 
 **Fixes ported from upstream 0.8.0-alpha.2** (not tested on hardware here)

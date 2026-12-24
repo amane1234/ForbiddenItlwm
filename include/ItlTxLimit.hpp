@@ -6,6 +6,9 @@
 #pragma once
 
 #include <stdint.h>
+#if defined(ITL_RUST)
+#include <ItlCore.h> // rateKbps() is in ForbiddenCoreRust (iwx_notif.rs); the C++ stays under #else
+#endif
 
 namespace ItlTxLimit {
 
@@ -25,6 +28,9 @@ inline uint32_t limitMs(bool given, uint32_t value)
 
 // The PHY rate in kbit/s of a rate_n_flags word in the format of firmware 68 (RATE_MCS_*, version 2). 0: not known (a
 // legacy CCK rate by index, or an HE rate in a multi-user frame, whose share of the channel isn't in the word).
+#if defined(ITL_RUST)
+inline uint32_t rateKbps(uint32_t rate) { return itl_iwx_rate_kbps(rate); }
+#else
 inline uint32_t rateKbps(uint32_t rate)
 {
     const uint32_t type = rate >> 8 & 7, width = rate >> 11 & 7, streams = (rate >> 4 & 1) + 1;
@@ -60,6 +66,7 @@ inline uint32_t rateKbps(uint32_t rate)
     }
     return 0;
 }
+#endif
 
 struct Limit {
     uint32_t ms = 0;        // 0: off

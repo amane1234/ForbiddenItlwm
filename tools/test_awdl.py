@@ -102,8 +102,13 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-rust-") as directory:
                         "-I" + str(root / "tests"), "-fsanitize=address,undefined", str(root / "tests" / (name + ".cpp")),
                         str(rust / "target/obj/itl_core.o"), "-o", str(output)], check=True)
         subprocess.run([str(output)], check=True)
+    # The Rust readers of 802.11k/v frames, BIOS power tables and rate words against the C++ they replaced.
+    output = Path(directory) / "roam_sar_diff"
+    subprocess.run(["xcrun", "clang++", "-std=c++14", "-O1", "-I" + str(root / "include"), "-fsanitize=address,undefined",
+                    str(root / "tests" / "roam_sar_diff.cpp"), str(rust / "target/obj/itl_core.o"), "-o", str(output)], check=True)
+    subprocess.run([str(output)], check=True)
     # The tests of those headers again with the Rust in them (-DITL_RUST), as the kext is built.
-    for name in ("awdl_observation", "awdl_amsdu", "btleadv_irk", "btleadv_kcsymbol", "btleadv_swirk"):
+    for name in ("awdl_observation", "awdl_amsdu", "roam", "sar_geo", "tx_limit", "btleadv_irk", "btleadv_kcsymbol", "btleadv_swirk"):
         output = Path(directory) / (name + "_rust")
         subprocess.run(["xcrun", "clang++", "-std=c++14", "-DITL_RUST", "-I" + str(root / "include"), "-I" + str(root / "BTLEAdvFixup"),
                         "-fsanitize=address,undefined", str(root / "tests" / (name + ".cpp")), str(rust / "target/obj/itl_core.o"),
@@ -197,6 +202,7 @@ subprocess.run(["python3", str(root / "tests/awdl_tx_park.py")], check=True)
 subprocess.run(["python3", str(root / "tests/awdl_amsdu_send.py")], check=True)
 subprocess.run(["python3", str(root / "tests/bss_amsdu_driver.py")], check=True)
 subprocess.run(["python3", str(root / "tests/sar_firmware.py")], check=True)
+subprocess.run(["python3", str(root / "tests/sar_bios.py")], check=True)
 subprocess.run(["python3", str(root / "tests/iwx_rx_agreement.py")], check=True)
 subprocess.run(["python3", str(root / "tests/iwx_fw77.py")], check=True)
 subprocess.run(["python3", str(root / "tests/iwx_mld_station.py")], check=True)

@@ -40,10 +40,14 @@ Needs `cargo` and the `x86_64-apple-darwin` target. `tools/rust_toolchain.py` lo
 | `mgmt.rs` | the fixed fields of authentication, action and BlockAckReq frames, the EDCA and channel switch elements (`ieee80211_input.c`) |
 | `caps.rs` | the HT, VHT and HE elements and the rate set of an access point (`ieee80211_node.c`) |
 | `eapol.rs` | the header checks and message type of `ieee80211_eapol_key_input()`, and the SAE anti-clogging token |
+| `iwx_notif.rs` | the readers of the block ack report, the transmit FIFO sizes and rate words in `ItlIwx.cpp` (`iwx_read_ba_notif()`, `iwx_read_tx_fifos()`, `iwx_read_rate()`), and `rateKbps()` of `include/ItlTxLimit.hpp` |
+| `iwx_he.rs` | `iwx_build_he_sta()` in `ItlIwx.cpp`: an access point's Wi-Fi 6 parameters and PPE thresholds for the firmware |
+| `roam.rs` | the 802.11k neighbor report and 802.11v transition request readers of `include/ItlRoam.hpp` |
+| `sar.rs` | the BIOS's transmit power tables (ACPI WRDS and WGDS) and the command for the second, of `include/ItlSar.hpp` |
 
 Each has a differential test in `tests/` (`awdl_parser_diff`, `awdl_build_diff`, `awdl_tlv_diff`, `amsdu_diff`,
-`net80211_parse_diff`, `fw_walk_diff`, `ba_diff`, `btle_diff`), run by `tools/test_awdl.py`: the Rust against the C++/C it replaced, on generated and
-damaged input under ASan/UBSan. The parsers from `iwx_fw.rs` down in the table are compared by `tests/rust_port_diff.py`: it takes both
+`net80211_parse_diff`, `fw_walk_diff`, `ba_diff`, `btle_diff`, `roam_sar_diff`), run by `tools/test_awdl.py`: the Rust against the C++/C it replaced, on generated and
+damaged input under ASan/UBSan. The parsers from `iwx_fw.rs` to `iwx_he.rs` in the table are compared by `tests/rust_port_diff.py`: it takes both
 versions of the driver functions that call them out of the source, so the C around the Rust is tested too. Names after it
 run single tests (`python3 tests/rust_port_diff.py rx_desc_iwx`). `cargo test --lib` runs the unit tests.
 
