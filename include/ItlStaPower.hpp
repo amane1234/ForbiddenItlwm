@@ -27,4 +27,11 @@ inline uint8_t skipDtims(unsigned dtimPeriod, unsigned beaconInterval, bool rada
     return skip > 255 ? 255 : (uint8_t)skip;
 }
 
+// Whether the firmware may receive the beacons in its low-power mode, as iwl_mvm_power_build_cmd(): only if they are sent at
+// 1 or 6 Mbit/s. `rate` is the rate word of a received beacon (RATE_MCS_*, version 2): a CCK or OFDM rate by its number.
+inline bool lowRateBeacon(uint32_t rate)
+{
+    return (rate >> 8 & 7) <= 1 && (rate & 0xf) == 0;
+}
+
 }  // namespace ItlPower

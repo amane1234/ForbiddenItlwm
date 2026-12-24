@@ -125,6 +125,9 @@ extern bool itlAWDLDefaults();
 #include <ItlAmsduTx.hpp>
 #include <BssAmsdu.hpp>
 #include <ItlSar.hpp>
+#include <ItlAmpdu.hpp>
+#include <ItlRxCsum.hpp>
+#include <AWDLRest.hpp>
 #include "iwx_mld_awdl.h"
 #include <ItlHeCaps.hpp>
 #include <ItlTxLimit.hpp>
@@ -184,6 +187,17 @@ static bool csaTimerSwitched, csaStartSeen;
 // The power management was wanted but the access point's DTIM period isn't known yet (no beacon heard): it is asked for
 // again when the first beacon brings it (iwx_updatedtim, iwx_mac_ctxt_task).
 static bool itlPsmWaitsDtim;
+// The beacons of the access point come at 1 or 6 Mbit/s: the firmware may receive them with less power (LPRX), as Linux
+// allows it. Learned from the first beacon while connected. -itlwmnolprx leaves it off.
+static bool itlLprxFlag = true, itlBeaconSeen, itlBeaconLowRate;
+// Checksums the card has checked (ItlRxCsum.hpp), and packets of the access point with them. ITLRxChecksum.
+static bool itlRxCsumFlag = true;
+static uint32_t itlRxCsumGood, itlRxCsumOther;
+// -itlwmsmps: with the power management, one receive antenna is on until a frame with two streams is announced (dynamic SM
+// power save, Linux's default with power saving). The access point is told so, as btCoexUpdate() does for Bluetooth.
+static bool itlSmpsFlag;
+static bool itlPsmWanted();
+static ItlAWDL::ListenerRest awdlRest;
 //   -itlwmnotwt   without it, with Wi-Fi 6 (on unless itlwm_he=0), target wake time (Wi-Fi 6 power saving): the association request says the
 //                 Mac can be a TWT requester (HE capabilities and Extended Capabilities bit 77), and when the access
 //                 point says it is a responder, the firmware is told (the MAC context's data policy) and sets the
@@ -4919,10 +4933,12 @@ iwx_nic_config(struct iwx_softc *sc)
 // only a few frames in flight, a late completion leaves the firmware with nothing to send.
 static uint8_t awdlIntCoalescing = IWX_HOST_INT_TIMEOUT_DEF;
 
+static uint8_t itlIntCoalescing();   // below awdlCoexAdded
+
 int ItlIwx::
 iwx_nic_rx_init(struct iwx_softc *sc)
 {
-    IWX_WRITE_1(sc, IWX_CSR_INT_COALESCING, awdlIntCoalescing);
+    IWX_WRITE_1(sc, IWX_CSR_INT_COALESCING, itlIntCoalescing());
     
     /*
      * We don't configure the RFH; the firmware will do that.
@@ -7396,6 +7412,18 @@ static bool bssAmsduTxSerialize(void *, void *, OSSerialize *serializer)
     str->release();
     return ok;
 }
+static bool itlRxCsumSerialize(void *, void *, OSSerialize *serializer)
+{
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%s; packets checked by the card %u, others %u", itlRxCsumFlag ? "on" : "off", itlRxCsumGood,
+             itlRxCsumOther);
+    OSString *str = OSString::withCString(buf);
+    if (!str)
+        return false;
+    const bool ok = str->serialize(serializer);
+    str->release();
+    return ok;
+}
 static bool itlTxLimitSerialize(void *, void *, OSSerialize *serializer)
 {
     char buf[128];
@@ -7620,6 +7648,11 @@ static uint8_t awdlMacOverride[6];
 // an AWDL-style listener beside it. Counting only; nothing is sent from it.
 constexpr uint32_t kAwdlCoexMacId = 1;
 static bool awdlCoexProbe, awdlCoexAdded;
+// The shorter time only while AirDrop's listener or its dedicated mode is there: every download packet would pay for it.
+static uint8_t itlIntCoalescing()
+{
+    return awdlRx || awdlCoexAdded ? awdlIntCoalescing : uint8_t(IWX_HOST_INT_TIMEOUT_DEF);
+}
 // itlawdlcoexfilter=N: the listener's receive filter. 0 promiscuous with a broadcast BSSID (iface108,
 // which stopped the station's unicast traffic); 1, the default, AWDL's BSSID with group frames and no
 // promiscuous mode; 2 a broadcast BSSID with group frames and no promiscuous mode.
@@ -10794,6 +10827,41 @@ awdlCoexTxTimeout(void *arg)
         task_add(systq, &awdlCoexTxTaskEntry);
 }
 
+// -itlwmawdlrest: takes AirDrop's listener away while macOS has AWDL off, and brings it back (AWDLRest.hpp). In the gate.
+void ItlIwx::
+awdlCoexRest(struct iwx_softc *sc)
+{
+    const int gen = sc->sc_generation;
+    if (!awdlRest.enabled || awdlStopping || !awdlCoexProbe)
+        return;
+    // The end of a rest counts in every state: without a network (-itlawdlunassoc) and while joining one the listener is
+    // added where it always is, once it is wanted.
+    const bool settled = sc->sc_ic.ic_state == IEEE80211_S_RUN && awdlCoexStationTransitionGen != gen &&
+        awdlCoexStationReadyGen == gen;
+    if (!settled && !itlAWDLSyncOn)
+        return;
+    const uint64_t now = awdlUptimeUS();
+    const bool busy = (sc->sc_flags & (IWX_FLAG_SCANNING | IWX_FLAG_BGSCAN)) || awdlCoexMovePending ||
+        awdlCoexAddingGen == gen || awdlCoexRemovingGen == gen || awdlCoexTxSettingUpGen == gen;
+    if ((itlAWDLSyncOn || !busy) && awdlRest.update(itlAWDLSyncOn != 0, awdlCoexLastDataUS, now)) {
+        awdlCoexWant = !awdlRest.resting;
+        char text[64];
+        snprintf(text, sizeof(text), "%s; rests %u", awdlRest.resting ? "resting" : "listening", awdlRest.rests);
+        IORegistryEntry::getRegistryRoot()->setProperty("ITLAWDLRest", text);
+        XYLog("%s: AirDrop's listener %s\n", DEVNAME(sc), awdlRest.resting ? "rests" : "comes back");
+    }
+    if (!settled || busy || awdlCoexBrokenGeneration == gen)
+        return;
+    const bool there = awdlCoexAdded && awdlCoexGeneration == gen;
+    if (awdlRest.resting && there) {
+        // A session still on the binding goes first, as when the station leaves.
+        (void)awdlSchedSpCancel(sc);
+        if (gen == sc->sc_generation && !itlAWDLSyncOn)
+            (void)awdlCoexListener(sc, false);
+    } else if (!awdlRest.resting && awdlRest.addDue(there, now))
+        (void)awdlCoexListener(sc, true);
+}
+
 void ItlIwx::
 awdlCoexTxTask(void *arg)
 {
@@ -10870,6 +10938,8 @@ awdlCoexTxTask(void *arg)
         (void)that->awdlCoexListener(sc, true);
     }
 #endif
+    if (running)
+        that->awdlCoexRest(sc);
     if (running && !awdlStopping && awdlCoexAdded && awdlCoexGeneration == sc->sc_generation)
         that->awdlCoexRetarget(sc);
     if (awdlSchedSp && awdlSchedSpOff && awdlSchedResumeAtUS && running && !awdlStopping && awdlCoexAdded &&
@@ -11173,6 +11243,8 @@ awdlCoexTxTask(void *arg)
                 nextMS = 1;
             }
         }
+        if (awdlRest.resting && !awdlCoexAdded)
+            nextMS = 100;   // only to see macOS turn AWDL on again
         timeout_add_msec(&awdlCoexTxTimer, nextMS);
     }
 }
@@ -14773,6 +14845,18 @@ iwx_rx_frame(struct iwx_softc *sc, mbuf_t m, int chanidx,
         }
     }
     wh = mtod(m, struct ieee80211_frame *);
+    // The rate of the access point's beacons, for the power management (itlBeaconLowRate).
+    if (ic->ic_state == IEEE80211_S_RUN && ic->ic_opmode == IEEE80211_M_STA && ic->ic_bss != NULL &&
+        (wh->i_fc[0] & (IEEE80211_FC0_TYPE_MASK | IEEE80211_FC0_SUBTYPE_MASK)) ==
+        (IEEE80211_FC0_TYPE_MGT | IEEE80211_FC0_SUBTYPE_BEACON) && IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_bssid)) {
+        const bool low = ItlPower::lowRateBeacon(uint32_t(rate_n_flags));
+        if (!itlBeaconSeen || low != itlBeaconLowRate) {
+            itlBeaconSeen = true;
+            itlBeaconLowRate = low;
+            if (itlLprxFlag && csaPmTimer && itlPsmWanted())
+                timeout_add_msec(&csaPmTimer, 1);   // the power command again, where it may wait
+        }
+    }
     ni = ieee80211_find_rxnode(ic, wh);
     if ((rxi->rxi_flags & IEEE80211_RXI_HWDEC) &&
         iwx_ccmp_decap(sc, m, ni, rxi) != 0) {
@@ -15433,6 +15517,36 @@ drop:
 }
 #endif
 
+// Tells macOS which checksums of a packet from the access point the card has checked (ItlRxCsum.hpp).
+static void
+iwx_rx_checksum(struct iwx_softc *sc, mbuf_t m, const struct iwx_rx_mpdu_desc *desc)
+{
+    const struct ieee80211com *ic = &sc->sc_ic;
+    if (!itlRxCsumFlag || sc->sc_device_family >= IWX_DEVICE_FAMILY_AX210 || ic->ic_opmode != IEEE80211_M_STA ||
+        ic->ic_state != IEEE80211_S_RUN || ic->ic_bss == NULL || mbuf_len(m) < sizeof(struct ieee80211_frame))
+        return;
+    const struct ieee80211_frame *wh = mtod(m, const struct ieee80211_frame *);
+    if ((wh->i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_DATA ||
+        !IEEE80211_ADDR_EQ(wh->i_addr2, ic->ic_bss->ni_macaddr))
+        return;
+    // An A-MSDU that the card left whole has several packets, and one verdict.
+    if (ieee80211_has_qos(wh) && (mbuf_len(m) < sizeof(struct ieee80211_qosframe_addr4) ||
+                                  (ieee80211_get_qos(wh) & IEEE80211_QOS_AMSDU)))
+        return;
+    const ItlRxCsum::Verdict verdict = ItlRxCsum::checked(le16toh(desc->l3l4_flags));
+    if (!verdict.ip && !verdict.data) {
+        ++itlRxCsumOther;
+        return;
+    }
+    mbuf_csum_performed_flags_t performed = 0;
+    if (verdict.ip)
+        performed |= MBUF_CSUM_DID_IP | MBUF_CSUM_IP_GOOD;
+    if (verdict.data)
+        performed |= MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR;
+    if (mbuf_set_csum_performed(m, performed, verdict.data ? 0xffff : 0) == 0)
+        ++itlRxCsumGood;
+}
+
 void ItlIwx::
 iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
                size_t maxlen, struct mbuf_list *ml)
@@ -15657,6 +15771,8 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         mbuf_freem(m);
         return;
     }
+    
+    iwx_rx_checksum(sc, m, desc);
     
     bool awdlPeerData = false;
     if (awdlRx && mbuf_len(m) >= 24 && ItlAWDL::knownAddress(awdlOwnAddress)) {
@@ -16691,6 +16807,17 @@ iwx_mld_link_release(struct iwx_softc *sc, struct iwx_node *in)
     return err;
 }
 
+// What the access point can receive (ItlAmpdu.hpp).
+static ItlAmpdu::Limits iwx_ampdu_limits(const struct ieee80211_node *ni)
+{
+    static_assert(IWX_STA_FLG_MAX_AGG_SIZE_4M >> IWX_STA_FLG_MAX_AGG_SIZE_SHIFT == ItlAmpdu::kLongest, "longest A-MPDU");
+    return ItlAmpdu::limits(ni->ni_ampdu_param, (ni->ni_flags & IEEE80211_NODE_VHT) != 0,
+                            (ni->ni_vhtcaps & IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK) >>
+                                IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT,
+                            (ni->ni_flags & IEEE80211_NODE_HE) != 0,
+                            u8_get_bits(ni->ni_he_cap_elem.mac_cap_info[3], IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_MASK));
+}
+
 int ItlIwx::
 iwx_mld_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
 {
@@ -16714,14 +16841,9 @@ iwx_mld_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
             !ni->ni_port_valid);
     cmd.mimo = htole32(iwx_mimo_enabled(sc) && ni->ni_rx_nss > 1);
     if (ni->ni_flags & (IEEE80211_NODE_HT | IEEE80211_NODE_VHT | IEEE80211_NODE_HE)) {
-        uint32_t max_size = ni->ni_ampdu_param & IEEE80211_AMPDU_PARAM_LE;
-        if (ni->ni_flags & (IEEE80211_NODE_VHT | IEEE80211_NODE_HE))
-            max_size = (ni->ni_vhtcaps & IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK) >>
-                IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT;
-        if (ni->ni_flags & IEEE80211_NODE_HE)   // as iwx_add_sta_cmd()
-            max_size += u8_get_bits(ni->ni_he_cap_elem.mac_cap_info[3], IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_MASK);
-        cmd.max_size = htole32(MIN(max_size, IWX_STA_FLG_MAX_AGG_SIZE_4M >> IWX_STA_FLG_MAX_AGG_SIZE_SHIFT));
-        cmd.spacing = htole32((ni->ni_ampdu_param & IEEE80211_AMPDU_PARAM_SS) >> 2);
+        const ItlAmpdu::Limits ampdu = iwx_ampdu_limits(ni);
+        cmd.max_size = htole32(ampdu.length);
+        cmd.spacing = htole32(ampdu.spacing);
     }
     if (ni->ni_flags & IEEE80211_NODE_HE) {
         struct iwx_he_sta_context_cmd he;
@@ -17197,8 +17319,14 @@ iwx_phy_ctxt_cmd_v3(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
     cmd.rxchain_info |= htole32(idle_cnt << IWX_PHY_RX_CHAIN_CNT_POS);
     cmd.rxchain_info |= htole32(active_cnt <<
                                 IWX_PHY_RX_CHAIN_MIMO_CNT_POS);
-    if (iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD) != 4)
-        return iwx_send_cmd_pdu(sc, IWX_PHY_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+    if (iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD) != 4) {
+        const int phyErr = iwx_send_cmd_pdu(sc, IWX_PHY_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
+        // Linux gives a firmware that has version 2 of RLC_CONFIG the antennas with it, firmware 68 included.
+        if (phyErr || !itlSmpsFlag || action == IWX_FW_CTXT_ACTION_REMOVE ||
+            iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP, IWX_RLC_CONFIG_CMD) != 2)
+            return phyErr;
+        return iwx_phy_send_rlc(sc, ctxt, cmd.rxchain_info);
+    }
     // Version 4 has the same layout, but the antennas go in a command of their own, once the context is there.
     const uint32_t rxChains = cmd.rxchain_info;
     cmd.rxchain_info = 0;
@@ -19207,6 +19335,9 @@ iwx_power_refresh(struct iwx_softc *sc)
     else if (!err)
         XYLog("%s: power management %s\n", DEVNAME(sc), !itlPsmWanted() ? "off" :
               itlPsmWaitsDtim ? "waits for a beacon" : "on");
+    // The antennas follow the power management.
+    if (itlSmpsFlag && itlBtCoexFlag && btCoexTimer && generation == sc->sc_generation)
+        timeout_add_msec(&btCoexTimer, 1);
 }
 
 // The power management follows itlCsaActive: asked for from the timer, which runs where a command may wait.
@@ -19240,6 +19371,7 @@ csaPmTimeout(void *arg)
 static void btCoexReset(bool firmware)
 {
     btCoexSmps.reset();
+    itlBeaconSeen = false;      // the next access point's
     btCoexReducedTxp = false;
     btCoexChainsDue = false;
     btCoexRssi = 0;
@@ -19379,10 +19511,12 @@ btCoexUpdate(struct iwx_softc *sc)
         }
     }
 
-    const bool usable = on2GHz && (in->in_ni.ni_flags & IEEE80211_NODE_HT) && iwx_mimo_enabled(sc) &&
+    const bool twoAntennas = (in->in_ni.ni_flags & IEEE80211_NODE_HT) && iwx_mimo_enabled(sc) &&
         iwx_num_of_ant(iwx_fw_valid_rx_ant(sc)) > 1;
-    const ItlBtCoex::Smps want = ItlBtCoex::wantedSmps(btCoexNotif, usable,
-        isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_COEX_SCHEMA_2), phyId);
+    const ItlBtCoex::Smps want = ItlBtCoex::withPowerSave(
+        ItlBtCoex::wantedSmps(btCoexNotif, on2GHz && twoAntennas,
+                              isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_COEX_SCHEMA_2), phyId),
+        itlSmpsFlag && twoAntennas && in->in_ni.ni_rx_nss > 1 && itlPsmWanted() && !itlPsmWaitsDtim);
     if (btCoexSmps.next(want, awdlUptimeUS() / 1000)) {
         const uint8_t control = uint8_t(btCoexSmps.pending);
         ++btCoexSmpsSent;
@@ -19662,6 +19796,10 @@ iwx_power_build_cmd(struct iwx_softc *sc, struct iwx_node *in,
             cmd->flags |= htole16(IWX_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK);
             cmd->rx_data_timeout = htole32(100 * 1000);
             cmd->tx_data_timeout = htole32(100 * 1000);
+            if (itlLprxFlag && itlBeaconSeen && itlBeaconLowRate) {
+                cmd->flags |= htole16(IWX_POWER_FLAGS_LPRX_ENA_MSK);
+                cmd->lprx_rssi_threshold = IWX_POWER_LPRX_RSSI_THRESHOLD;
+            }
             const bool radar = ni->ni_chan && ni->ni_chan != IEEE80211_CHAN_ANYC &&
                 (ni->ni_chan->ic_flags & IEEE80211_CHAN_DFS);
             const uint8_t skip = itlDtimSkipFlag ? ItlPower::skipDtims(ni->ni_dtimperiod, ni->ni_intval, radar) : 0;
@@ -19766,8 +19904,7 @@ iwx_add_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
 {
     struct iwx_add_sta_cmd add_sta_cmd;
     int err;
-    uint32_t status, agg_size = 0;
-    uint32_t max_aggsize = (IWX_STA_FLG_MAX_AGG_SIZE_4M >> IWX_STA_FLG_MAX_AGG_SIZE_SHIFT);
+    uint32_t status;
     struct ieee80211com *ic = &sc->sc_ic;
     
     if (!update && (sc->sc_flags & IWX_FLAG_STA_ACTIVE)) {
@@ -19834,45 +19971,9 @@ iwx_add_sta_cmd(struct iwx_softc *sc, struct iwx_node *in, int update)
         else
             add_sta_cmd.station_flags |= htole32(IWX_STA_FLG_MIMO_EN_SISO);
         
-        if (in->in_ni.ni_flags & IEEE80211_NODE_HE) {
-            agg_size = in->in_ni.ni_vhtcaps &
-            IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK;
-            agg_size >>=
-            IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT;
-            agg_size += u8_get_bits(in->in_ni.ni_he_cap_elem.mac_cap_info[3],
-                                    IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_MASK);
-            add_sta_cmd.station_flags |=
-            htole32(min(max_aggsize, agg_size) << IWX_STA_FLG_MAX_AGG_SIZE_SHIFT);
-        } else if (in->in_ni.ni_flags & IEEE80211_NODE_VHT) {
-            agg_size = in->in_ni.ni_vhtcaps &
-            IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK;
-            agg_size >>=
-            IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT;
-            add_sta_cmd.station_flags |=
-            htole32(min(max_aggsize, agg_size) << IWX_STA_FLG_MAX_AGG_SIZE_SHIFT);
-        } else if (in->in_ni.ni_flags & IEEE80211_NODE_HT)
-            add_sta_cmd.station_flags |= htole32(IWX_STA_FLG_MAX_AGG_SIZE_64K);
-        
-        switch (ic->ic_ampdu_params & IEEE80211_AMPDU_PARAM_SS) {
-            case IEEE80211_AMPDU_PARAM_SS_2:
-                add_sta_cmd.station_flags
-                |= htole32(IWX_STA_FLG_AGG_MPDU_DENS_2US);
-                break;
-            case IEEE80211_AMPDU_PARAM_SS_4:
-                add_sta_cmd.station_flags
-                |= htole32(IWX_STA_FLG_AGG_MPDU_DENS_4US);
-                break;
-            case IEEE80211_AMPDU_PARAM_SS_8:
-                add_sta_cmd.station_flags
-                |= htole32(IWX_STA_FLG_AGG_MPDU_DENS_8US);
-                break;
-            case IEEE80211_AMPDU_PARAM_SS_16:
-                add_sta_cmd.station_flags
-                |= htole32(IWX_STA_FLG_AGG_MPDU_DENS_16US);
-                break;
-            default:
-                break;
-        }
+        const ItlAmpdu::Limits ampdu = iwx_ampdu_limits(&in->in_ni);
+        add_sta_cmd.station_flags |= htole32((uint32_t(ampdu.length) << IWX_STA_FLG_MAX_AGG_SIZE_SHIFT) |
+                                             (uint32_t(ampdu.spacing) << IWX_STA_FLG_AGG_MPDU_DENS_SHIFT));
     }
     
     status = IWX_ADD_STA_SUCCESS;
@@ -25765,8 +25866,11 @@ awdlCoexListener(struct iwx_softc *sc, bool add)
 {
     const bool wasAdded = awdlCoexAdded;
     const int err = awdlCoexListenerBody(sc, add);
-    if (wasAdded != awdlCoexAdded)
+    if (wasAdded != awdlCoexAdded) {
+        if (!(sc->sc_flags & (IWX_FLAG_SHUTDOWN | IWX_FLAG_HW_ERR | IWX_FLAG_RFKILL)))
+            IWX_WRITE_1(sc, IWX_CSR_INT_COALESCING, itlIntCoalescing());
         iwx_power_refresh(sc);
+    }
     return err;
 }
 
@@ -31523,6 +31627,14 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         itlBfFlag = !PE_parse_boot_argn("-itlwmnobf", &dummy, sizeof(dummy));
         itlCsaFlag = !PE_parse_boot_argn("-itlwmnocsa", &dummy, sizeof(dummy));
         itlDtimSkipFlag = !PE_parse_boot_argn("-itlwmnodtimskip", &dummy, sizeof(dummy));
+        itlLprxFlag = !PE_parse_boot_argn("-itlwmnolprx", &dummy, sizeof(dummy));
+        itlSmpsFlag = PE_parse_boot_argn("-itlwmsmps", &dummy, sizeof(dummy));
+        awdlRest.enabled = PE_parse_boot_argn("-itlwmawdlrest", &dummy, sizeof(dummy));
+        itlRxCsumFlag = !PE_parse_boot_argn("-itlwmnorxcsum", &dummy, sizeof(dummy));
+        if (OSSerializer *live = OSSerializer::forTarget(nullptr, itlRxCsumSerialize)) {
+            IORegistryEntry::getRegistryRoot()->setProperty("ITLRxChecksum", live);
+            live->release();
+        }
         if (OSSerializer *live = OSSerializer::forTarget(nullptr, stationTxSerialize)) {
             IORegistryEntry::getRegistryRoot()->setProperty("ITLStationTx", live);
             live->release();

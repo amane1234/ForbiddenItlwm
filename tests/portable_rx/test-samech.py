@@ -152,7 +152,8 @@ assert hashlib.sha256(wcl_dispatch.encode()).hexdigest()=='8b151b5f3138ac8368e88
 # -itlrxdiag adds read-only counts of the frames already dropped as too short or failing hardware decryption.
 # The promiscuous listener's encrypted and too-short frames are dropped before those checks count them, with the
 # same rule as iwx_rx_frame's receive isolation (awdlCoexListenerFrame, tests/awdl_scan_visibility.py).
-a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='72cba63050902e8156a4d30627a06972e2173b1b619795488176572efa358c05'
+# The checksums the card has checked are noted on the mbuf after decryption (iwx_rx_checksum, one call).
+a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='e0ff8d89ad7498c19e0e6005d1ddc4a89c20dbfaa4cd01d55df9a8fd48a7b95a'
 # iwx_rx_frame: 0.6.0 adds only the phone's 5 GHz channel tracking from its TLV 18 sequence (PR #21). The AWDL
 # scheduler adds, each behind its own flag: frame counts while the follower runs (-itlschedsp); each peer's election v2
 # and sync TLV for the election (-itlschedclock), with the frame's RSSI, band and version (-itlschedelecrssi,
@@ -211,4 +212,5 @@ a=s.index('iwx_rx_mpdu_mq(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib
 # last one heard is gone; every receive check and the hand-off are unchanged).
 # The MLD listener's link (-itlwmmld) counts as hearing everything on its channel (awdlCoexHearsAll), and each unicast
 # data frame is timed for its BSSID rule (iwx_mld_awdl.h).
-a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='32c37fd23f127d84990523083aa4834b6f034e4469421b7e80c41996cb36113c'
+# The rate of the access point's beacons is noted for the power management (added lines, tests/iwx_power.py).
+a=s.index('iwx_rx_frame(struct');b=s.index("\nvoid ItlIwx::",a);assert hashlib.sha256(s[a:b].encode()).hexdigest()=='1da49dc7e8d70d609a54f8b2538afd9084526871d2467f81776d9995d699ba0c'

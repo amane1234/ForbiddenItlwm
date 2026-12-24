@@ -515,6 +515,7 @@ public:
     void   iwx_awdl_transport_probe(struct iwx_softc *);
     void   awdlApplyMacAddress(struct iwx_softc *, const uint8_t *);
     int    awdlCoexListener(struct iwx_softc *, bool add);
+    void awdlCoexRest(struct iwx_softc *);
     int    awdlCoexListenerBody(struct iwx_softc *, bool add);
     int    awdlCoexMacSend(struct iwx_softc *, uint32_t action);
     int    awdlCoexTxSetup(struct iwx_softc *);

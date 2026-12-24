@@ -27,6 +27,10 @@ static uint8_t etheranyaddr[6] = {};
 
 enum ieee80211_state { IEEE80211_S_INIT, IEEE80211_S_SCAN, IEEE80211_S_AUTH,
     IEEE80211_S_ASSOC, IEEE80211_S_RUN };
+// The interrupt time follows the listener: tests/iwx_power.py.
+enum { IWX_FLAG_HW_ERR = 0x100, IWX_FLAG_RFKILL = 0x200, IWX_CSR_INT_COALESCING = 4 };
+static unsigned itlIntCoalescing() { return 4; }
+#define IWX_WRITE_1(sc, reg, value) ((void)(sc), (void)(reg), (void)(value))
 enum { IWX_FLAG_SHUTDOWN = 1, IWX_FLAG_SCANNING = 2, IWX_FW_CTXT_ACTION_ADD = 1,
     IWX_FW_CTXT_ACTION_MODIFY, IWX_FW_CTXT_ACTION_REMOVE, IWX_FW_CTXT_INVALID = 255,
     IWX_MAX_MACS_IN_BINDING = 4, IWX_LMAC_24G_INDEX = 0, IWX_LMAC_5G_INDEX = 1,

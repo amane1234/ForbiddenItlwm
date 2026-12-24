@@ -28,6 +28,9 @@ int main()
             assert(wantedSmps(n, true, true, 0) == schema2[a] && wantedSmps(n, true, true, 1) == Smps::Off);
             assert(wantedSmps(n, true, true, 40) == schema2[a]);
         }
+        // With -itlwmsmps the power management wants one antenna while idle; Bluetooth's wish goes first.
+        assert(withPowerSave(Smps::Off, true) == Smps::Dynamic && withPowerSave(Smps::Off, false) == Smps::Off);
+        assert(withPowerSave(Smps::Static, true) == Smps::Static && withPowerSave(Smps::Dynamic, false) == Smps::Dynamic);
         struct { Smps mode; uint8_t idle, active, wantIdle, wantActive; } c[] = {
             {Smps::Off, 2, 2, 2, 2}, {Smps::Dynamic, 2, 2, 1, 2}, {Smps::Static, 2, 2, 1, 1},
             {Smps::Static, 1, 1, 1, 1}, {Smps::Dynamic, 1, 1, 1, 1}, {Smps::Dynamic, 1, 2, 1, 2}};

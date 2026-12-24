@@ -36,6 +36,7 @@ program = r"""
 #include <vector>
 #include "iwx_fw77.h"
 #include "iwx_mld_awdl.h"
+#include <ItlAmpdu.hpp>
 #define nitems(a) int(sizeof(a) / sizeof((a)[0]))
 #define isset(a, i) ((a)[(i) / 8] & 1 << (i) % 8)
 #define htole16(x) uint16_t(x)
@@ -443,6 +444,8 @@ send = function("iwx_send_cmd")
 translation = send[send.index("    if (hcmd->id == IWX_SCD_QUEUE_CFG &&"):send.index("    struct iwx_tx_ring *ring")]
 api = function("iwx_data_path_cmd", r"static bool\n") + function("iwx_mld_api", r"static bool\n")
 helpers = source[source.index("// What a PHY context is tuned to, as a link needs to know it."):source.index("// One of the older context and station commands, from AWDL's code.")]
+start = source.index("static ItlAmpdu::Limits iwx_ampdu_limits(")
+helpers += source[start:source.index("\n}\n", start) + 3]
 order = [n for n in members if n not in ("iwx_send_cmd_pdu", "iwx_send_cmd_pdu_status")]
 code = program.replace("// CONSTANTS", constants).replace("// PROTOTYPES", prototypes).replace("// TRANSLATION", translation) \
     .replace("// API", api).replace("// STATICS", statics + helpers) \
