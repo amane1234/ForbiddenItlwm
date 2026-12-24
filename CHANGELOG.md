@@ -21,6 +21,13 @@
 - iwm: a scan the card never finishes is stopped, and missed beacons during a scan no longer drop the connection.
 - Setting a key and reading or setting the RSN element no longer wait on a driver that is stopping.
 - New macOS builds: 15.8.4, 15.8.5, 14.8.10, 26.7.5 and its beta 25G5511b, with BTLEAdvFixup patterns where `bluetoothd` changed.
+- **WPA3 is on by default** on Tahoe and Sequoia (Wi-Fi 6 and 6E cards). `-itlwmnowpa3` turns it off.
+- **Apple Watch unlock**, opt-in on Tahoe with `-itlawdlfakeranging`. It goes by signal strength, which is less secure than a real Mac ([docs](docs/BOOT-FLAGS.md#apple-watch-unlock--itlawdlfakeranging)).
+- **AirDrop, Sidecar and Universal Control:** real-time packets go before bulk data, on the TIDs and with the low-latency settings a real Mac uses; every device's channel sequence is kept; a dropped receive session is reported to the sender; a data-path timeline for stalls (`tools/compat/awdl_timeline.sh`).
+- AirDrop without a router, opt-in with `-itlawdlunassoc`; Continuity Camera options `-itlawdlrtgate` and `-itlawdlrtnoch6`.
+- `ITLStationTx` counts how uploads leave for the router.
+- **BTLEAdvFixup:** a running device search is ended before a classic Bluetooth connection (headphones that needed several clicks).
+- Not ported: Meteor Lake (MLD) support, A-MSDU to the router (`-itlwmamsdutx`), AirDrop on the older iwm cards.
 
 ## 0.7.0-beta.4
 
