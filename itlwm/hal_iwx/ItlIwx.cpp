@@ -6848,6 +6848,7 @@ int ItlIwx::
 iwx_wait_notification(struct iwx_softc *sc, int *value, int bits, uint32_t milliseconds)
 {
     int generation = sc->sc_generation;
+    bool lastTurn = false;
     AbsoluteTime deadline;
     clock_interval_to_deadline(milliseconds, kMillisecondScale,
         reinterpret_cast<uint64_t *>(&deadline));
@@ -6855,8 +6856,17 @@ iwx_wait_notification(struct iwx_softc *sc, int *value, int bits, uint32_t milli
         int result = getMainCommandGate()->commandSleep(value, deadline, THREAD_UNINT);
         if (generation != sc->sc_generation)
             return ENXIO;
-        if (result != THREAD_AWAKENED && (*value & bits) != bits)
+        if (result != THREAD_AWAKENED && (*value & bits) != bits) {
+            // A thread that held the gate past the deadline also kept the interrupt handler out, so the answer
+            // may be pending. Sleep once more, briefly, to let it in before giving up (#215).
+            if (result == THREAD_TIMED_OUT && !lastTurn) {
+                lastTurn = true;
+                clock_interval_to_deadline(100, kMillisecondScale,
+                    reinterpret_cast<uint64_t *>(&deadline));
+                continue;
+            }
             return (result == THREAD_TIMED_OUT) ? EWOULDBLOCK : EINTR;
+        }
     }
     return generation == sc->sc_generation ? 0 : ENXIO;
 }
@@ -11323,8 +11333,15 @@ awdlCoexTxTask(void *arg)
         if (awdlCoexBaPeerPauseEnabled && running && awdlCoexGeneration == sc->sc_generation &&
             (awdlPeer.pause.paused || (awdlPeer.bulk.active && awdlCoexScheduleCurrent())))
             nextMS = 1;
-        if (awdlCoexGate && awdlCoexGateSinceUS && running && awdlCoexGeneration == sc->sc_generation)
-            nextMS = 1;  // Holding for the phone: look again as soon as it may be back.
+        if (awdlCoexGate && awdlCoexGateSinceUS && running && awdlCoexGeneration == sc->sc_generation) {
+            // Holding for the phone: look again as soon as it may be back, but only while a frame waits for it.
+            // The gate closes whether or not there is one, and a 1 ms timer then ran on for nothing (#217).
+            bool waiting = awdlMcastHeld || itlAWDLTransmitQueued(that->getController()) > 0;
+            for (unsigned i = 0; i < ItlAWDL::kMaxPeerSlots && !waiting; ++i)
+                waiting = !awdlPeerHold[i].empty();
+            if (waiting)
+                nextMS = 1;
+        }
         if (awdlCoexRtGate && running && awdlCoexGeneration == sc->sc_generation && awdlCoexData &&
             awdlCoexLlwTrafficActive(timerNowUS))
             nextMS = 1;  // -itlawdlrtgate: 1 ms pump cadence while llw0 traffic flows.
@@ -15698,7 +15715,8 @@ iwx_rx_checksum(struct iwx_softc *sc, mbuf_t m, const struct iwx_rx_mpdu_desc *d
             lastKbps = ItlTxLimit::rateKbps(rate);
         }
         itlTraffic.onAir(lastKbps ? uint32_t(uint64_t(mbuf_len(m)) * 8000 / lastKbps) : 0,
-                         ieee80211_has_qos(wh) ? uint8_t(ieee80211_get_qos(wh) & IEEE80211_QOS_TID) : 0, 1);
+                         ieee80211_has_qos(wh) && mbuf_len(m) >= ieee80211_get_hdrlen(wh) ?
+                             uint8_t(ieee80211_get_qos(wh) & IEEE80211_QOS_TID) : 0, 1);
     }
     if (itlTxProof.sent && !itlTxProof.proven) {
         const size_t ip = ieee80211_get_hdrlen(wh) + (decrypted ? IEEE80211_CCMP_HDRLEN : 0) + LLC_SNAPFRAMELEN;
@@ -17943,11 +17961,19 @@ iwx_send_cmd(struct iwx_softc *sc, struct iwx_host_cmd *hcmd)
     if (!async) {
         clock_interval_to_deadline(1, kSecondScale,
             reinterpret_cast<uint64_t *>(&deadline));
+        bool lastTurn = false;
         while (generation == sc->sc_generation &&
             (txdata->flags & IWX_TXDATA_FLAG_CMD_PENDING)) {
             int result = getMainCommandGate()->commandSleep(desc, deadline, THREAD_UNINT);
             if (result != THREAD_AWAKENED) {
                 if (txdata->flags & IWX_TXDATA_FLAG_CMD_PENDING) {
+                    // As in iwx_wait_notification(): the completion may be waiting for the gate (#215).
+                    if (result == THREAD_TIMED_OUT && !lastTurn) {
+                        lastTurn = true;
+                        clock_interval_to_deadline(100, kMillisecondScale,
+                            reinterpret_cast<uint64_t *>(&deadline));
+                        continue;
+                    }
                     err = (result == THREAD_TIMED_OUT) ? EWOULDBLOCK : EINTR;
                     if (itlFwCrashRec && result == THREAD_TIMED_OUT) {
                         ++itlFwCmdTimeouts;
