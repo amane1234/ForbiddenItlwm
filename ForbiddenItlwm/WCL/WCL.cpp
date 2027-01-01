@@ -1052,8 +1052,9 @@ int32_t linkQualityForRSSI(int32_t rssi)
 // WCL keeps the link's RSSI only from LqmUpdate. The beacon-driven update above rarely runs while
 // associated, because the firmware filters most beacons, so WCL is left with 0 dBm: airportd then
 // rates en0's link quality "off" (-2) and apsd won't use Wi-Fi, which stops push and iMessage.
-// This posts an RSSI-only update every 2 s while the port is up. handleLqmUpdate stores the RSSI
-// first and, with the snapshot and counter flags clear, stops there.
+// This posts the RSSI every 2 s while the port is up, with the number of frames received since the
+// last update. handleLqmUpdate stores the RSSI first and, when no frame came in, stops there: the
+// snapshot and counter flags are clear then.
 // On Sequoia only en0's link quality metric is reported: IO80211Family 24H241 has the same empty
 // setLQM stub and no other caller of reportLinkQuality, so the same "off" rating is expected. The
 // RSSI-only LqmUpdate below uses Tahoe's WCL structure layout and stays Tahoe-only.
@@ -1103,6 +1104,11 @@ void AirportItlwmSkywalkInterface::wclPostLinkQuality()
     update.rssi = rssi.aggregate_rssi;
     if (!wclLqmPostAllowed(rssi.aggregate_rssi))
         return;
+    // The firmware filters most beacons, so the frames received show WCL that the link is alive.
+    const uint64_t *received = fHalService->get80211Controller()->ic_wcl_rx_packets;
+    const uint64_t rxTotal = received[0] + received[1] + received[2] + received[3];
+    AirportWCL::setReceivedFrames(update, rxTotal, wclLqmRxSeen);
+    wclLqmRxSeen = rxTotal;   // also after a restart set the counters back to zero
     wclPost(AirportWCL::LqmUpdate, &update, sizeof(update), true);
     if (++wclLqmPeriodicPosts == 1 || !(wclLqmPeriodicPosts % 30)) {
         instance->setProperty("ItlwmWCLLqmPeriodicPosts", wclLqmPeriodicPosts, 32);
@@ -1136,6 +1142,8 @@ void AirportItlwmSkywalkInterface::handleWCLLink(bool up)
     }
     // itlwm_lqmint: a new link (or none) starts over, so the first update after a join is never held back.
     wclLqmLastPostNs = 0;
+    wclLqmLastBeaconPostNs = 0;
+    wclLqmRxSeen = 0;
     if (!up)
         AirportWCL::resetLinkQuality(wclLinkQualityReported, [this](int32_t quality) {
             itlReportLinkQuality(static_cast<IOSkywalkNetworkInterface *>(this), uint32_t(quality));
@@ -1279,9 +1287,9 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                     }
 #else
                     AirportWCL::LqmBeaconUpdate update;
-                    apple80211_rssi_data gateRssi = {};
-                    const bool gateHasRssi = getRSSI(&gateRssi) == kIOReturnSuccess && gateRssi.aggregate_rssi < 0;
-                    if ((!gateHasRssi || wclLqmPostAllowed(gateRssi.aggregate_rssi)) &&
+                    uint64_t nowNs;
+                    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+                    if (AirportWCL::beaconUpdateDue(nowNs, wclLqmLastBeaconPostNs, itlLqmMinIntervalSec) &&
                         AirportWCL::makeBeaconUpdate(
                             wclLqmBeacons - wclLqmReportedBeacons, update)) {
                         apple80211_rssi_data rssi = {};
@@ -1301,6 +1309,7 @@ void AirportItlwmSkywalkInterface::handleWCLEvent(int code, void *data)
                         wclPost(AirportWCL::LqmUpdate,
                             &update, sizeof(update), true);
                         wclLqmReportedBeacons = wclLqmBeacons;
+                        wclLqmLastBeaconPostNs = nowNs;
                         ++wclLqmBeaconPosts;
                     }
 #endif
