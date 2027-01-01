@@ -86,6 +86,7 @@ program = r"""
 #define htole64(x) uint64_t(x)
 #define XYLog(...) ((void)0)
 #define DEVNAME(sc) ""
+#define explicit_bzero(p, n) memset(p, 0, n)   // not in every SDK (none in Xcode 16.2's)
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define IWX_WIDE_ID(g, c) ((g) << 8 | (c))
 #define IWX_DATA_PATH_GROUP 5

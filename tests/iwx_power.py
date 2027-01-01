@@ -76,6 +76,7 @@ program = r"""
 #define htole16(x) uint16_t(x)
 #define htole32(x) uint32_t(x)
 #define le16toh(x) uint16_t(x)
+#define le32toh(x) uint32_t(x)   // not in every SDK (none in Xcode 16.2's)
 #undef __packed
 #define __packed __attribute__((packed))
 #undef MAX

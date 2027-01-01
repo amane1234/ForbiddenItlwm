@@ -192,6 +192,8 @@ with tempfile.TemporaryDirectory(prefix="forbiddenitlwm-ft-") as directory:
     for name, text in shims.items():
         (base / name).parent.mkdir(parents=True, exist_ok=True)
         (base / name).write_text(text or "#pragma once\n#include <sys/systm.h>\n")
+    # The SDK's <sys/wait.h> needs the byte order from this one (Xcode 16.2's declares both layouts without it).
+    (base / "sys/_endian.h").write_text("#include_next <sys/_endian.h>\n")
     (base / "extra.h").write_text("""#pragma once
 #include <string.h>
 #include <stdint.h>
@@ -205,6 +207,9 @@ typedef uint8_t u8;
 #ifndef _OSSwapInt64
 #define _OSSwapInt64(x) __builtin_bswap64(x)
 #define _OSSwapInt32(x) __builtin_bswap32(x)
+#endif
+#ifndef htobe64
+#define htobe64(x) __builtin_bswap64(x)
 #endif
 #ifndef __bounded__
 #define __bounded__(...)
